@@ -53,6 +53,12 @@ grep -q '"phase": "ready"' "$STATE" || {
   cat "$STATE" >&2 || true
   exit 1
 }
+# 非开机服务在 runner 初始化期间可能短暂停留在 pending：等它落成 stopped 再断言。
+# 原来 ready 一出现就立刻要求 stopped，在慢 runner 上会偶发失败（v2.9.0 发布时命中）。
+for _ in $(seq 1 50); do
+  grep -q '"phase": "stopped"' "$STATE" 2>/dev/null && break
+  sleep 0.1
+done
 grep -q '"phase": "stopped"' "$STATE" || {
   echo "[linux-e2e] 非开机服务不应被自动拉起：" >&2
   cat "$STATE" >&2
