@@ -310,6 +310,11 @@ pub async fn ai_stop(app: AppHandle) -> Result<(), String> {
 pub struct DshVersionInfo {
     /// dsh CLI 是否已安装（未安装时 current 为 None）
     pub dsh_found: bool,
+    /// 当前生效的运行时代码来自哪里（None = 还没准备运行时）
+    ///
+    /// 升级只会把新版装进 Nexus 自带目录；手动指定那份优先于它——界面必须知道
+    /// 这一点，否则会给出一个"升级成功但版本没变"的假按钮。
+    pub source: Option<crate::core::runtime::RuntimeSource>,
     /// 本地安装版本（dsh --version 解析）
     pub current: Option<String>,
     /// npm registry 最新稳定版
@@ -338,7 +343,13 @@ pub async fn ai_check_update(app: AppHandle) -> Result<DshVersionInfo, String> {
         let job = state.process_mgr.job_arc();
         let Some(rt) = crate::core::runtime::resolve() else {
             // 运行时都没准备：无需联网查，UI 直接给「准备运行时」入口
-            return Ok(DshVersionInfo { dsh_found: false, current: None, latest: None, outdated: false });
+            return Ok(DshVersionInfo {
+                dsh_found: false,
+                source: None,
+                current: None,
+                latest: None,
+                outdated: false,
+            });
         };
         // 自带运行时走设置里的源；手动那份沿用用户自己的 npm 配置
         let registry = if rt.source == crate::core::runtime::RuntimeSource::Private {
@@ -353,7 +364,13 @@ pub async fn ai_check_update(app: AppHandle) -> Result<DshVersionInfo, String> {
         let outdated = current.as_ref()
             .map(|c| crate::core::ai::version_cmp(c, &latest) == Some(std::cmp::Ordering::Less))
             .unwrap_or(false);
-        Ok(DshVersionInfo { dsh_found: true, current, latest: Some(latest), outdated })
+        Ok(DshVersionInfo {
+            dsh_found: true,
+            source: Some(rt.source),
+            current,
+            latest: Some(latest),
+            outdated,
+        })
     })
     .await
     .map_err(|e| format!("检查 dsh 更新任务失败: {}", e))?

@@ -77,12 +77,12 @@ pub fn catalog() -> Value {
         c("toggle_pin_project", "切换项目收藏（只影响排序）", json!({ "id": "string" }), false),
         // ── 服务 ──────────────────────────────────────────────
         c("get_services", "列出项目下的服务（含完整字段与环境变量值；不要把密钥回显到回复/日志；修改优先用语义 update_service）", json!({ "projectId": "string" }), false),
-        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。两个开关必须按服务类型判断，不要一律打开：restartMode 必填，代码会被 AI 修改且需要重启的服务传 3，中间件/基础设施/不需要重启的传 0；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动", json!({
+        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动", json!({
             "projectId": "string", "name": "string", "command": "string", "cwd": "string",
             "watchPaths": "string(JSON数组)", "envVars": "string(dotenv或JSON)",
             "restartMode": 3, "toolCommands": "string(JSON数组)",
             "watchInclude": "string?", "watchExclude": "string?", "enabled": "bool?",
-            "showFileTree": "bool?", "openEnabled": false, "openPort": 0,
+            "showFileTree": true, "openEnabled": false, "openPort": 0,
             "bootEnabled": "bool?", "bootOrder": 0, "bootCheck": "string?",
             "bootRequired": "bool?", "bootCredentialMode": "s4u?",
             "healthCheck": "string?", "crashRestart": true
@@ -101,9 +101,10 @@ pub fn catalog() -> Value {
         // ── 服务模板 ──────────────────────────────────────────
         c("get_service_templates", "列出服务模板（含环境变量值；不要把密钥回显到回复/日志）", json!({}), false),
         c("save_service_as_template", "把服务另存为模板", json!({ "serviceId": "string" }), false),
-        c("add_service_from_template", "从模板添加服务。可选 restartMode/openEnabled/openPort，省略 = 沿用模板；需要改时显式传（代码服务常传 restartMode=3；后端/中间件不要因为模板开了浏览器打开就保留，传 openEnabled=false）", json!({
+        c("add_service_from_template", "从模板添加服务。按当前项目实际情况重新判断，不要直接沿用模板：可选 restartMode/showFileTree/openEnabled/openPort，显式传了就覆盖模板值（代码服务常传 restartMode=3、showFileTree=true；后端/中间件不要因为模板开了浏览器打开就保留，传 openEnabled=false、showFileTree=false）；省略 = 沿用模板", json!({
             "projectId": "string", "templateId": "string",
-            "restartMode": "number?", "openEnabled": "bool?", "openPort": "number?"
+            "restartMode": "number?", "showFileTree": "bool?",
+            "openEnabled": "bool?", "openPort": "number?"
         }), false),
         c("create_service_template", "新建模板", json!({
             "name": "string", "command": "string", "cwd": "string",
@@ -474,6 +475,20 @@ fn optional_open_settings(
     Ok((enabled, port))
 }
 
+/// 读取 MCP 创建服务的目录树展示开关；缺省 = None。
+///
+/// `add_service` 必须显式传（源码型服务 true，中间件/基础设施 false）；
+/// 模板创建省略 = 沿用模板。界面自己的新建服务不经过这里。
+fn optional_show_file_tree(params: &Value, command: &str) -> Result<Option<bool>, String> {
+    match params.get("showFileTree") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("{command} 的 showFileTree 必须是布尔值")),
+    }
+}
+
 fn restart_mode_label(mode: i64) -> &'static str {
     match mode {
         0 => "0（关闭监听）",
@@ -529,8 +544,9 @@ pub async fn invoke(
         }
     }
 
-    // 创建服务的两个判断先校验：非法值不该先弹确认框再报错。
-    // add_service 必须显式给出 restartMode（不能无脑默认 3）；模板可省略（沿用模板）。
+    // 创建服务的开关先校验：非法值不该先弹确认框再报错。
+    // add_service 必须显式给出 restartMode/showFileTree（不能无脑套默认值）；
+    // 模板可省略（沿用模板）。
     if command == "add_service" {
         if optional_restart_mode(params, command)?.is_none() {
             return Err(
@@ -539,9 +555,17 @@ pub async fn invoke(
                     .into(),
             );
         }
+        if optional_show_file_tree(params, command)?.is_none() {
+            return Err(
+                "add_service 必须传 showFileTree：源码型服务（前端/后端代码工程）传 true，\
+                 中间件/基础设施/构建脚本传 false"
+                    .into(),
+            );
+        }
         optional_open_settings(params, command)?;
     } else if command == "add_service_from_template" {
         optional_restart_mode(params, command)?;
+        optional_show_file_tree(params, command)?;
         optional_open_settings(params, command)?;
     }
 
@@ -650,17 +674,26 @@ pub async fn invoke(
         }
         "add_service_from_template" => {
             let mode = optional_restart_mode(params, command)?;
+            let show_file_tree = optional_show_file_tree(params, command)?;
             let (open_enabled, open_port) = optional_open_settings(params, command)?;
             let mut svc = crate::commands::service::add_service_from_template(
                 state.clone(),
                 s("projectId")?,
                 s("templateId")?,
             )?;
-            // 省略 = 沿用模板；显式传了才覆盖。AI 需要按服务类型判断，而不是一律套 3。
+            // 省略 = 沿用模板；显式传了才覆盖。AI 需要按服务类型判断，而不是一律套模板值。
             if let Some(mode) = mode {
                 if svc.restart_mode != mode {
                     crate::commands::service::set_service_restart_mode(&state.db, &svc.id, mode)?;
                     svc.restart_mode = mode;
+                }
+            }
+            if let Some(show) = show_file_tree {
+                if svc.show_file_tree != show {
+                    crate::commands::service::set_service_show_file_tree(
+                        &state.db, &svc.id, show,
+                    )?;
+                    svc.show_file_tree = show;
                 }
             }
             if open_enabled.is_some() || open_port.is_some() {
@@ -1181,6 +1214,37 @@ mod tests {
         );
         assert!(optional_open_settings(&json!({ "openEnabled": "true" }), "add_service").is_err());
         assert!(optional_open_settings(&json!({ "openPort": 70000 }), "add_service").is_err());
+    }
+
+    /// 目录树开关同 restartMode 一样按服务判断：缺省 = None（add_service 要求必填），
+    /// 类型错误拒绝；从模板添加省略则沿用模板。
+    #[test]
+    fn mcp_creation_show_file_tree_is_explicit() {
+        assert_eq!(optional_show_file_tree(&json!({}), "add_service").unwrap(), None);
+        assert_eq!(
+            optional_show_file_tree(&json!({ "showFileTree": true }), "add_service").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            optional_show_file_tree(&json!({ "showFileTree": false }), "add_service_from_template")
+                .unwrap(),
+            Some(false)
+        );
+        assert!(optional_show_file_tree(&json!({ "showFileTree": "true" }), "add_service").is_err());
+    }
+
+    /// 目录里必须列出 showFileTree（模型只通过 nexus_commands 发现参数）；
+    /// 否则 AI 走 nexus_invoke 时不知道要判断目录树。
+    #[test]
+    fn add_service_catalog_lists_show_file_tree() {
+        let cat = catalog();
+        let add = cat["commands"]
+            .as_array()
+            .expect("commands 是数组")
+            .iter()
+            .find(|e| e["name"].as_str() == Some("add_service"))
+            .expect("目录缺少 add_service");
+        assert!(add["params"].get("showFileTree").is_some(), "add_service 未列出 showFileTree");
     }
 
     /// 项目边界：直接带 projectId / 项目 id / 服务 id 三类都要解析出目标项目；

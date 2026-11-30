@@ -48,6 +48,8 @@ export interface ServiceDraftPayload {
   env_vars: string;
   /** AI 按服务判断后下发（代码服务 3，中间件/基础设施 0）；面板里可改 */
   restart_mode: number;
+  /** AI 按服务判断：源码型服务为 true，中间件/基础设施/脚本为 false */
+  show_file_tree: boolean;
   /** AI 按服务判断：只有浏览器可访问的前端/门户才为 true */
   open_enabled: boolean;
   /** 浏览器打开端口；0 = 自动 */
@@ -287,6 +289,8 @@ function splitStep(text: string): { step: string | null; summary: string; raw: s
 export interface DshVersionInfo {
   /** dsh CLI 是否已安装 */
   dsh_found: boolean;
+  /** 当前生效的运行时来源：manual = 用户手动指定（Nexus 不能代为升级） */
+  source: RuntimeSource | null;
   /** 本地安装版本（dsh --version 解析；未安装/解析失败为 null） */
   current: string | null;
   /** npm registry 最新稳定版 */

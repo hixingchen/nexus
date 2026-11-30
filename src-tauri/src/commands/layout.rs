@@ -86,6 +86,14 @@ const KEEP_ON_RESET: &[&str] = &[
     "editor_font_size",
     "ai_session_mode",
     "update_skipped_version",
+    // dsh 更新提示的缓存与"跳过此版本"（与上面的应用更新同语义）：重置布局不该
+    // 让已经跳过的版本重新弹出来，也不该丢掉"上次查到的最新版"
+    "dsh_update_latest",
+    "dsh_update_current",
+    "dsh_update_outdated",
+    "dsh_update_source",
+    "dsh_update_checked_at",
+    "dsh_update_skipped_version",
     KEY_NPM_REGISTRY,
     // 安全偏好，不是几何：用户明确关掉确认后，「恢复默认布局」不该悄悄把它打开
     KEY_MCP_CONFIRM,

@@ -19,7 +19,10 @@ import { reportError } from '../../utils/error';
 import { showNotification } from '../ui/Toast';
 import { RobotIcon } from './RobotIcon';
 import { UpdateControl } from './UpdateControl';
+import { DshUpdateBanner } from './DshUpdateBanner';
 import { AiErrorCard } from './AiErrorCard';
+import { useDshUpdateNotice } from '../../hooks/useDshUpdateNotice';
+import { selectDshUpdateVersion, useDshUpdateStore } from '../../stores/dshUpdateStore';
 
 interface AiPanelProps {
   /** 当前项目的工作目录（dsh web 会话根）；null = 未选项目 */
@@ -201,6 +204,17 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
   const [progress, setProgress] = useState<RuntimeProgress | null>(null);
   /** 运行时安装/重装进行中：按钮禁用防重复点，面板主体让位给进度 */
   const [runtimeBusy, setRuntimeBusy] = useState(false);
+
+  // 更新弹窗显隐上提到面板层：头部按钮与顶部横幅的「查看更新」打开同一个弹窗
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  /** 静默检查发现的 dsh 新版本（跳过该版本后为空） */
+  const dshUpdateVersion = useDshUpdateStore(selectDshUpdateVersion);
+  const dshUpdateCurrent = useDshUpdateStore((s) => s.current);
+  const dshUpdateSource = useDshUpdateStore((s) => s.source);
+  /** 横幅只在有新版且不在安装中时显示；关闭状态由横幅组件按版本号局部管理 */
+  const showDshUpdateBanner = !!dshUpdateVersion && !installing;
+  // 启动后静默检查 + 面板重开时按 TTL 刷新；结果同时供红点/横幅使用
+  useDshUpdateNotice();
 
   const dockRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; w: number } | null>(null);
@@ -475,13 +489,14 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
     }
   }, [anyModalOpen]);
 
-  // 面板宽度变化（拖拽松手落 store）→ WebView 重贴槽位（守卫版：窗口事件/低频率）
+  // 面板宽度变化（拖拽松手落 store）/ 更新横幅显隐 → WebView 重贴槽位
+  // （横幅在 DOM 里占一行，槽位矩形会变；原生 WebView 不会自己跟随布局）
   useEffect(() => {
     if (panelOpen && wvReady && syncRef.current && slotRef.current) {
       void guardedRelayout(syncRef.current, slotRef.current);
     }
-    // 依赖即触发源：面板宽度落 store 后重贴一次；同步器/槽位 ref 变化不触发重贴
-  }, [panelOpen, wvReady, panelWidth]);
+    // 依赖即触发源：面板宽度落 store、横幅出现/消失后重贴一次；同步器/槽位 ref 变化不触发
+  }, [panelOpen, wvReady, panelWidth, showDshUpdateBanner]);
 
   /** 由鼠标 X 计算夹取后的宽度（主内容至少留 420px） */
   const clampWidth = (startX: number, startW: number, curX: number) => {
@@ -664,6 +679,8 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
       if (sessionWasStopped) await st.stop();
       await aiService.upgrade();
       useAiStore.getState().setInstalling(false);
+      // 装的就是 @latest：立刻撤掉红点/横幅，不等下一次联网检查
+      useDshUpdateStore.getState().clearOutdated();
       showNotification({ variant: 'success', title: 'dsh 安装完成', duration: 3000 });
       restoreAfterInstall(wasOpen, sessionWasStopped);
     } catch (e) {
@@ -803,7 +820,11 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
             </svg>
           </button>
           {/* 检查更新（dsh 引擎版本）：确认升级后由 onInstall 统一走面板主体进度 */}
-          <UpdateControl onInstall={() => void handleInstallDsh()} />
+          <UpdateControl
+            open={updateModalOpen}
+            onOpenChange={setUpdateModalOpen}
+            onInstall={() => void handleInstallDsh()}
+          />
           {/* 在系统浏览器中打开当前会话（URL 自带 token，握手后即登录）：
               无会话时点击为空操作、title 说明原因（不用 disabled，Chromium 对 disabled 元素不弹 title） */}
           <button
@@ -838,6 +859,20 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
             </svg>
           </button>
         </div>
+
+        {/* ── 更新横幅（B 方案）──
+            常驻红点已在头部更新按钮与项目服务区的 AI 开关上；这条横幅只在面板里
+            给出可操作的升级入口。key=版本号：换新版会重新出现，用户点 × 只关本次 */}
+        {showDshUpdateBanner && dshUpdateVersion && (
+          <DshUpdateBanner
+            key={dshUpdateVersion}
+            version={dshUpdateVersion}
+            current={dshUpdateCurrent}
+            manual={dshUpdateSource === 'manual'}
+            onView={() => setUpdateModalOpen(true)}
+            onSkip={() => useDshUpdateStore.getState().skip(dshUpdateVersion)}
+          />
+        )}
 
         {/* ── 内容区 ──
              分支顺序即防闪烁策略：lastError → 会话内容 → 项目引导 → spinner。

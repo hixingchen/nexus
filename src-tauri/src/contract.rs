@@ -125,6 +125,7 @@ fn test_response_dtos_are_snake_case() {
         watch_exclude: "".into(),
         env_vars: "".into(),
         restart_mode: 3,
+        show_file_tree: true,
         open_enabled: false,
         open_port: 0,
     };
@@ -140,6 +141,7 @@ fn test_response_dtos_are_snake_case() {
             "watch_exclude",
             "env_vars",
             "restart_mode",
+            "show_file_tree",
             "open_enabled",
             "open_port"
         ])
@@ -172,11 +174,27 @@ fn test_response_dtos_are_snake_case() {
     // dsh 版本信息（面板「检查更新」）
     let info = DshVersionInfo {
         dsh_found: true,
+        source: None,
         current: None,
         latest: None,
         outdated: false,
     };
-    assert_eq!(keys_of(&info), sorted(&["dsh_found", "current", "latest", "outdated"]));
+    assert_eq!(
+        keys_of(&info),
+        sorted(&["dsh_found", "source", "current", "latest", "outdated"])
+    );
+    // 前端按字面量 'manual' 判断"不能代为升级"：序列化口径必须钉住
+    let manual = DshVersionInfo {
+        dsh_found: true,
+        source: Some(crate::core::runtime::RuntimeSource::Manual),
+        current: None,
+        latest: None,
+        outdated: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&manual).expect("序列化")["source"],
+        "manual"
+    );
 
     // AI 运行时状态（设置 > AI 运行时）
     let runtime_status = AiRuntimeStatus {

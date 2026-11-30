@@ -66,6 +66,24 @@ export const LAYOUT_KEYS = {
    */
   updateSkippedVersion: 'update_skipped_version',
   /**
+   * 最近一次自动检查到的 dsh 版本信息（AI 面板红点/横幅据此在启动瞬间就能显示，
+   * 不必等本次联网查询回来；`dsh_update_outdated` 为 '1'/'0'）。
+   */
+  dshUpdateLatest: 'dsh_update_latest',
+  dshUpdateCurrent: 'dsh_update_current',
+  dshUpdateOutdated: 'dsh_update_outdated',
+  /** 当前生效的运行时来源（'manual' / 'private'）：手动那份 Nexus 不能代为升级 */
+  dshUpdateSource: 'dsh_update_source',
+  /** 上次成功检查的时间戳（ms）；配合 24h TTL 决定面板再打开时是否需要重查 */
+  dshUpdateCheckedAt: 'dsh_update_checked_at',
+  /**
+   * 用户点过「跳过此版本」的 dsh 版本号。
+   *
+   * 与 `updateSkippedVersion` 同语义：只影响自动提示，手动「检查更新」永远显示结果；
+   * 下一个版本仍会提示。`reset_layout` 不清它。
+   */
+  dshUpdateSkippedVersion: 'dsh_update_skipped_version',
+  /**
    * 关闭窗口时最小化到托盘：`'1'` = 隐藏到托盘，缺省/`'0'` = 直接退出（默认）。
    *
    * 与 AI 偏好同理：不是面板几何，`reset_layout` 的保留清单

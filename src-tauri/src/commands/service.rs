@@ -337,6 +337,29 @@ pub(crate) fn set_service_restart_mode(
     })
 }
 
+/// MCP 创建服务后的目录树展示覆盖（模板路径）。
+///
+/// 只改 `show_file_tree`：服务刚创建，尚未启动/挂监听；模板里的值可能来自别的
+/// 项目（如中间件模板带着目录树），AI 需要按当前服务类型重新判断。
+pub(crate) fn set_service_show_file_tree(
+    db: &Database,
+    service_id: &str,
+    show: bool,
+) -> Result<(), String> {
+    db.with_conn(|conn| {
+        let affected = conn
+            .execute(
+                "UPDATE services SET show_file_tree=?1 WHERE id=?2",
+                rusqlite::params![if show { 1 } else { 0 }, service_id],
+            )
+            .map_err(|e| format!("更新服务目录树设置失败: {}", e))?;
+        if affected == 0 {
+            return Err("服务不存在".into());
+        }
+        Ok(())
+    })
+}
+
 /// MCP 创建服务后的浏览器打开设置覆盖（模板路径）。
 ///
 /// 只改 `open_enabled/open_port`：服务刚创建，尚未启动/挂监听；仍走端口合法性与
@@ -1111,6 +1134,29 @@ mod tests {
 
         assert!(set_service_restart_mode(&db, &svc.id, 4).is_err(), "越界值必须拒绝");
         assert!(set_service_restart_mode(&db, "missing", 3).is_err(), "服务不存在必须报错");
+    }
+
+    /// MCP 从模板创建服务后覆盖目录树展示：只改这一列，服务不存在要报错。
+    #[test]
+    fn set_service_show_file_tree_updates_row() {
+        let db = test_db();
+        let svc = insert_service_row(&db, &add_params("S", "C:/s"), "C:/s", "[]")
+            .expect("插入服务");
+        assert!(!svc.show_file_tree);
+
+        set_service_show_file_tree(&db, &svc.id, true).expect("打开目录树");
+        let got = db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT show_file_tree FROM services WHERE id=?1",
+                [&svc.id],
+                |r| r.get::<_, i32>(0),
+            )
+            .map_err(|e| e.to_string())
+        }).expect("读回");
+        assert_eq!(got, 1);
+
+        set_service_show_file_tree(&db, &svc.id, false).expect("关闭目录树");
+        assert!(set_service_show_file_tree(&db, "missing", true).is_err(), "服务不存在必须报错");
     }
 
     /// MCP 从模板创建服务后覆盖浏览器打开设置：校验端口并写回。

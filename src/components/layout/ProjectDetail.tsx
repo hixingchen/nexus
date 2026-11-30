@@ -38,6 +38,8 @@ import { SortableContext, arrayMove, sortableKeyboardCoordinates, verticalListSo
 import { useProjectDetail } from '../../hooks/useProjectDetail';
 import { useEditorStore, selectMdPreviewOnActiveTab } from '../../stores/editor';
 import { useAiStore, selectAiRunningHere, selectAiPanelVisible } from '../../stores/aiStore';
+import { selectDshUpdateVersion, useDshUpdateStore } from '../../stores/dshUpdateStore';
+import { formatDshVersion } from '../../utils/dshUpdate';
 import { RobotIcon } from '../ai/RobotIcon';
 import { openToolsApi, parseToolCommands, serviceApi, type FailedService, type RunningService, type Service, type ServiceTemplate } from '../../services/service';
 import type { NexusDataChanged, ServiceDraftPayload } from '../../services/aiService';
@@ -348,8 +350,9 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
       setEditingService({
         id: '', project_id: d.project_id, name: d.name, command: d.command, cwd: d.cwd,
         watch_paths: d.watch_paths, watch_include: d.watch_include, watch_exclude: d.watch_exclude,
-        // AI 按服务判断后下发；旧后端没有这些字段时按安全默认（不重启/不开浏览器）
-        env_vars: d.env_vars, restart_mode: d.restart_mode ?? 0, enabled: true, show_file_tree: false,
+        // AI 按服务判断后下发；旧后端没有这些字段时按安全默认（不重启/不显示目录树/不开浏览器）
+        env_vars: d.env_vars, restart_mode: d.restart_mode ?? 0, enabled: true,
+        show_file_tree: d.show_file_tree ?? false,
         open_enabled: d.open_enabled ?? false, open_port: d.open_port ?? 0,
         sort_index: 0, tool_commands: '[]',
         boot_enabled: false, boot_order: 0, boot_check: '', boot_required: false,
@@ -809,6 +812,8 @@ function CollapsedView({
   const aiRunning = useAiStore(selectAiRunningHere);
   /** 面板是否真的显示（安装进度会强制撑开面板，与 RestartConfirm 判定同源） */
   const aiPanelVisible = useAiStore(selectAiPanelVisible);
+  /** dsh 有新版本：红点挂在 AI 开关上，面板收起也能看到 */
+  const dshUpdateVersion = useDshUpdateStore(selectDshUpdateVersion);
   const toggleAi = () => useAiStore.getState().togglePanel();
 
   /** 右键菜单指向的服务（null = 菜单没开） */
@@ -836,15 +841,18 @@ function CollapsedView({
           <PanelToggleIcon size={13} />
         </button>
         <button
-          className={'w-6 h-6 flex items-center justify-center rounded-md transition-colors ' + (
+          className={'relative w-6 h-6 flex items-center justify-center rounded-md transition-colors ' + (
             aiPanelVisible ? 'text-nexus-accent bg-nexus-accent/15'
             : aiRunning ? 'text-nexus-accent hover:bg-nexus-hover/40'
             : 'text-nexus-muted hover:bg-nexus-hover/40 hover:text-nexus-text'
           )}
-          title={aiRunning ? `AI 助手（运行中）${aiPanelVisible ? ' · 点击隐藏' : ' · 点击显示'}` : 'AI 助手（未运行）'}
+          title={`${aiRunning ? `AI 助手（运行中）${aiPanelVisible ? ' · 点击隐藏' : ' · 点击显示'}` : 'AI 助手（未运行）'}${dshUpdateVersion ? ` · dsh 有新版本 ${formatDshVersion(dshUpdateVersion)}` : ''}`}
           onClick={toggleAi}
         >
           <RobotIcon size={13} />
+          {dshUpdateVersion && (
+            <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-nexus-warning" aria-hidden />
+          )}
         </button>
       </div>
 
@@ -1029,6 +1037,8 @@ function ServiceSection({
   // 选中底色只在面板展开时给，收起时会话照跑但只亮不选中
   const aiRunning = useAiStore(selectAiRunningHere);
   const aiPanelVisible = useAiStore(selectAiPanelVisible);
+  /** dsh 有新版本：红点挂在 AI 开关上，面板收起也能看到 */
+  const dshUpdateVersion = useDshUpdateStore(selectDshUpdateVersion);
   const toggleAi = () => useAiStore.getState().togglePanel();
   // dnd-kit 拖拽排序：长按 250ms 激活（delay 期间移动超过 5px 则取消，视为普通点击），
   // 快速点击照常打开编辑面板
@@ -1062,15 +1072,18 @@ function ServiceSection({
         </div>
         <div className="flex items-center gap-1">
           <button
-            className={'p-1.5 rounded-md flex-shrink-0 transition-colors ' + (
+            className={'relative p-1.5 rounded-md flex-shrink-0 transition-colors ' + (
               aiPanelVisible ? 'text-nexus-accent bg-nexus-accent/15'
               : aiRunning ? 'text-nexus-accent hover:bg-nexus-hover/50'
               : 'text-nexus-muted hover:text-nexus-text hover:bg-nexus-hover/50'
             )}
-            title={aiRunning ? `AI 助手（运行中）${aiPanelVisible ? ' · 点击隐藏' : ' · 点击显示'}` : 'AI 助手（未运行）'}
+            title={`${aiRunning ? `AI 助手（运行中）${aiPanelVisible ? ' · 点击隐藏' : ' · 点击显示'}` : 'AI 助手（未运行）'}${dshUpdateVersion ? ` · dsh 有新版本 ${formatDshVersion(dshUpdateVersion)}` : ''}`}
             onClick={toggleAi}
           >
             <RobotIcon size={15} />
+            {dshUpdateVersion && (
+              <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-nexus-warning" aria-hidden />
+            )}
           </button>
           <button
             className="p-1.5 text-nexus-muted hover:text-nexus-text rounded-md hover:bg-nexus-hover/50 flex-shrink-0"

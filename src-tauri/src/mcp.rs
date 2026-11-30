@@ -74,6 +74,8 @@ pub struct ServiceDraftPayload {
     pub env_vars: String,
     /// AI 按服务判断后下发（代码服务 3，中间件/基础设施 0）；用户在面板里可改
     pub restart_mode: i32,
+    /// 是否在项目列表中显示目录树；AI 按服务判断（源码型服务开，中间件/基础设施关）
+    pub show_file_tree: bool,
     /// 是否允许在浏览器中打开；AI 按服务判断，默认关
     pub open_enabled: bool,
     /// 浏览器打开端口；0 = 自动
@@ -723,6 +725,9 @@ struct PrepareAddServiceArgs {
     /// 重启模式；**必填**——AI 判断：代码服务 3，中间件/基础设施 0
     #[serde(default, alias = "restartMode")]
     restart_mode: Option<i32>,
+    /// 是否显示目录树；**必填**——AI 判断：源码型服务 true，中间件/基础设施/脚本 false
+    #[serde(default, alias = "showFileTree")]
+    show_file_tree: Option<bool>,
     /// 是否允许在浏览器中打开；只有浏览器可访问的前端/门户才开
     #[serde(default, alias = "openEnabled")]
     open_enabled: Option<bool>,
@@ -896,7 +901,7 @@ impl NexusMcpServer {
                         "watch_include": { "type": "string", "description": "包含 glob（每行一个，按文件名匹配；默认 *）；省略则保持不变" },
                         "watch_exclude": { "type": "string", "description": "排除规则（每行一个；字面目录名匹配任意层级，*.ext 按文件名匹配；不支持 ** 复杂 glob）；省略则保持不变" },
                         "enabled": { "type": "boolean", "description": "是否跟随 start_project 一起启动；false 仍可单独 start；省略则保持不变" },
-                        "show_file_tree": { "type": "boolean", "description": "是否在项目列表显示该服务的目录树；仅源码型服务需要；省略则保持不变" },
+                        "show_file_tree": { "type": "boolean", "description": "是否在项目列表显示该服务的目录树；按实际情况判断：源码型服务（前端/后端代码工程）true，中间件/基础设施/构建脚本 false；省略则保持不变" },
                         "restart_mode": {
                             "type": "integer",
                             "minimum": 0,
@@ -938,7 +943,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。必须按服务类型判断 restart_mode 和 open_enabled，不要一律打开；open_enabled 省略 = 关闭，前端/门户才传 true。其余属性（enabled/show_file_tree/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；open_enabled 省略 = 关闭，前端/门户才传 true。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -959,7 +964,11 @@ impl NexusMcpServer {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 3,
-                            "description": "必填。按服务判断：代码会被 AI 修改、改完需要重启的服务传 3（仅 AI 修改后重启）；中间件/基础设施/不需要重启的传 0"
+                            "description": "必填。按实际服务判断：代码会被 AI 修改、改完需要重启的服务传 3（仅 AI 修改后重启）；中间件/基础设施/不需要重启的传 0"
+                        },
+                        "show_file_tree": {
+                            "type": "boolean",
+                            "description": "必填。是否在项目列表中显示该服务的目录树：源码型服务（前端/后端代码工程，AI 会改其中的代码）传 true；中间件/基础设施（数据库/缓存/注册中心等）、构建/脚本服务传 false"
                         },
                         "open_enabled": {
                             "type": "boolean",
@@ -972,7 +981,7 @@ impl NexusMcpServer {
                             "description": "浏览器打开端口；0 = 自动，非 0 时项目内唯一。只有 open_enabled=true 时才有意义"
                         }
                     },
-                    "required": ["name", "command", "restart_mode"],
+                    "required": ["name", "command", "restart_mode", "show_file_tree"],
                     "additionalProperties": false
                 })),
             ),
@@ -1810,6 +1819,15 @@ impl NexusMcpServer {
                     .into(),
             ),
         };
+        // 目录树同样按服务判断：源码工程要能在项目列表里展开，中间件/脚本不该显示。
+        let show_file_tree = match args.show_file_tree {
+            Some(v) => v,
+            None => return Err(
+                "必须判断该服务是否需要显示目录树：源码型服务（前端/后端代码工程）传 true，\
+                 中间件/基础设施/构建脚本传 false"
+                    .into(),
+            ),
+        };
         // 浏览器打开同样按服务判断：只有前端/门户才开，后端 API/中间件保持关闭。
         let open_enabled = args.open_enabled.unwrap_or(false);
         let open_port = args.open_port.unwrap_or(0);
@@ -1842,19 +1860,21 @@ impl NexusMcpServer {
                     watch_exclude,
                     env_vars,
                     restart_mode,
+                    show_file_tree,
                     open_enabled,
                     open_port,
                 },
             )
             .map_err(|e| format!("打开服务编辑面板失败: {}", e))?;
         log::info!(
-            "[mcp] 已打开「添加服务」预填面板（{}，restart_mode={}，open_enabled={}，open_port={}）",
-            name, restart_mode, open_enabled, open_port
+            "[mcp] 已打开「添加服务」预填面板（{}，restart_mode={}，show_file_tree={}，open_enabled={}，open_port={}）",
+            name, restart_mode, show_file_tree, open_enabled, open_port
         );
         Ok(json!({
             "ok": true,
             "opened": true,
             "restart_mode": restart_mode,
+            "show_file_tree": show_file_tree,
             "open_enabled": open_enabled,
             "open_port": open_port,
             "note": "已打开预填的「添加服务」面板，等待用户检查并点「保存」；服务尚未创建",
@@ -1900,16 +1920,20 @@ impl ServerHandler for NexusMcpServer {
                  代码修改完成后（本轮结束前），如果改动过任何文件，必须调用 \
                  restart_services_after_edit 并传入本轮修改文件的绝对路径；没有改文件就不要调用。\
                  人工改代码不需要你调用它。\
-                 新建服务时必须按服务类型判断两个开关，不要一律打开：\
-                 ① 代码会被你修改、改完需要重启的服务 restart_mode 传 3（仅 AI 修改后重启）；\
+                 新建/从模板添加服务时，每个选项都要按项目实际情况判断，不要照抄默认值或模板值：\
+                 先读项目里的启动入口（package.json scripts、pom.xml/build.gradle、Dockerfile、\
+                 docker-compose、README）分清哪些是源码服务、哪些是中间件/基础设施，再逐项配置。\
+                 ① restart_mode：代码会被你修改、改完需要重启的服务传 3（仅 AI 修改后重启）；\
                  中间件/基础设施/不需要重启的传 0。\
-                 ② 只有浏览器可访问的前端/门户才开 open_enabled 并给 open_port；\
+                 ② show_file_tree：源码型服务（前端/后端代码工程）传 true；\
+                 中间件/基础设施、构建/脚本服务传 false。\
+                 ③ open_enabled：只有浏览器可访问的前端/门户才开并给 open_port；\
                  后端 API、中间件、构建/脚本服务保持关闭（false/0）；省略 open_enabled 按关闭处理。\
                  服务属性选择：command 写完整构建+启动；cwd 用服务模块目录；\
                  watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
                  watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
                  env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
-                 enabled 控制是否跟随 start_project；show_file_tree 只给源码型服务；\
+                 enabled 控制是否跟随 start_project；\
                  health_check 给有明确就绪标志（端口/日志关键字）的服务；crash_restart 默认开；\
                  tool_commands 放构建/清理/安装，不放启动命令；boot_* 只给需要登录自启的服务。\
                  项目管理：path 用已存在的工作区根；改路径不会自动改服务 cwd/watch_paths；\
@@ -1918,7 +1942,9 @@ impl ServerHandler for NexusMcpServer {
                  服务配置问题优先用语义 update_service（已覆盖命令/监听/模式/工具命令/开机启动等，增量修改）；\
                  只有改服务顺序（reorder_services）或绑定打开工具（set_service_open_tool）等语义工具未覆盖的操作才用 nexus_invoke。\
                  修改后调用 restart_service 重试；最多重试 3 次，无法解决就如实报告，不要无限循环。\
-                 添加服务可直接用 nexus_invoke 调 add_service，也可用 prepare_add_service 打开预填面板。\
+                 添加服务可直接用 nexus_invoke 调 add_service，也可用 prepare_add_service 打开预填面板；\
+                 从模板添加（add_service_from_template）时显式传 restartMode/openEnabled/showFileTree，\
+                 覆盖模板里不符合当前项目的值。\
                  run_tool_command 可能长时间运行；若超时，命令可能仍在后台跑，不要立即重跑，先查日志。",
             )
     }
@@ -2209,6 +2235,47 @@ mod tests {
         assert_eq!(normalize_path("C:/Work/Demo/"), "c:\\work\\demo");
         assert_eq!(normalize_path("C:\\Work\\Demo"), "c:\\work\\demo");
         assert_eq!(normalize_path("C:\\"), "c:\\");
+    }
+
+    /// prepare_add_service 的参数键同时接受 snake_case / camelCase；
+    /// 目录树开关缺省时保持 None，由执行分支显式报错（不能静默按 false 预填）。
+    #[test]
+    fn prepare_add_service_args_accept_both_casings() {
+        let snake: PrepareAddServiceArgs = serde_json::from_value(json!({
+            "name": "web", "command": "npm run dev", "restart_mode": 3, "show_file_tree": true
+        }))
+        .expect("snake_case");
+        assert_eq!(snake.restart_mode, Some(3));
+        assert_eq!(snake.show_file_tree, Some(true));
+
+        let camel: PrepareAddServiceArgs = serde_json::from_value(json!({
+            "name": "web", "command": "npm run dev", "restartMode": 3, "showFileTree": false
+        }))
+        .expect("camelCase");
+        assert_eq!(camel.show_file_tree, Some(false));
+        assert!(camel.open_enabled.is_none());
+    }
+
+    /// 工具 schema 必须把 show_file_tree 暴露给模型并标为必填：
+    /// 模型只按 schema 填参，漏了这项它就会走"不传 = 默认 false"。
+    #[test]
+    fn prepare_add_service_schema_requires_show_file_tree() {
+        let tool = NexusMcpServer::tools()
+            .into_iter()
+            .find(|t| t.name.as_ref() == "prepare_add_service")
+            .expect("工具存在");
+        let schema = &tool.input_schema;
+        assert!(
+            schema["properties"].get("show_file_tree").is_some(),
+            "schema 缺少 show_file_tree: {}",
+            Value::Object((**schema).clone())
+        );
+        let required = schema["required"].as_array().expect("required 是数组");
+        assert!(
+            required.iter().any(|v| v.as_str() == Some("show_file_tree")),
+            "show_file_tree 必须标为必填: {}",
+            Value::Object((**schema).clone())
+        );
     }
 
     /// dsh 会话 patch 必须同时包含 MCP 客户端和回合结束插件；少一个 entry 就等于
