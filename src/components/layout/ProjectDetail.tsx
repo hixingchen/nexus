@@ -355,6 +355,8 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
         show_file_tree: d.show_file_tree ?? false,
         open_enabled: d.open_enabled ?? false, open_port: d.open_port ?? 0,
         sort_index: 0, tool_commands: '[]',
+        build_command: d.build_command ?? '',
+        build_timeout_secs: d.build_timeout_secs ?? 600,
         boot_enabled: false, boot_order: 0, boot_check: '', boot_required: false,
         boot_credential_mode: 's4u',
       });
@@ -909,6 +911,10 @@ function CollapsedView({
           onStart={() => void runAction(menuSvc, 'start')}
           onStop={() => void runAction(menuSvc, 'stop')}
           onRestart={() => void runAction(menuSvc, 'restart')}
+          // 构建并启动：与展开态卡片同口径（未运行 + 配置了构建命令）
+          onBuildStart={!isServiceRunning(menuSvc) && (menuSvc.build_command ?? '').trim() !== ''
+            ? () => void runAction(menuSvc, 'buildStart')
+            : undefined}
           onOpenWithTool={() => { void openToolsApi.openWith(menuSvc.id).catch(e => reportError('用工具打开失败', e)); }}
           onOpenInExplorer={() => void openInExplorer(menuSvc.cwd)}
           onOpenTerminal={() => void openTerminal(menuSvc.cwd)}

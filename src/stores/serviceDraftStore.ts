@@ -33,6 +33,10 @@ export interface ServiceFormDraft {
   /** 指定打开端口；0 = 自动 */
   openPort: number;
   toolCommands: ToolCommand[];
+  /** 重启前构建命令（空 = 不构建；只在重启路径执行） */
+  buildCommand: string;
+  /** 构建超时（秒）：0 = 不限制 */
+  buildTimeoutSecs: number;
   /** 模板模式的默认打开工具（服务模式不使用） */
   tplToolId: string;
   /** 开机启动（模板模式不使用；模板不携带开机语义） */

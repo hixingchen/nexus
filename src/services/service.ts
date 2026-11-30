@@ -72,6 +72,10 @@ export interface Service {
   open_port?: number;
   sort_index: number;
   tool_commands: string;  // JSON array of ToolCommand
+  /** 重启前构建命令（空串 = 不构建）；只在重启路径执行，启动/开机/崩溃恢复不执行 */
+  build_command?: string;
+  /** 构建超时（秒）：0 = 不限制；缺省 600 */
+  build_timeout_secs?: number;
   /** 是否由开机启动器在登录前启动（与 enabled「跟随项目启动」独立） */
   boot_enabled: boolean;
   /** 开机启动顺序（独立于展示排序 sort_index） */
@@ -164,6 +168,10 @@ export interface ServiceTemplate {
   open_enabled?: boolean;
   open_port?: number;
   tool_commands: string;
+  /** 重启前构建命令（空串 = 不构建）；从模板添加服务时复制 */
+  build_command?: string;
+  /** 构建超时（秒）：0 = 不限制；缺省 600 */
+  build_timeout_secs?: number;
   /** 模板携带的默认打开工具（从模板添加服务时复制为新服务绑定） */
   open_tool_id: string;
   /** 从模板添加服务时复制的崩溃自动重启开关（默认开） */
@@ -206,6 +214,10 @@ export const serviceApi = {
     envVars: string;
     restartMode: number;
     toolCommands: string;
+    /** 重启前构建命令（空/不传 = 不构建） */
+    buildCommand?: string;
+    /** 构建超时（秒）：不传 = 600；0 = 不限制 */
+    buildTimeoutSecs?: number;
     watchInclude?: string;
     watchExclude?: string;
     enabled?: boolean;
@@ -231,6 +243,8 @@ export const serviceApi = {
       envVars: params.envVars,
       restartMode: params.restartMode,
       toolCommands: params.toolCommands,
+      buildCommand: params.buildCommand,
+      buildTimeoutSecs: params.buildTimeoutSecs,
       watchInclude: params.watchInclude,
       watchExclude: params.watchExclude,
       enabled: params.enabled,
@@ -269,6 +283,10 @@ export const serviceApi = {
     openEnabled: boolean;
     openPort: number;
     toolCommands: string;
+    /** 重启前构建命令；不传 = 保持原值，空串 = 不构建 */
+    buildCommand?: string;
+    /** 构建超时（秒）；不传 = 保持原值 */
+    buildTimeoutSecs?: number;
     bootEnabled: boolean;
     bootOrder: number;
     bootCheck: string;
@@ -294,6 +312,8 @@ export const serviceApi = {
       openEnabled: params.openEnabled,
       openPort: params.openPort,
       toolCommands: params.toolCommands,
+      buildCommand: params.buildCommand,
+      buildTimeoutSecs: params.buildTimeoutSecs,
       bootEnabled: params.bootEnabled,
       bootOrder: params.bootOrder,
       bootCheck: params.bootCheck,
@@ -338,6 +358,10 @@ export const serviceApi = {
     openPort: number;
     toolCommands: string;
     openToolId: string;
+    /** 重启前构建命令；不传 = 保持原值 */
+    buildCommand?: string;
+    /** 构建超时（秒）；不传 = 保持原值 */
+    buildTimeoutSecs?: number;
     /** 崩溃后自动重启；不传 = 保持原值 */
     crashRestart?: boolean;
   }) => invoke<void>('update_service_template', {
@@ -357,6 +381,8 @@ export const serviceApi = {
       openPort: params.openPort,
       toolCommands: params.toolCommands,
       openToolId: params.openToolId,
+      buildCommand: params.buildCommand,
+      buildTimeoutSecs: params.buildTimeoutSecs,
       crashRestart: params.crashRestart,
     }
   }),
@@ -380,6 +406,10 @@ export const serviceApi = {
     openPort: number;
     toolCommands: string;
     openToolId: string;
+    /** 重启前构建命令；不传 = 不构建 */
+    buildCommand?: string;
+    /** 构建超时（秒）；不传 = 600 */
+    buildTimeoutSecs?: number;
     /** 崩溃后自动重启；不传 = 默认开启 */
     crashRestart?: boolean;
   }) => invoke<ServiceTemplate>('create_service_template', { params }),
@@ -530,9 +560,18 @@ export const processApi = {
   stop: (serviceId: string) =>
     invoke<void>('stop_service', { serviceId }),
 
-  /** 重启单个服务 */
+  /**
+   * 重启单个服务。
+   *
+   * 配置了「重启前构建命令」时会先停止服务再构建（输出进服务日志），成功才启动；
+   * 构建失败时服务保持停止，错误文本里带输出尾部。模式 1/2 的文件变更重启也走这里。
+   */
   restart: (serviceId: string) =>
     invoke<void>('restart_service', { serviceId }),
+
+  /** 构建并启动（仅未运行且配置了构建命令的服务）：先构建，成功才启动 */
+  buildAndStart: (serviceId: string) =>
+    invoke<void>('build_and_start_service', { serviceId }),
 
   /**
    * 启动前端口冲突预检：配置了 open_port 用它，否则用上次实际监听的端口。

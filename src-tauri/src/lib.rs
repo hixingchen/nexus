@@ -440,6 +440,7 @@ pub fn run() {
             commands::process::open_port_occupant,
             commands::process::stop_service,
             commands::process::restart_service,
+            commands::process::build_and_start_service,
             commands::process::unfollow_service_log,
             commands::process::start_project_services,
             commands::process::stop_project_services,

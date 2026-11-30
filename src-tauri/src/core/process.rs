@@ -21,7 +21,9 @@ pub(crate) use super::logtext::read_log_lines;
 // 本模块自身用到的（路径随拆分变为 core::logfollow / core::logpipe）
 use super::health::HealthCheck;
 use super::logfollow::{system_time_from_millis, LogFollow, LogProbe};
-use super::logpipe::{append_system_line, spawn_log_reader, LogBuffers, LogKey};
+use super::logpipe::{
+    append_system_line, now_rfc3339_cached, push_log_line, spawn_log_reader, LogBuffers, LogKey,
+};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -261,8 +263,11 @@ impl ProcessManager {
         }
     }
 
-    /// 读显式停止代际（不存在 = 0）
-    fn stop_epoch(&self, key: &str) -> u64 {
+    /// 读显式停止代际（不存在 = 0）。
+    ///
+    /// 重启流程在"先停 → 构建 → 启动"之间用它复核：构建期间用户又点了停止，
+    /// 代际会变，构建完成后就不能再把服务拉起来。
+    pub(crate) fn stop_epoch(&self, key: &str) -> u64 {
         self.stop_epochs
             .lock()
             .map(|m| m.get(key).copied().unwrap_or(0))
@@ -675,6 +680,32 @@ impl ProcessManager {
         let lock = self.lifecycle_lock(spec.service_id);
         let _guard = lock_lifecycle(&lock, spec.service_id);
         self.restart_locked(spec, true)
+    }
+
+    /// 启动并**保留日志缓冲**（重启流程：构建输出已经写进缓冲，清掉会让用户看不到构建过程）。
+    ///
+    /// 与 `start` 只有 `clear_logs` 不同：构建日志与新进程输出连在一起，
+    /// 读起来是 "[build] 构建 → 新一轮输出"，正是排查时需要的上下文。
+    pub fn start_preserving_logs(&self, spec: ServiceSpawn<'_>) -> Result<(), String> {
+        let lock = self.lifecycle_lock(spec.service_id);
+        let _guard = lock_lifecycle(&lock, spec.service_id);
+        self.start_locked_with(spec, false)
+    }
+
+    /// 向服务日志缓冲追加外部来源的行（重启前构建输出），并经 sink 实时发射。
+    ///
+    /// 不经过进程 reader：构建没有 ProcessInfo；但缓冲与事件口径必须与进程输出一致
+    /// （seq 单调、按 50ms 批量由调用方的 flush 线程负责，这里只做一次批量写 + 发射）。
+    pub fn append_external_lines(&self, key: &str, stream: &str, texts: Vec<String>, sink: &LogSink) {
+        if texts.is_empty() { return; }
+        let log_key: LogKey = Arc::from(key);
+        let mut lines = Vec::with_capacity(texts.len());
+        for text in texts {
+            lines.push(push_log_line(
+                &self.log_buffers, &log_key, stream, text, now_rfc3339_cached(), false,
+            ));
+        }
+        sink(ServiceLogBatchPayload { service_key: key.to_string(), lines });
     }
 
     /// 崩溃自动重启：**保留崩溃日志**，且只在失败记录仍是 `expected_failure_timestamp`

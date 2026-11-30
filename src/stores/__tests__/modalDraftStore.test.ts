@@ -51,7 +51,7 @@ test('服务/模板草稿的清理不会误删弹窗草稿（两套键空间隔�
   const serviceDraft: ServiceFormDraft = {
     name: 'svc', command: 'run', cwd: 'C:/x', watchPaths: '', watchInclude: '*', watchExclude: '',
     envVars: '', restartMode: 0, enabled: true, showFileTree: false,
-    openEnabled: false, openPort: 0, toolCommands: [], tplToolId: '',
+    openEnabled: false, openPort: 0, toolCommands: [], buildCommand: '', buildTimeoutSecs: 600, tplToolId: '',
     bootEnabled: false, bootOrder: 0, bootCheckKind: 'none', bootCheckValue: '', bootRequired: false,
     bootCredentialMode: 's4u', healthCheckKind: 'none', healthCheckValue: '', crashRestart: true,
   };

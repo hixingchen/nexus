@@ -58,6 +58,14 @@ const StopIcon = () => (
   </svg>
 );
 
+/** 构建并启动：锤子 */
+const BuildIcon = () => (
+  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round">
+    <path d="M5.8 1.5l2.7 2.7-1.2 1.2L4.6 2.7z" /><path d="M4.2 3.1L1.5 5.8l1.4 1.4 2.7-2.7" />
+    <path d="M1.8 7.4l1 1" />
+  </svg>
+);
+
 /** 编辑服务：铅笔 */
 const EditIcon = () => (
   <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round">
@@ -91,6 +99,8 @@ interface ServiceContextMenuProps {
   onStart: () => void;
   onStop: () => void;
   onRestart: () => void;
+  /** 构建并启动：只在未运行且配置了构建命令时由调用方传入 */
+  onBuildStart?: () => void;
   onOpenWithTool: () => void;
   onOpenInExplorer: () => void;
   onOpenTerminal: () => void;
@@ -109,7 +119,7 @@ interface ServiceContextMenuProps {
 
 export function ServiceContextMenu({
   x, y, cwd, running, failed, followedLog, openToolName, toolCommands, onViewLog,
-  onStart, onStop, onRestart, onOpenWithTool, onOpenInExplorer, onOpenTerminal,
+  onStart, onStop, onRestart, onBuildStart, onOpenWithTool, onOpenInExplorer, onOpenTerminal,
   onRunCommand, onUnfollowLog, onEdit, onDelete, onClose,
 }: ServiceContextMenuProps) {
   /** 所有条目共用的收尾：先执行动作再关菜单（与各站点迁移前的写法一致） */
@@ -139,6 +149,9 @@ export function ServiceContextMenu({
           <>
             {onViewLog && <ContextMenuItem icon={<LogIcon />} label="查看失败日志" tone="error" truncate onClick={() => run(onViewLog)} />}
             <ContextMenuItem icon={<RestartIcon />} label="重新启动" tone="success" truncate onClick={() => run(onStart)} />
+            {onBuildStart && (
+              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate onClick={() => run(onBuildStart)} />
+            )}
             {/* 失败态也要能停止：收尾残留进程（含另开窗口的游离进程）并清掉失败标记。
                 与卡片那三个按钮逐项对齐（卡片 hover = 日志 / 重启 / 停止） */}
             <ContextMenuItem icon={<StopIcon />} label="停止服务" tone="error" truncate onClick={() => run(onStop)} />
@@ -146,7 +159,12 @@ export function ServiceContextMenu({
             {onEdit && <ContextMenuItem icon={<EditIcon />} label="编辑服务" truncate onClick={() => run(onEdit)} />}
           </>
         ) : (
-          <ContextMenuItem icon={<PlayIcon />} label="启动服务" tone="success" truncate onClick={() => run(onStart)} />
+          <>
+            <ContextMenuItem icon={<PlayIcon />} label="启动服务" tone="success" truncate onClick={() => run(onStart)} />
+            {onBuildStart && (
+              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate onClick={() => run(onBuildStart)} />
+            )}
+          </>
         )}
       </div>
 

@@ -44,7 +44,7 @@ const CRASH_RESTART_HINT_TEMPLATE =
 const INPUT_CLS = "w-full mt-1 px-2.5 py-1.5 text-[13px] bg-nexus-bg border border-nexus-border rounded-md text-nexus-text placeholder:text-nexus-muted/50 focus:outline-none focus:border-nexus-accent transition-colors";
 
 /**
- * 可纵向拖拽的 textarea（启动命令 / 工具命令共用）。
+ * 可纵向拖拽的 textarea（启动命令 / 重启前构建命令 / 工具命令共用）。
  *
  * 为什么不用原生 `resize-y`：Chromium 的拖拽角画在输入框右下角，而内容溢出时
  * 竖向滚动条也在右侧——两个控件叠在同一个角上，看起来像坏了（实测用户反馈）。
@@ -215,6 +215,26 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
   /** 环境变量值是否明文显示（默认遮蔽，见 maskEnvValues） */
   const [showEnvValues, setShowEnvValues] = useState(false);
   const [restartMode, setRestartMode] = useState(initialDraft?.restartMode ?? service.restart_mode);
+  /** 变更后重启是低频设置：默认折叠成一行，标题行显示当前模式与是否配置构建 */
+  const [restartExpanded, setRestartExpanded] = useState(false);
+  /** 行为 / 打开方式 / 工具命令同样是低频设置：默认折叠，标题行给摘要 */
+  const [behaviorExpanded, setBehaviorExpanded] = useState(false);
+  const [openToolExpanded, setOpenToolExpanded] = useState(false);
+  const [toolCommandsExpanded, setToolCommandsExpanded] = useState(false);
+  /** 重启前构建命令（空 = 不构建；只在重启路径执行） */
+  const [buildCommand, setBuildCommand] = useState(
+    initialDraft?.buildCommand ?? service.build_command ?? '',
+  );
+  /** 构建超时（秒）：0 = 不限制；缺省 600 */
+  const [buildTimeout, setBuildTimeout] = useState(
+    String(initialDraft?.buildTimeoutSecs ?? service.build_timeout_secs ?? 600),
+  );
+  const buildTimeoutNum = buildTimeout.trim() === '' ? 600 : Number(buildTimeout);
+  /** 折叠态标题行的模式摘要（与四段式选择器同一套值） */
+  const restartModeLabel = restartMode === WATCH_MODE_AI ? 'AI 修改后'
+    : restartMode === WATCH_MODE_AUTO ? '自动重启'
+    : restartMode === WATCH_MODE_CONFIRM ? '确认重启'
+    : '关闭';
   const [enabled, setEnabled] = useState(initialDraft?.enabled ?? service.enabled);
   const [showFileTree, setShowFileTree] = useState(initialDraft?.showFileTree ?? service.show_file_tree);
   /** 崩溃后自动重启（服务级；本地启动与开机启动共用。默认开） */
@@ -295,6 +315,14 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
   const pickerTool = openTools.find(t => t.id === pickerToolId);
   const pickerToolName = pickerTool?.name;
 
+  /** 行为卡片折叠时的摘要：只列开启项，全部关闭时给一句明确说明 */
+  const behaviorSummary = [
+    enabled && '跟随启动',
+    showFileTree && '目录树',
+    crashRestart && '崩溃重启',
+    openEnabled && '浏览器打开',
+  ].filter(Boolean).join(' · ') || '全部关闭';
+
   /**
    * 表单是否有未保存修改：与**已持久化的配置**逐字段比较（工具命令按序列化文本比）。
    * 只有 true 时才写草稿——改回原样会自动清掉草稿与未保存标记。
@@ -304,6 +332,8 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
     || watchPaths !== service.watch_paths || watchInclude !== service.watch_include
     || watchExclude !== service.watch_exclude || envVars !== service.env_vars
     || restartMode !== service.restart_mode || enabled !== service.enabled
+    || buildCommand !== (service.build_command ?? '')
+    || buildTimeoutNum !== (service.build_timeout_secs ?? 600)
     || showFileTree !== service.show_file_tree
     || crashRestart !== (service.crash_restart ?? true)
     || openEnabled !== (service.open_enabled ?? false)
@@ -324,12 +354,13 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
     useServiceDraftStore.getState().setDraft(draftKey, formDirty ? {
       name, command, cwd, watchPaths, watchInclude, watchExclude, envVars,
       restartMode, enabled, showFileTree, crashRestart, openEnabled, openPort: openPortNum,
-      toolCommands, tplToolId,
+      toolCommands, buildCommand, buildTimeoutSecs: buildTimeoutNum, tplToolId,
       bootEnabled, bootOrder, bootCheckKind, bootCheckValue, bootRequired, bootCredentialMode,
       healthCheckKind, healthCheckValue,
     } : null);
   }, [draftKey, formDirty, name, command, cwd, watchPaths, watchInclude, watchExclude, envVars,
-      restartMode, enabled, showFileTree, crashRestart, openEnabled, openPortNum, toolCommands, tplToolId,
+      restartMode, enabled, showFileTree, crashRestart, openEnabled, openPortNum, toolCommands,
+      buildCommand, buildTimeoutNum, tplToolId,
       bootEnabled, bootOrder, bootCheckKind, bootCheckValue, bootRequired, bootCredentialMode,
       healthCheckKind, healthCheckValue]);
 
@@ -345,6 +376,8 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
     setWatchExclude(service.watch_exclude);
     setEnvVars(service.env_vars);
     setRestartMode(service.restart_mode);
+    setBuildCommand(service.build_command ?? '');
+    setBuildTimeout(String(service.build_timeout_secs ?? 600));
     setEnabled(service.enabled);
     setShowFileTree(service.show_file_tree);
     setCrashRestart(service.crash_restart ?? true);
@@ -460,11 +493,17 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
         setSaving(false);
         return;
       }
+      if (!Number.isInteger(buildTimeoutNum) || buildTimeoutNum < 0) {
+        reportError('构建超时无效', new Error('构建超时必须是非负整数（秒，0 = 不限制）'));
+        setSaving(false);
+        return;
+      }
       const basePayload = {
         id: service.id, name: name.trim() || service.name,
         command, cwd, watchPaths, watchInclude, watchExclude, envVars, restartMode, enabled,
         showFileTree, openEnabled, openPort: openPortNum,
         toolCommands: JSON.stringify(toolCommands),
+        buildCommand: buildCommand.trim(), buildTimeoutSecs: buildTimeoutNum,
       };
       if (mode === 'template') {
         // 模板：默认打开工具随保存提交（从模板添加服务时复制为绑定）
@@ -476,6 +515,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
             name: name.trim(), command, cwd, watchPaths, watchInclude, watchExclude,
             envVars, restartMode, enabled, showFileTree, openEnabled, openPort: openPortNum,
             toolCommands: JSON.stringify(toolCommands),
+            buildCommand: buildCommand.trim(), buildTimeoutSecs: buildTimeoutNum,
             openToolId: tplToolId, crashRestart,
           });
         }
@@ -493,6 +533,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
           watchExclude: watchExclude || undefined,
           envVars, restartMode, enabled, showFileTree, openEnabled, openPort: openPortNum,
           toolCommands: JSON.stringify(toolCommands),
+          buildCommand: buildCommand.trim(), buildTimeoutSecs: buildTimeoutNum,
           bootEnabled, bootOrder, bootCheck: boot.json, bootRequired, bootCredentialMode,
           healthCheck: health.json, crashRestart,
         });
@@ -695,62 +736,31 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
           </div>
         </div>
 
-        {/* ── 变更后重启卡片 ── */}
-        <div className={cardCls}>
-          <span className={`${labelCls} block mb-2.5`}>变更后重启</span>
-          {/* 四段式选择 */}
-          <div className="flex bg-nexus-bg rounded-md p-0.5 mb-3">
-            {[
-              { v: WATCH_MODE_OFF, label: '关闭' },
-              { v: WATCH_MODE_CONFIRM, label: '确认重启' },
-              { v: WATCH_MODE_AUTO, label: '自动重启' },
-              { v: WATCH_MODE_AI, label: 'AI 修改后' },
-            ].map(opt => (
-              <button key={opt.v}
-                className={`flex-1 py-1.5 text-[11px] rounded transition-colors ${
-                  restartMode === opt.v
-                    ? 'bg-nexus-surface text-nexus-text font-medium shadow-sm'
-                    : 'text-nexus-muted hover:text-nexus-text'
-                }`}
-                onClick={() => setRestartMode(opt.v)}
-              >{opt.label}</button>
-            ))}
-          </div>
-          {restartMode === WATCH_MODE_AI && (
-            <p className="text-[11px] text-nexus-muted leading-relaxed mb-3">
-              不监听文件；AI 修改代码后通过 MCP 工具重启本服务。人工改动请手动重启。
-            </p>
-          )}
-          {restartMode > WATCH_MODE_OFF && (
-            <div className="space-y-3">
-              <div>
-                <label htmlFor={`${uid}-watch-paths`} className={labelCls}>
-                  {restartMode === WATCH_MODE_AI ? '匹配路径' : '监听路径'}
-                </label>
-                <input id={`${uid}-watch-paths`} className={`${INPUT_CLS} font-mono mt-1`} value={watchPaths}
-                  // 手动编辑过 = 明确意图：之后改工作目录不再自动重置（见 watchPathsTouchedRef）
-                  onChange={e => { watchPathsTouchedRef.current = true; setWatchPaths(e.target.value); }}
-                  placeholder='["./server", "./shared"]' />
-              </div>
-              <div>
-                <label htmlFor={`${uid}-watch-include`} className={labelCls}>包含文件</label>
-                <textarea id={`${uid}-watch-include`} className={`${INPUT_CLS} font-mono resize-none mt-1`} rows={3} value={watchInclude}
-                  onChange={e => setWatchInclude(e.target.value)}
-                  placeholder={'*\n*.ts\n*.tsx\n*.rs\n*.py'} />
-              </div>
-              <div>
-                <label htmlFor={`${uid}-watch-exclude`} className={labelCls}>排除</label>
-                <textarea id={`${uid}-watch-exclude`} className={`${INPUT_CLS} font-mono resize-none mt-1`} rows={4} value={watchExclude}
-                  onChange={e => setWatchExclude(e.target.value)}
-                  placeholder={'node_modules\n.git\ndist\ntarget'} />
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* ── 行为设置卡片 ── */}
         <div className={cardCls}>
-          <span className={`${labelCls} block mb-2.5`}>行为</span>
+          <button
+            type="button"
+            className="flex items-center gap-1.5 w-full text-left"
+            aria-expanded={behaviorExpanded}
+            onClick={() => setBehaviorExpanded(v => !v)}
+          >
+            <svg
+              className={`flex-shrink-0 text-nexus-muted transition-transform ${behaviorExpanded ? 'rotate-90' : ''}`}
+              width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"
+            >
+              <polyline points="3,1 7,5 3,9" />
+            </svg>
+            <span className="flex-1 min-w-0 text-[13px] text-nexus-text truncate">行为</span>
+            <span
+              className="flex-shrink-0 max-w-[150px] truncate text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted"
+              title={behaviorSummary}
+            >
+              {behaviorSummary}
+            </span>
+          </button>
+
+          {behaviorExpanded && (
+            <div className="mt-3 pt-3 border-t border-nexus-border/30">
           <div className="space-y-1">
             {[
               { checked: enabled, onChange: setEnabled, label: '跟随项目启动' },
@@ -818,6 +828,110 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
             )}
 
           </div>
+            </div>
+          )}
+        </div>
+
+        {/* ── 重启策略卡片 ──
+            低频设置，默认折叠成一行（与「就绪检查 / 开机启动」同一套交互）；
+            标题行摘要当前模式与是否配置构建，展开后才显示监听规则与构建命令。 */}
+        <div className={cardCls}>
+          <button
+            type="button"
+            className="flex items-center gap-1.5 w-full text-left"
+            aria-expanded={restartExpanded}
+            onClick={() => setRestartExpanded(v => !v)}
+          >
+            <svg
+              className={`flex-shrink-0 text-nexus-muted transition-transform ${restartExpanded ? 'rotate-90' : ''}`}
+              width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"
+            >
+              <polyline points="3,1 7,5 3,9" />
+            </svg>
+            <span className="flex-1 min-w-0 text-[13px] text-nexus-text truncate">重启策略</span>
+            {buildCommand.trim() !== '' && (
+              <span
+                className="flex-shrink-0 text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted"
+                title={`重启前构建：${buildCommand.trim()}`}
+              >
+                构建
+              </span>
+            )}
+            <span className="flex-shrink-0 text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted">
+              {restartModeLabel}
+            </span>
+          </button>
+
+          {restartExpanded && (
+            <div className="mt-3 pt-3 border-t border-nexus-border/30">
+              {/* 四段式选择 */}
+              <div className="flex bg-nexus-bg rounded-md p-0.5 mb-3">
+                {[
+                  { v: WATCH_MODE_OFF, label: '关闭' },
+                  { v: WATCH_MODE_CONFIRM, label: '确认重启' },
+                  { v: WATCH_MODE_AUTO, label: '自动重启' },
+                  { v: WATCH_MODE_AI, label: 'AI 修改后' },
+                ].map(opt => (
+                  <button key={opt.v}
+                    className={`flex-1 py-1.5 text-[11px] rounded transition-colors ${
+                      restartMode === opt.v
+                        ? 'bg-nexus-surface text-nexus-text font-medium shadow-sm'
+                        : 'text-nexus-muted hover:text-nexus-text'
+                    }`}
+                    onClick={() => setRestartMode(opt.v)}
+                  >{opt.label}</button>
+                ))}
+              </div>
+              {restartMode > WATCH_MODE_OFF && (
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor={`${uid}-watch-paths`} className={labelCls}>
+                      {restartMode === WATCH_MODE_AI ? '匹配路径' : '监听路径'}
+                    </label>
+                    <input id={`${uid}-watch-paths`} className={`${INPUT_CLS} font-mono mt-1`} value={watchPaths}
+                      // 手动编辑过 = 明确意图：之后改工作目录不再自动重置（见 watchPathsTouchedRef）
+                      onChange={e => { watchPathsTouchedRef.current = true; setWatchPaths(e.target.value); }}
+                      placeholder='["./server", "./shared"]' />
+                  </div>
+                  <div>
+                    <label htmlFor={`${uid}-watch-include`} className={labelCls}>包含文件</label>
+                    <textarea id={`${uid}-watch-include`} className={`${INPUT_CLS} font-mono resize-none mt-1`} rows={3} value={watchInclude}
+                      onChange={e => setWatchInclude(e.target.value)}
+                      placeholder={'*\n*.ts\n*.tsx\n*.rs\n*.py'} />
+                  </div>
+                  <div>
+                    <label htmlFor={`${uid}-watch-exclude`} className={labelCls}>排除</label>
+                    <textarea id={`${uid}-watch-exclude`} className={`${INPUT_CLS} font-mono resize-none mt-1`} rows={4} value={watchExclude}
+                      onChange={e => setWatchExclude(e.target.value)}
+                      placeholder={'node_modules\n.git\ndist\ntarget'} />
+                  </div>
+                </div>
+              )}
+
+              {/* 重启前构建：与监听模式解耦——任何模式都能配，手动重启也会执行。
+                  只在「重启」路径跑；启动/开机启动/崩溃恢复不构建（那些路径只执行启动命令） */}
+              <div className="mt-3 pt-3 border-t border-nexus-border/30">
+                <label htmlFor={`${uid}-build-command`} className={labelCls}>重启前构建命令</label>
+                {/* 与启动命令同口径：构建命令也可能很长，拖拽条在框下方，避开滚动条 */}
+                <ResizableTextarea id={`${uid}-build-command`} value={buildCommand}
+                  onChange={e => setBuildCommand(e.target.value)}
+                  placeholder={'留空 = 不构建。例：mvn clean package -DskipTests'} />
+                <div className="flex items-center gap-2 mt-2">
+                  <label htmlFor={`${uid}-build-timeout`} className="text-[12px] text-nexus-muted w-[92px] flex-shrink-0">构建超时</label>
+                  <input
+                    id={`${uid}-build-timeout`}
+                    type="number"
+                    min={0}
+                    className={`${INPUT_CLS} flex-1 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
+                    value={buildTimeout}
+                    onChange={e => setBuildTimeout(e.target.value)}
+                    placeholder="600"
+                  />
+                  <span className="text-[11px] text-nexus-muted flex-shrink-0">秒（0 = 不限）</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* ── 就绪检查卡片（仅服务；模板不携带） ──
@@ -1070,13 +1184,35 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
 
         {/* ── 打开方式卡片（服务即时绑定；模板存默认值随保存提交，从模板添加服务时复制） ── */}
         <div className={cardCls}>
-          <div className="flex items-center justify-between mb-2">
-            <span className={labelCls}>打开方式</span>
+          <div className="flex items-center gap-1.5">
             <button
-              className="text-[11px] text-nexus-muted hover:text-nexus-accent rounded px-1.5 py-0.5 hover:bg-nexus-hover/50 transition-colors"
+              type="button"
+              className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+              aria-expanded={openToolExpanded}
+              onClick={() => { setToolPickerOpen(false); setOpenToolExpanded(v => !v); }}
+            >
+              <svg
+                className={`flex-shrink-0 text-nexus-muted transition-transform ${openToolExpanded ? 'rotate-90' : ''}`}
+                width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"
+              >
+                <polyline points="3,1 7,5 3,9" />
+              </svg>
+              <span className="flex-1 min-w-0 text-[13px] text-nexus-text truncate">打开方式</span>
+              <span
+                className="flex-shrink-0 max-w-[96px] truncate text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted"
+                title={pickerToolName ?? '未设置'}
+              >
+                {pickerToolName ?? '未设置'}
+              </span>
+            </button>
+            <button
+              className="flex-shrink-0 text-[11px] text-nexus-muted hover:text-nexus-accent rounded px-1.5 py-0.5 hover:bg-nexus-hover/50 transition-colors"
               onClick={() => setShowToolManager(true)}
             >管理工具</button>
           </div>
+
+          {openToolExpanded && (
+            <div className="mt-3 pt-3 border-t border-nexus-border/30">
           <button
             ref={pickerAnchorRef}
             onClick={() => {
@@ -1103,22 +1239,43 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
               ? '作为模板默认值：从模板添加服务时自动带上该绑定'
               : '服务右键菜单将出现「用所选工具打开」，打开其工作目录'}
           </p>
+            </div>
+          )}
         </div>
 
         {/* ── 工具命令卡片 ── */}
         <div className={cardCls}>
-          <div className="flex items-center justify-between mb-2.5">
-            <span className={labelCls}>工具命令</span>
+          <div className="flex items-center gap-1.5">
             <button
-              className="p-1 text-nexus-muted hover:text-nexus-text rounded hover:bg-nexus-hover/50"
+              type="button"
+              className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+              aria-expanded={toolCommandsExpanded}
+              onClick={() => setToolCommandsExpanded(v => !v)}
+            >
+              <svg
+                className={`flex-shrink-0 text-nexus-muted transition-transform ${toolCommandsExpanded ? 'rotate-90' : ''}`}
+                width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"
+              >
+                <polyline points="3,1 7,5 3,9" />
+              </svg>
+              <span className="flex-1 min-w-0 text-[13px] text-nexus-text truncate">工具命令</span>
+              <span className="flex-shrink-0 text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted">
+                {toolCommands.length === 0 ? '未配置' : `${toolCommands.length} 个`}
+              </span>
+            </button>
+            <button
+              className="flex-shrink-0 p-1 text-nexus-muted hover:text-nexus-text rounded hover:bg-nexus-hover/50"
               title="添加工具命令"
-              onClick={() => { setEditingToolCmd(null); setShowToolCmdForm(true); }}
+              onClick={() => { setToolCommandsExpanded(true); setEditingToolCmd(null); setShowToolCmdForm(true); }}
             >
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3">
                 <line x1="6" y1="2" x2="6" y2="10"/><line x1="2" y1="6" x2="10" y2="6"/>
               </svg>
             </button>
           </div>
+
+          {toolCommandsExpanded && (
+            <div className="mt-3 pt-3 border-t border-nexus-border/30">
           {/* 新建表单贴在「+」按钮下方；编辑表单插在对应命令的下方（见列表内） */}
           {showToolCmdForm && !editingToolCmd && (
             <ToolCommandForm
@@ -1219,6 +1376,8 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
               ))}
               {/* 顺序只在右键菜单里能看出来，这里写明一次，避免"排了不知道排的是什么" */}
               <p className="text-[10px] text-nexus-muted/30 mt-1.5">列表顺序 = 右键菜单里工具命令的顺序（保存后生效）</p>
+            </div>
+          )}
             </div>
           )}
         </div>

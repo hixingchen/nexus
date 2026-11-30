@@ -44,6 +44,12 @@ pub struct ExportedTemplate {
     pub open_port: i32,
     #[serde(default)]
     pub tool_commands: String,
+    /// 重启前构建命令；旧版导出文件没有这个字段 → 不构建（不改变既有行为）
+    #[serde(default)]
+    pub build_command: String,
+    /// 构建超时（秒）；旧版导出文件没有 → 默认 600
+    #[serde(default = "default_build_timeout_secs")]
+    pub build_timeout_secs: i64,
     #[serde(default)]
     pub open_tool_name: String,
     /// 崩溃自动重启开关；旧版导出文件没有这个字段 → 默认开启（不改变既有行为）
@@ -54,6 +60,9 @@ pub struct ExportedTemplate {
 /// serde 对旧导出文件的默认值；只被 serde 按路径调用。
 #[allow(dead_code)]
 fn default_crash_restart() -> bool { true }
+
+#[allow(dead_code)]
+fn default_build_timeout_secs() -> i64 { crate::models::DEFAULT_BUILD_TIMEOUT_SECS }
 
 /// 导出文件的顶层结构（带 version：将来加字段时能认出旧文件）
 #[derive(Serialize, Deserialize)]
@@ -156,7 +165,8 @@ fn collect_export_templates(
     let mut stmt = conn.prepare(
         "SELECT t.name, t.command, t.cwd, t.watch_paths, t.watch_include, t.watch_exclude,
                 t.env_vars, t.restart_mode, t.enabled, t.show_file_tree, t.open_enabled, t.open_port,
-                t.tool_commands, t.crash_restart, t.id, COALESCE(o.name, '') AS tool_name
+                t.tool_commands, t.build_command, t.build_timeout_secs, t.crash_restart, t.id,
+                COALESCE(o.name, '') AS tool_name
          FROM service_templates t
          LEFT JOIN open_tools o ON o.id = t.open_tool_id
          ORDER BY t.sort_index, t.name"
@@ -177,6 +187,8 @@ fn collect_export_templates(
             open_enabled: row.get::<_, i32>("open_enabled")? != 0,
             open_port: row.get("open_port")?,
             tool_commands: row.get("tool_commands")?,
+            build_command: row.get("build_command")?,
+            build_timeout_secs: row.get("build_timeout_secs")?,
             open_tool_name: row.get("tool_name")?,
             crash_restart: row.get::<_, i32>("crash_restart")? != 0,
         },
@@ -321,7 +333,9 @@ fn import_templates_into(
                 ":watch_exclude": t.watch_exclude, ":env_vars": t.env_vars,
                 ":restart_mode": t.restart_mode, ":enabled": en, ":show_file_tree": sft,
                 ":open_enabled": if t.open_enabled { 1 } else { 0 }, ":open_port": t.open_port,
-                ":sort_index": next_sort, ":tool_commands": tool_commands, ":open_tool_id": tool_id,
+                ":sort_index": next_sort, ":tool_commands": tool_commands,
+                ":build_command": t.build_command, ":build_timeout_secs": t.build_timeout_secs,
+                ":open_tool_id": tool_id,
                 ":crash_restart": if t.crash_restart { 1 } else { 0 },
             },
         ).map_err(|e| format!("导入模板失败: {}", e))?;
@@ -367,6 +381,8 @@ mod tests {
             open_enabled: false,
             open_port: 0,
             tool_commands: "[]".into(),
+            build_command: String::new(),
+            build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
             open_tool_name: tool.into(),
             crash_restart: true,
         }

@@ -128,6 +128,8 @@ fn test_response_dtos_are_snake_case() {
         show_file_tree: true,
         open_enabled: false,
         open_port: 0,
+        build_command: String::new(),
+        build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
     };
     assert_eq!(
         keys_of(&draft),
@@ -143,7 +145,9 @@ fn test_response_dtos_are_snake_case() {
             "restart_mode",
             "show_file_tree",
             "open_enabled",
-            "open_port"
+            "open_port",
+            "build_command",
+            "build_timeout_secs"
         ])
     );
 
@@ -422,6 +426,8 @@ fn test_response_dtos_are_snake_case() {
         open_port: 0,
         sort_index: 0,
         tool_commands: "[]".into(),
+        build_command: String::new(),
+        build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
         boot_enabled: false,
         boot_order: 0,
         boot_check: String::new(),
@@ -435,9 +441,9 @@ fn test_response_dtos_are_snake_case() {
         sorted(&[
             "id", "project_id", "name", "command", "cwd", "watch_paths", "watch_include",
             "watch_exclude", "env_vars", "restart_mode", "enabled", "show_file_tree",
-            "open_enabled", "open_port", "sort_index", "tool_commands", "boot_enabled",
-            "boot_order", "boot_check", "boot_required", "boot_credential_mode", "health_check",
-            "crash_restart",
+            "open_enabled", "open_port", "sort_index", "tool_commands", "build_command",
+            "build_timeout_secs", "boot_enabled", "boot_order", "boot_check", "boot_required",
+            "boot_credential_mode", "health_check", "crash_restart",
         ])
     );
 
@@ -516,6 +522,8 @@ fn test_response_dtos_are_snake_case() {
         open_enabled: false,
         open_port: 0,
         tool_commands: "[]".into(),
+        build_command: String::new(),
+        build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
         open_tool_id: "".into(),
         crash_restart: true,
         created_at: "t".into(),
@@ -525,7 +533,8 @@ fn test_response_dtos_are_snake_case() {
         sorted(&[
             "id", "name", "command", "cwd", "watch_paths", "watch_include", "watch_exclude",
             "env_vars", "restart_mode", "enabled", "show_file_tree", "open_enabled",
-            "open_port", "tool_commands", "open_tool_id", "crash_restart", "created_at",
+            "open_port", "tool_commands", "build_command", "build_timeout_secs", "open_tool_id",
+            "crash_restart", "created_at",
         ])
     );
 

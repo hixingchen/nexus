@@ -261,6 +261,10 @@ struct ServiceInfo {
     boot_credential_mode: String,
     health_check: String,
     crash_restart: bool,
+    /// 重启前构建命令（空串 = 不构建）
+    build_command: String,
+    /// 构建超时（秒）：0 = 不限制
+    build_timeout_secs: i64,
 }
 
 /// 解析服务配置里的就绪检查；非法值不阻断启动（按"进程存活即就绪"处理并留痕）。
@@ -280,7 +284,7 @@ fn get_service_info(
 ) -> Result<ServiceInfo, String> {
     db.with_conn(|conn| {
         conn.query_row(
-            "SELECT name, command, cwd, project_id, env_vars, boot_enabled, boot_credential_mode, health_check, crash_restart \
+            "SELECT name, command, cwd, project_id, env_vars, boot_enabled, boot_credential_mode, health_check, crash_restart, build_command, build_timeout_secs \
              FROM services WHERE id=?1",
             [service_id],
             |row| Ok(ServiceInfo {
@@ -293,6 +297,8 @@ fn get_service_info(
                 boot_credential_mode: row.get("boot_credential_mode")?,
                 health_check: row.get("health_check")?,
                 crash_restart: row.get::<_, i32>("crash_restart")? != 0,
+                build_command: row.get("build_command")?,
+                build_timeout_secs: row.get("build_timeout_secs")?,
             }),
         )
         .map_err(|e| format!("服务不存在: {}", e))
@@ -424,6 +430,16 @@ fn decide_start_route(
 /// 同族的 stop/restart/get_running 早已隔离，只有"启动"这一侧此前遗漏。
 #[tauri::command]
 pub async fn start_service(app_handle: tauri::AppHandle, service_id: String) -> Result<(), String> {
+    start_service_inner(app_handle, service_id, false).await
+}
+
+/// 启动的执行段。`preserve_logs=true` 时保留日志缓冲——重启流程里构建输出已经写进去，
+/// 清掉会让用户看不到构建过程。
+async fn start_service_inner(
+    app_handle: tauri::AppHandle,
+    service_id: String,
+    preserve_logs: bool,
+) -> Result<(), String> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
@@ -484,10 +500,15 @@ pub async fn start_service(app_handle: tauri::AppHandle, service_id: String) -> 
         }
         let envs = crate::core::process::parse_env_vars(&info.env_vars)?;
         let health_check = parse_health(&info.health_check);
-        state.process_mgr.start(crate::core::process::ServiceSpawn {
+        let spec = crate::core::process::ServiceSpawn {
             project_id: &info.project_id, service_id: &service_id, name: &info.name,
             command: &info.command, cwd: &info.cwd, env_vars: &envs, log_sink: log_sink(&app_handle),
             health_check, crash_restart: info.crash_restart,
+        };
+        (if preserve_logs {
+            state.process_mgr.start_preserving_logs(spec)
+        } else {
+            state.process_mgr.start(spec)
         }).map_err(|e| format!("服务「{}」{}", info.name, e))
     }).await.map_err(|e| format!("启动服务任务失败: {}", e))?
 }
@@ -538,10 +559,328 @@ pub async fn unfollow_service_log(app: tauri::AppHandle, service_id: String) -> 
     }).await.map_err(|e| format!("取消跟随任务失败: {}", e))?
 }
 
-/// 重启服务（stop + start 两段等待 → 异步执行）
+/// 构建输出是否写进该服务的**本地**日志缓冲。
+///
+/// 开机启动器的服务日志来自 runner 的日志文件（`get_service_logs` 本地为空才回落到文件）；
+/// 往本地缓冲写构建输出会让日志面板只显示构建行、把 runner 日志挡掉。这类服务只把
+/// 构建输出留给失败原因（随错误返回），不写本地缓冲。
+fn build_logs_to_service_log(info: &ServiceInfo) -> bool {
+    !info.boot_enabled
+}
+
+/// 失败时带回的输出尾部：太多行的编译错误在弹窗/工具返回里读不完。
+fn build_output_tail(output: &str) -> String {
+    const MAX_LINES: usize = 40;
+    const MAX_CHARS: usize = 4000;
+    let total_lines = output.lines().count();
+    let mut lines: Vec<&str> = output.lines().rev().take(MAX_LINES).collect();
+    lines.reverse();
+    let mut tail = lines.join("\n");
+    let chars: Vec<char> = tail.chars().collect();
+    if chars.len() > MAX_CHARS {
+        tail = chars[chars.len() - MAX_CHARS..].iter().collect();
+    }
+    if total_lines > MAX_LINES { format!("…（省略前 {} 行）\n{}", total_lines - MAX_LINES, tail) } else { tail }
+}
+
+/// 构建进程的执行结果（`run_build_process` 的返回值）
+struct BuildProcessResult {
+    success: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+    output: String,
+}
+
+/// 执行构建进程并收集输出（**不依赖 AppHandle，可单测**）。
+///
+/// `on_batch` 收到按 50ms 合帧 / 64KB 切批后的输出批次（与工具命令输出同一套机制）。
+/// 超时会终止整棵进程树；返回结果由调用方决定"算不算失败、要不要重启"。
+fn run_build_process(
+    command: &str,
+    cwd: &str,
+    env_vars: &str,
+    timeout_secs: i64,
+    job: Option<JobHandle>,
+    on_batch: impl FnMut(Vec<ToolCommandLogLine>) + Send + 'static,
+) -> Result<BuildProcessResult, String> {
+    let envs = crate::core::process::parse_env_vars(env_vars)?;
+    let mut cmd = crate::core::process::build_command(command);
+    if !cwd.trim().is_empty() { cmd.current_dir(cwd); }
+    if !envs.is_empty() { cmd.envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str()))); }
+    let mut child = cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("构建启动失败: {}", e))?;
+    #[cfg(windows)]
+    if let Some(job) = &job {
+        if let Err(e) = job.assign_child(&child) {
+            log::warn!("[nexus] 构建进程未纳入共享 Job Object（Nexus 异常退出时可能残留）: {}", e);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &job;
+
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => return kill_then(&mut child, "构建输出管道不可用（stdout）".into()),
+    };
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => return kill_then(&mut child, "构建输出管道不可用（stderr）".into()),
+    };
+    let out = ToolCmdOutput {
+        pending: Arc::new(std::sync::Mutex::new(Vec::new())),
+        readers_alive: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
+        signal: Arc::new(crate::core::process::LogSignal::new()),
+        seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let stdout_handle = match spawn_stream_reader(&out, "stdout", Box::new(stdout)) {
+        Ok(h) => h,
+        Err(e) => return kill_then(&mut child, format!("创建构建 stdout 读取线程失败: {}", e)),
+    };
+    let stderr_handle = match spawn_stream_reader(&out, "stderr", Box::new(stderr)) {
+        Ok(h) => h,
+        Err(e) => return kill_then(&mut child, format!("创建构建 stderr 读取线程失败: {}", e)),
+    };
+    if let Err(e) = crate::core::process::spawn_log_flush_thread(
+        "nexus-build-flush".to_string(),
+        Arc::clone(&out.pending),
+        Arc::clone(&out.readers_alive),
+        Arc::clone(&out.signal),
+        on_batch,
+    ) {
+        return kill_then(&mut child, format!("创建构建输出发射线程失败: {}", e));
+    }
+
+    let deadline = if timeout_secs > 0 {
+        Some(std::time::Instant::now() + Duration::from_secs(timeout_secs as u64))
+    } else {
+        None
+    };
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if let Some(d) = deadline {
+                    if std::time::Instant::now() >= d {
+                        timed_out = true;
+                        if let Err(e) = crate::core::process::kill_process_tree(child.id()) {
+                            log::warn!("[nexus] 构建超时后结束进程树失败: {}", e);
+                        }
+                        break child.wait()
+                            .map_err(|e| format!("等待构建进程退出失败: {}", e))?;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = crate::core::process::kill_process_tree(child.id());
+                return Err(format!("等待构建进程状态失败: {}", e));
+            }
+        }
+    };
+
+    // 构建命令自己退出但后代仍持有输出管道时，先清理后代再 join（同工具命令路径）
+    #[cfg(windows)]
+    {
+        let grace = std::time::Instant::now() + Duration::from_millis(500);
+        while (!stdout_handle.is_finished() || !stderr_handle.is_finished())
+            && std::time::Instant::now() < grace
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !stdout_handle.is_finished() || !stderr_handle.is_finished() {
+            let killed = crate::core::process::kill_descendants_of(child.id());
+            log::warn!(
+                "[nexus] 构建进程已退出，但输出管道仍被占用；已清理 {} 个后代进程",
+                killed
+            );
+        }
+    }
+    let mut all: Vec<(u64, String)> = join_reader_with_timeout(stdout_handle, "构建 stdout")?
+        .into_iter()
+        .chain(join_reader_with_timeout(stderr_handle, "构建 stderr")?)
+        .collect();
+    all.sort_by_key(|(n, _)| *n);
+    let output = all.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    Ok(BuildProcessResult {
+        success: status.success(),
+        timed_out,
+        exit_code: status.code(),
+        output,
+    })
+}
+
+/// 执行一次重启前构建（同步；由异步命令放进 spawn_blocking）。
+///
+/// 调用方已经先停止了服务；构建失败只返回错误（服务保持停止），成功才由调用方启动它。
+/// 输出经 `[build]` 前缀流式写进服务日志（见 `build_logs_to_service_log` 的例外），
+/// 失败原因里带回输出尾部，前端弹窗与 MCP 工具返回都能直接看到编译错误。
+fn run_restart_build_blocking(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    info: &ServiceInfo,
+    service_id: &str,
+) -> Result<(), String> {
+    let command = info.build_command.trim();
+    if command.is_empty() { return Ok(()); }
+
+    // 构建互斥由调用方在**停止服务之前**占位（见 `restart_service`）：并发触发必须在
+    // 停止/构建之前就被拒绝，否则第二个触发会白白停掉服务、打乱第一个的停止代际。
+
+    #[cfg(windows)]
+    let job = state.process_mgr.job_arc();
+    #[cfg(not(windows))]
+    let job: Option<JobHandle> = None;
+
+    let sink = log_sink(app);
+    let app_for_flush = app.clone();
+    let key = service_id.to_string();
+    let stream_to_log = build_logs_to_service_log(info);
+    let result = run_build_process(
+        command,
+        &info.cwd,
+        &info.env_vars,
+        info.build_timeout_secs,
+        job,
+        move |batch: Vec<ToolCommandLogLine>| {
+            if !stream_to_log { return; }
+            let state = app_for_flush.state::<AppState>();
+            let texts: Vec<String> = batch.into_iter()
+                .map(|l| format!("[build] {}", l.data))
+                .collect();
+            state.process_mgr.append_external_lines(&key, "build", texts, &sink);
+        },
+    ).map_err(|e| format!("服务「{}」{}", info.name, e))?;
+
+    if result.timed_out {
+        return Err(format!(
+            "服务「{}」构建超时（{} 秒），已终止构建；服务保持停止",
+            info.name, info.build_timeout_secs
+        ));
+    }
+    if !result.success {
+        let code = result.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "无".into());
+        log::warn!("[nexus] 服务 {} 重启前构建失败（退出码 {}）", service_id, code);
+        return Err(format!(
+            "服务「{}」构建失败（退出码 {}），服务保持停止。\n{}",
+            info.name, code, build_output_tail(&result.output)
+        ));
+    }
+    log::info!("[nexus] 服务 {} 重启前构建成功", service_id);
+    Ok(())
+}
+
+/// 按需执行服务配置的重启前构建（读配置 → 跑构建）。返回是否真的执行了构建。
+async fn run_configured_build(app: &tauri::AppHandle, service_id: &str) -> Result<bool, String> {
+    let info = {
+        let state = app.state::<AppState>();
+        get_service_info(&state.db, service_id)?
+    };
+    if info.build_command.trim().is_empty() {
+        return Ok(false);
+    }
+    let app = app.clone();
+    let sid = service_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        run_restart_build_blocking(&app, &state, &info, &sid)
+    }).await.map_err(|e| format!("构建任务失败: {}", e))??;
+    Ok(true)
+}
+
+/// 重启服务。
+///
+/// 配置了「重启前构建命令」时：**先停止服务 → 构建 → 成功才启动**。
+/// 先停是为了让构建能覆盖运行中的产物（Windows 下运行中的 jar/exe 被文件锁占用）；
+/// 构建失败时服务保持停止，返回构建错误与输出尾部。
+/// 未配置构建命令时行为与之前完全一致（stop + start）。
 #[tauri::command]
 pub async fn restart_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
+    let info = {
+        let state = app.state::<AppState>();
+        get_service_info(&state.db, &service_id)?
+    };
+    if info.build_command.trim().is_empty() {
+        return restart_service_impl(app, service_id).await;
+    }
+    // 构建互斥：必须在**停止服务之前**占位。并发触发直接报"正在构建中"，
+    // 不能让它先停掉服务、再把前一次构建的停止代际打乱。
+    let _build_guard = {
+        let state = app.state::<AppState>();
+        state.tool_cmds.reserve(&format!("build:{}", service_id))
+            .map_err(|_| format!("服务「{}」正在构建中，请稍后再试", info.name))?
+    };
+
+    // 先停：构建可能覆盖运行中的产物，不能边跑边写。停止失败就不构建。
+    stop_service(app.clone(), service_id.clone()).await?;
+    // 构建期间用户又点了停止：代际会变，构建完成后不能再把服务拉起来。
+    let stop_epoch = {
+        let state = app.state::<AppState>();
+        state.process_mgr.stop_epoch(&service_id)
+    };
+    run_configured_build(&app, &service_id).await?;
+    {
+        let state = app.state::<AppState>();
+        if state.process_mgr.stop_epoch(&service_id) != stop_epoch {
+            return Err("服务在构建期间被停止，已取消启动".into());
+        }
+    }
+    // 构建输出已经写进日志缓冲，启动时保留它
+    start_service_inner(app, service_id, true).await
+}
+
+/// 构建并启动（用于已停止的服务）：构建成功才启动；失败返回原因，不启动。
+#[tauri::command]
+pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
+    if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
+    let info = {
+        let state = app.state::<AppState>();
+        get_service_info(&state.db, &service_id)?
+    };
+    if info.build_command.trim().is_empty() {
+        return Err(format!("服务「{}」未配置重启前构建命令", info.name));
+    }
+    {
+        let state = app.state::<AppState>();
+        state.process_mgr.tick();
+        if state.process_mgr.is_running(&service_id)
+            || crate::commands::boot::live_boot_service(&service_id).is_some()
+        {
+            return Err(format!(
+                "服务「{}」已在运行；如需重新构建并重启，请使用「重启」",
+                info.name
+            ));
+        }
+    }
+    let _build_guard = {
+        let state = app.state::<AppState>();
+        state.tool_cmds.reserve(&format!("build:{}", service_id))
+            .map_err(|_| format!("服务「{}」正在构建中，请稍后再试", info.name))?
+    };
+    let stop_epoch = {
+        let state = app.state::<AppState>();
+        state.process_mgr.stop_epoch(&service_id)
+    };
+    run_configured_build(&app, &service_id).await?;
+    {
+        let state = app.state::<AppState>();
+        if state.process_mgr.stop_epoch(&service_id) != stop_epoch {
+            return Err("服务在构建期间被停止，已取消启动".into());
+        }
+    }
+    // 构建输出已经写进日志缓冲，启动时保留它
+    start_service_inner(app, service_id, true).await
+}
+
+/// 重启的执行段（不构建）：stop + start 两段等待 → 异步执行。
+async fn restart_service_impl(
+    app: tauri::AppHandle,
+    service_id: String,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let info = get_service_info(&state.db, &service_id)?;
@@ -2225,5 +2564,109 @@ mod tests {
         );
 
         assert!(table.peek("run-ok").is_none(), "正常结束后运行表项必须回收");
+    }
+
+    /// 等构建输出的发射线程把最后一批送出来（它与读取线程异步收尾）
+    fn wait_build_lines(got: &BuildLines, needle: &str) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = got.lock().expect("输出锁").clone();
+            if lines.iter().any(|l| l.contains(needle)) {
+                return lines;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "构建输出未在 5 秒内发出（等 {:?}），实际收到: {:?}",
+                needle, lines
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 构建输出批次的记录缓冲（测试用）
+    type BuildLines = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn collect_build() -> (impl FnMut(Vec<ToolCommandLogLine>) + Send + 'static, BuildLines) {
+        let got: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let got = Arc::clone(&got);
+            move |batch: Vec<ToolCommandLogLine>| {
+                let mut g = got.lock().expect("输出锁");
+                for line in batch { g.push(line.data); }
+            }
+        };
+        (sink, got)
+    }
+
+    /// 写一个临时 Node 脚本，返回 (命令, 工作目录)。
+    ///
+    /// 不用 `node -e "..."`：命令要经过 `cmd /C` 与 `sh -c` 两层解析，引号在 Windows
+    /// 上会被转义成参数的一部分（实测 node 报 MODULE_NOT_FOUND）。改成"临时目录 + 文件名"：
+    /// 两种 shell 下都是无引号的简单参数。
+    fn node_command(name: &str, body: &str) -> (String, String) {
+        let dir = std::env::temp_dir();
+        let file = format!("nexus-build-test-{}-{}.js", std::process::id(), name);
+        std::fs::write(dir.join(&file), body).expect("写测试脚本");
+        (format!("node {}", file), dir.to_string_lossy().to_string())
+    }
+
+    /// 真跑一次构建命令：成功时收集输出且实时批次送达（重启前构建的成功路径）。
+    #[test]
+    fn test_run_build_process_success_streams_and_collects() {
+        let (sink, got) = collect_build();
+        let (cmd, cwd) = node_command("ok", "console.log('build-ok')");
+        let res = run_build_process(
+            &cmd, &cwd, "", 30, None, sink,
+        ).expect("构建命令应当执行完成");
+        assert!(res.success, "退出码 0 应判成功: {:?}", res.output);
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("build-ok"), "完整输出要带回来: {:?}", res.output);
+        let lines = wait_build_lines(&got, "build-ok");
+        assert!(!lines.is_empty(), "实时输出批次必须发出，实际: {:?}", lines);
+    }
+
+    /// 构建失败：退出码与 stderr 都带回来（调用方据此保持服务停止并展示原因）。
+    #[test]
+    fn test_run_build_process_failure_reports_exit_code_and_output() {
+        let (sink, _got) = collect_build();
+        let (cmd, cwd) = node_command("fail", "console.error('build-boom'); process.exit(7)");
+        let res = run_build_process(
+            &cmd, &cwd, "", 30, None, sink,
+        ).expect("构建命令本身应当执行完成（失败由结果表达）");
+        assert!(!res.success);
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, Some(7));
+        assert!(res.output.contains("build-boom"), "stderr 要并入输出: {:?}", res.output);
+        let tail = build_output_tail(&res.output);
+        assert!(tail.contains("build-boom"), "失败尾部要带出错误: {:?}", tail);
+    }
+
+    /// 超时：终止进程并如实标记，报告里不能把它当成普通失败。
+    #[test]
+    fn test_run_build_process_timeout_kills_and_reports() {
+        let (sink, _got) = collect_build();
+        let started = std::time::Instant::now();
+        let (cmd, cwd) = node_command("slow", "setTimeout(() => {}, 60000)");
+        let res = run_build_process(
+            &cmd, &cwd, "", 1, None, sink,
+        ).expect("超时路径应返回结果而不是 Err");
+        assert!(res.timed_out, "1 秒超时必须命中");
+        assert!(!res.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "超时后必须真的结束子进程，耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 失败尾部有界：长输出只保留最后几十行，不让弹窗/MCP 返回被撑爆。
+    #[test]
+    fn test_build_output_tail_is_bounded() {
+        let output: String = (0..200).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let tail = build_output_tail(&output);
+        assert!(tail.contains("line-199"), "要保留最新的行");
+        assert!(!tail.contains("line-0\n"), "旧行应被截掉");
+        assert!(tail.lines().count() <= 41, "最多 40 行 + 省略提示: {}", tail.lines().count());
     }
 }

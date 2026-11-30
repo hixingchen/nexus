@@ -54,6 +54,10 @@ export interface ServiceDraftPayload {
   open_enabled: boolean;
   /** 浏览器打开端口；0 = 自动 */
   open_port: number;
+  /** 重启前构建命令（空/缺省 = 不构建） */
+  build_command?: string;
+  /** 构建超时（秒）：0 = 不限制；缺省 600 */
+  build_timeout_secs?: number;
 }
 
 /** 会话状态快照（字段与后端 AiStatus 同名：响应 DTO 一律 snake_case） */

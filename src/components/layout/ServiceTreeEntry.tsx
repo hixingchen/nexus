@@ -452,6 +452,10 @@ export function ServiceTreeEntry({
           onStart={() => void runAction(service, 'start')}
           onStop={() => void runAction(service, 'stop')}
           onRestart={() => void runAction(service, 'restart')}
+          // 构建并启动：只给"未运行 + 配置了构建命令"的服务（运行中走重启，那里已经会构建）
+          onBuildStart={!running && (service.build_command ?? '').trim() !== ''
+            ? () => void runAction(service, 'buildStart')
+            : undefined}
           onOpenWithTool={handleOpenWithTool}
           onOpenInExplorer={() => void openInExplorer(service.cwd)}
           onOpenTerminal={() => void openTerminal(service.cwd)}

@@ -77,21 +77,23 @@ pub fn catalog() -> Value {
         c("toggle_pin_project", "切换项目收藏（只影响排序）", json!({ "id": "string" }), false),
         // ── 服务 ──────────────────────────────────────────────
         c("get_services", "列出项目下的服务（含完整字段与环境变量值；不要把密钥回显到回复/日志；修改优先用语义 update_service）", json!({ "projectId": "string" }), false),
-        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动", json!({
+        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动；编译型/产物型服务（启动命令直接跑 jar/dist/exe）应把构建写进 buildCommand（重启时先停服务再构建、成功才启动；启动/开机/崩溃恢复不构建），启动命令只写纯启动；开发服务器（npm run dev）不需要 buildCommand", json!({
             "projectId": "string", "name": "string", "command": "string", "cwd": "string",
             "watchPaths": "string(JSON数组)", "envVars": "string(dotenv或JSON)",
             "restartMode": 3, "toolCommands": "string(JSON数组)",
+            "buildCommand": "string?(重启前构建命令；空=不构建)", "buildTimeoutSecs": 600,
             "watchInclude": "string?", "watchExclude": "string?", "enabled": "bool?",
             "showFileTree": true, "openEnabled": false, "openPort": 0,
             "bootEnabled": "bool?", "bootOrder": 0, "bootCheck": "string?",
             "bootRequired": "bool?", "bootCredentialMode": "s4u?",
             "healthCheck": "string?", "crashRestart": true
         }), false),
-        c("update_service", "更新服务配置（全量字段；healthCheck/crashRestart 省略时保持原值；restartMode 0=关闭/1=确认重启/2=自动重启/3=仅 AI 修改后重启；openEnabled/openPort 控制浏览器打开）", json!({
+        c("update_service", "更新服务配置（全量字段；healthCheck/crashRestart/buildCommand/buildTimeoutSecs 省略时保持原值；restartMode 0=关闭/1=确认重启/2=自动重启/3=仅 AI 修改后重启；openEnabled/openPort 控制浏览器打开；buildCommand 是重启前构建命令：重启时先停服务再构建、成功才启动，启动/开机/崩溃恢复不执行）", json!({
             "id": "string", "name": "string", "command": "string", "cwd": "string",
             "watchPaths": "string", "watchInclude": "string", "watchExclude": "string",
             "envVars": "string", "restartMode": 0, "enabled": true, "showFileTree": false,
             "toolCommands": "string", "openEnabled": false, "openPort": 0,
+            "buildCommand": "string?(省略=保持原值；空=不构建)", "buildTimeoutSecs": "number?",
             "bootEnabled": false, "bootOrder": 0, "bootCheck": "",
             "bootRequired": false, "bootCredentialMode": "s4u",
             "healthCheck": "string", "crashRestart": true
@@ -101,23 +103,25 @@ pub fn catalog() -> Value {
         // ── 服务模板 ──────────────────────────────────────────
         c("get_service_templates", "列出服务模板（含环境变量值；不要把密钥回显到回复/日志）", json!({}), false),
         c("save_service_as_template", "把服务另存为模板", json!({ "serviceId": "string" }), false),
-        c("add_service_from_template", "从模板添加服务。按当前项目实际情况重新判断，不要直接沿用模板：可选 restartMode/showFileTree/openEnabled/openPort，显式传了就覆盖模板值（代码服务常传 restartMode=3、showFileTree=true；后端/中间件不要因为模板开了浏览器打开就保留，传 openEnabled=false、showFileTree=false）；省略 = 沿用模板", json!({
+        c("add_service_from_template", "从模板添加服务。按当前项目实际情况重新判断，不要直接沿用模板：可选 restartMode/showFileTree/openEnabled/openPort，显式传了就覆盖模板值（代码服务常传 restartMode=3、showFileTree=true；后端/中间件不要因为模板开了浏览器打开就保留，传 openEnabled=false、showFileTree=false）；省略 = 沿用模板。模板里的重启前构建命令会一并复制；需要改就添加后用 update_service 改 buildCommand", json!({
             "projectId": "string", "templateId": "string",
             "restartMode": "number?", "showFileTree": "bool?",
             "openEnabled": "bool?", "openPort": "number?"
         }), false),
-        c("create_service_template", "新建模板", json!({
+        c("create_service_template", "新建模板（重启前构建命令随模板保存，从模板添加服务时一并复制）", json!({
             "name": "string", "command": "string", "cwd": "string",
             "watchPaths": "string", "watchInclude": "*", "watchExclude": "",
             "envVars": "", "restartMode": 0, "enabled": true, "showFileTree": false,
             "openEnabled": false, "openPort": 0, "toolCommands": "[]", "openToolId": "",
+            "buildCommand": "string?(重启前构建命令；空=不构建)", "buildTimeoutSecs": 600,
             "crashRestart": true
         }), false),
-        c("update_service_template", "修改模板", json!({
+        c("update_service_template", "修改模板（buildCommand/buildTimeoutSecs 省略时保持原值）", json!({
             "id": "string", "name": "string", "command": "string", "cwd": "string",
             "watchPaths": "string", "watchInclude": "string", "watchExclude": "string",
             "envVars": "string", "restartMode": 0, "enabled": true, "showFileTree": false,
             "openEnabled": false, "openPort": 0, "toolCommands": "string", "openToolId": "",
+            "buildCommand": "string?(省略=保持原值；空=不构建)", "buildTimeoutSecs": "number?",
             "crashRestart": true
         }), false),
         c("delete_service_template", "删除模板（不可逆）", json!({ "id": "string", "confirm": true }), true),
@@ -125,10 +129,10 @@ pub fn catalog() -> Value {
         c("export_service_templates", "导出模板到文件", json!({ "path": "string", "ids": ["string"] }), false),
         c("import_service_templates", "从文件导入模板", json!({ "path": "string" }), false),
         // ── 进程 ──────────────────────────────────────────────
-        c("start_service", "启动单个服务。先检查端口占用；1/2 模式启动后挂文件监听（3 模式不挂）。启动后必须 wait_for_ready 并读日志；项目还有其他已启用未运行服务时，如果用户要的是整个项目请改用 start_project。服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "serviceId": "string" }), false),
+        c("start_service", "启动单个服务（不执行重启前构建命令；需要先构建用 restart_service）。先检查端口占用；1/2 模式启动后挂文件监听（3 模式不挂）。启动后必须 wait_for_ready 并读日志；项目还有其他已启用未运行服务时，如果用户要的是整个项目请改用 start_project。服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "serviceId": "string" }), false),
         c("stop_service", "停止单个服务（含进程树）", json!({ "serviceId": "string" }), false),
-        c("restart_service", "重启单个服务（先停再启动，先释放 jar/端口；3 模式也适用）", json!({ "serviceId": "string" }), false),
-        c("start_project_services", "启动项目全部已启用服务，按 sort_index 顺序；配了 health_check 会等就绪再起下一个；端口冲突跳过；1/2 模式挂监听，3 模式不挂。未启用的不会启动（语义工具会回 not_enabled）；启动后必须 wait_for_ready 并检查 failed/failed_logs。应有服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "projectId": "string" }), false),
+        c("restart_service", "重启单个服务（配置了重启前构建命令时：先停 → 构建 → 成功才启动；否则先停再启动。3 模式也适用）", json!({ "serviceId": "string" }), false),
+        c("start_project_services", "启动项目全部已启用服务（不执行各服务的重启前构建命令；需要先构建请逐个 restart_service），按 sort_index 顺序；配了 health_check 会等就绪再起下一个；端口冲突跳过；1/2 模式挂监听，3 模式不挂。未启用的不会启动（语义工具会回 not_enabled）；启动后必须 wait_for_ready 并检查 failed/failed_logs。应有服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "projectId": "string" }), false),
         c("stop_project_services", "停止项目全部服务（含进程树与监听）", json!({ "projectId": "string" }), false),
         c("get_running", "当前运行/失败状态（含监听端口与失败日志）", json!({}), false),
         c("get_service_logs", "读取服务日志快照（启动后用它检查连接拒绝/端口/找不到依赖等错误）", json!({ "serviceKey": "string" }), false),
@@ -321,7 +325,7 @@ fn extra_risk_notes(params: &Value) -> String {
 fn confirm_prompt(
     command: &str,
     params: &Value,
-    template_of: impl Fn(&str) -> Option<(String, String, String)>,
+    template_of: impl Fn(&str) -> Option<(String, String, String, String, i64)>,
 ) -> (String, String) {
     let s = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
     let env_count = |key: &str| {
@@ -344,32 +348,46 @@ fn confirm_prompt(
     };
     let detail = match command {
         "add_service" => format!(
-            "新建服务（服务启动时会执行下面这条命令）\n名称：{}\n命令：{}\n工作目录：{}\n环境变量：{} 项（值不展开）\n重启模式：{}\n浏览器打开：{}{}",
+            "新建服务（服务启动时会执行下面这条命令）\n名称：{}\n命令：{}\n工作目录：{}\n环境变量：{} 项（值不展开）\n重启模式：{}\n构建命令：{}\n浏览器打开：{}{}",
             s("name"),
             s("command"),
             s("cwd"),
             env_count("envVars"),
             params.get("restartMode").and_then(Value::as_i64).map(restart_mode_label).unwrap_or("未指定（必须指定）"),
+            build_command_text(params, "未配置"),
             open_setting_text(params, "未指定（默认关）"),
             extra_risk_notes(params)
         ),
         "update_service" => format!(
-            "修改服务配置（服务下次启动时会执行新的命令）\n名称：{}\n命令：{}\n工作目录：{}\n环境变量：{} 项（值不展开）{}",
+            "修改服务配置（服务下次启动时会执行新的命令）\n名称：{}\n命令：{}\n工作目录：{}\n环境变量：{} 项（值不展开）\n构建命令：{}{}",
             s("name"),
             s("command"),
             s("cwd"),
             env_count("envVars"),
+            build_command_text(params, "保持不变（沿用原值）"),
             extra_risk_notes(params)
         ),
         "add_service_from_template" => {
             let template_id = s("templateId");
             match template_of(template_id) {
-                Some((name, command, cwd)) => format!(
-                    "从模板新建服务（启动时会执行模板里的命令）\n模板：{}\n命令：{}\n工作目录：{}\n目标项目：{}\n重启模式：{}\n浏览器打开：{}",
-                    name, command, cwd, s("projectId"),
-                    params.get("restartMode").and_then(Value::as_i64).map(restart_mode_label).unwrap_or("沿用模板"),
-                    open_setting_text(params, "沿用模板")
-                ),
+                Some((name, command, cwd, build_command, build_timeout_secs)) => {
+                    let build = if build_command.trim().is_empty() {
+                        "未配置".to_string()
+                    } else {
+                        let timeout = if build_timeout_secs == 0 {
+                            "不限制".to_string()
+                        } else {
+                            format!("{} 秒", build_timeout_secs)
+                        };
+                        format!("{}（超时 {}）", build_command.trim(), timeout)
+                    };
+                    format!(
+                        "从模板新建服务（启动时会执行模板里的命令）\n模板：{}\n命令：{}\n工作目录：{}\n构建命令：{}\n目标项目：{}\n重启模式：{}\n浏览器打开：{}",
+                        name, command, cwd, build, s("projectId"),
+                        params.get("restartMode").and_then(Value::as_i64).map(restart_mode_label).unwrap_or("沿用模板"),
+                        open_setting_text(params, "沿用模板")
+                    )
+                }
                 None => format!(
                     "从模板新建服务\n模板 id：{}\n目标项目：{}\n\n（读取模板内容失败；执行分支会再校验一次）",
                     template_id, s("projectId")
@@ -497,6 +515,24 @@ fn restart_mode_label(mode: i64) -> &'static str {
         3 => "3（仅 AI 修改后重启）",
         _ => "无效值",
     }
+}
+
+/// 确认框里的重启前构建命令（这是会被自动执行的一段命令，必须让用户看到原文）。
+///
+/// `inherit_if_absent`：字段没传时显示什么——新建服务是"未配置"，增量更新是"保持不变"
+/// （update_service 省略字段 = 沿用原值，显示"未配置"会误导用户）。
+fn build_command_text(params: &Value, inherit_if_absent: &str) -> String {
+    if params.get("buildCommand").is_none() {
+        return inherit_if_absent.to_string();
+    }
+    let Some(cmd) = params.get("buildCommand").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return "未配置".to_string();
+    };
+    let shown: String = cmd.chars().take(600).collect();
+    let timeout = params.get("buildTimeoutSecs").and_then(Value::as_i64)
+        .map(|t| if t == 0 { "不限制".to_string() } else { format!("{} 秒", t) })
+        .unwrap_or_else(|| "默认".to_string());
+    format!("{}（超时 {}）", shown, timeout)
 }
 
 /// 确认框里的浏览器打开设置；省略时按调用方给的口径（新建默认关 / 模板沿用）。
@@ -994,14 +1030,18 @@ fn tool_command_text(state: &AppState, service_id: &str, command_id: &str) -> Op
 ///
 /// 只用于确认框展示"用户将要批准的到底是什么命令"——查不到时确认框仍会出现，
 /// 真正的执行分支会再校验一次。
-fn template_summary(state: &AppState, template_id: &str) -> Option<(String, String, String)> {
+fn template_summary(
+    state: &AppState,
+    template_id: &str,
+) -> Option<(String, String, String, String, i64)> {
     state
         .db
         .with_conn(|conn| {
             conn.query_row(
-                "SELECT name, command, cwd FROM service_templates WHERE id=?1",
+                "SELECT name, command, cwd, build_command, build_timeout_secs \
+                 FROM service_templates WHERE id=?1",
                 [template_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .map_err(|e| format!("查询模板失败: {}", e))
         })
@@ -1067,16 +1107,15 @@ mod tests {
         for name in ["start_watching", "stop_watching"] {
             find(name);
         }
+        for name in ["add_service", "update_service", "create_service_template", "update_service_template"] {
+            let params = &find(name)["params"];
+            assert!(params.get("crashRestart").is_some(), "{name} 未列出 crashRestart");
+            assert!(params.get("buildCommand").is_some(), "{name} 未列出 buildCommand");
+            assert!(params.get("buildTimeoutSecs").is_some(), "{name} 未列出 buildTimeoutSecs");
+        }
         for name in ["add_service", "update_service"] {
             let params = &find(name)["params"];
             assert!(params.get("healthCheck").is_some(), "{name} 未列出 healthCheck");
-            assert!(params.get("crashRestart").is_some(), "{name} 未列出 crashRestart");
-        }
-        for name in ["create_service_template", "update_service_template"] {
-            assert!(
-                find(name)["params"].get("crashRestart").is_some(),
-                "{name} 未列出 crashRestart"
-            );
         }
     }
 
@@ -1174,6 +1213,8 @@ mod tests {
                     "tmpl".to_string(),
                     "python manage.py runserver".to_string(),
                     "D:/proj".to_string(),
+                    "python manage.py collectstatic".to_string(),
+                    600,
                 )
             })
         });
@@ -1181,6 +1222,11 @@ mod tests {
         assert!(
             detail.contains("python manage.py runserver"),
             "批准的是将要执行的命令，不能藏起来: {}",
+            detail
+        );
+        assert!(
+            detail.contains("python manage.py collectstatic"),
+            "模板里的重启前构建命令也要让用户看到: {}",
             detail
         );
         assert!(

@@ -257,6 +257,9 @@ fn write_project_duplicate(db: &crate::database::Database, id: &str) -> Result<P
                     ":enabled": en, ":show_file_tree": sft, ":sort_index": svc.sort_index,
                     ":open_enabled": oe, ":open_port": svc.open_port,
                     ":tool_commands": svc.tool_commands,
+                    // 重启前构建随服务配置一起复制（否则副本改代码后不会重新构建）
+                    ":build_command": svc.build_command,
+                    ":build_timeout_secs": svc.build_timeout_secs,
                     // 复制项目**不复制开机启动**：两个项目会启动同一套服务/抢同一个端口。
                     // 这是唯一的例外，见 test_duplicate_project_copies_every_service_column
                     ":boot_enabled": 0, ":boot_order": 0, ":boot_check": "", ":boot_required": 0,
@@ -381,6 +384,8 @@ mod tests {
             ("open_port", "3000".to_string()),
             ("sort_index", "7".to_string()),
             ("tool_commands", r#"[{"id":"t1","name":"build","command":"npm run build","timeout_secs":1800}]"#.to_string()),
+            ("build_command", "npm run build:prod".to_string()),
+            ("build_timeout_secs", "1200".to_string()),
             ("boot_enabled", "1".to_string()),
             ("boot_order", "3".to_string()),
             ("boot_check", r#"{"type":"tcp","host":"127.0.0.1","port":3306,"timeoutSecs":60}"#.to_string()),

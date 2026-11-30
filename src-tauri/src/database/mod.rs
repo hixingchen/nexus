@@ -137,7 +137,7 @@ impl Database {
 /// 历史教训：版本号不匹配曾触发删表重建——用户升级即清空全部项目/服务配置。
 /// 表结构变更一律走下方 MIGRATION_COLUMNS 增量 ALTER（幂等加列），
 /// 任何旧版本数据库都能原地升级，禁止再引入 DROP 任何用户表。
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 /// 建表 + 迁移（`pub(crate)`：命令层的 SQL 路径测试要自己搭一个内存库，见 commands/service.rs 的 tests）
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -193,6 +193,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             open_port INTEGER NOT NULL DEFAULT 0,
             sort_index INTEGER NOT NULL DEFAULT 0,
             tool_commands TEXT NOT NULL DEFAULT '[]',
+            -- 重启前构建：只在重启路径执行（启动/开机/崩溃恢复不构建）；空串 = 不构建
+            build_command TEXT NOT NULL DEFAULT '',
+            build_timeout_secs INTEGER NOT NULL DEFAULT 600,
             -- 开机启动：独立于 enabled/sort_index，仅由 boot_enabled 决定
             boot_enabled INTEGER NOT NULL DEFAULT 0,
             boot_order INTEGER NOT NULL DEFAULT 0,
@@ -222,6 +225,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             open_port INTEGER NOT NULL DEFAULT 0,
             sort_index INTEGER NOT NULL DEFAULT 0,
             tool_commands TEXT NOT NULL DEFAULT '[]',
+            -- 重启前构建：从模板添加服务时复制
+            build_command TEXT NOT NULL DEFAULT '',
+            build_timeout_secs INTEGER NOT NULL DEFAULT 600,
             -- 模板携带的默认打开工具（从模板添加服务时复制为服务绑定；工具被删时由命令清空）
             open_tool_id TEXT NOT NULL DEFAULT '',
             -- 从模板添加服务时一并复制的崩溃自动重启开关（默认开）
@@ -289,6 +295,8 @@ const MIGRATION_COLUMNS: &[(&str, &str, &str)] = &[
     ("service_templates", "open_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("service_templates", "open_port", "INTEGER NOT NULL DEFAULT 0"),
     ("services", "tool_commands", "TEXT NOT NULL DEFAULT '[]'"),
+    ("services", "build_command", "TEXT NOT NULL DEFAULT ''"),
+    ("services", "build_timeout_secs", "INTEGER NOT NULL DEFAULT 600"),
     ("services", "boot_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("services", "boot_order", "INTEGER NOT NULL DEFAULT 0"),
     ("services", "boot_check", "TEXT NOT NULL DEFAULT ''"),
@@ -300,6 +308,8 @@ const MIGRATION_COLUMNS: &[(&str, &str, &str)] = &[
     ("open_tools", "args", "TEXT NOT NULL DEFAULT ''"),
     ("service_templates", "open_tool_id", "TEXT NOT NULL DEFAULT ''"),
     ("service_templates", "crash_restart", "INTEGER NOT NULL DEFAULT 1"),
+    ("service_templates", "build_command", "TEXT NOT NULL DEFAULT ''"),
+    ("service_templates", "build_timeout_secs", "INTEGER NOT NULL DEFAULT 600"),
 ];
 
 /// 幂等加列：列已存在则跳过（pragma_table_info 表值函数）
@@ -328,14 +338,15 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
 pub const SERVICE_COLUMNS: &str =
     "id, project_id, name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, \
      restart_mode, enabled, show_file_tree, open_enabled, open_port, sort_index, tool_commands, \
-     boot_enabled, boot_order, boot_check, boot_required, boot_credential_mode, health_check, \
-     crash_restart";
+     build_command, build_timeout_secs, boot_enabled, boot_order, boot_check, boot_required, \
+     boot_credential_mode, health_check, crash_restart";
 
 /// `UPDATE services` 允许改动的列（`id`/`project_id`/`sort_index` 不由更新命令改）。
 pub const SERVICE_UPDATABLE_COLUMNS: &str =
     "name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, \
-     enabled, show_file_tree, open_enabled, open_port, tool_commands, boot_enabled, boot_order, \
-     boot_check, boot_required, boot_credential_mode, health_check, crash_restart";
+     enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, \
+     build_timeout_secs, boot_enabled, boot_order, boot_check, boot_required, \
+     boot_credential_mode, health_check, crash_restart";
 
 /// `service_templates` 的列清单——**唯一来源**（ARCH-20）。
 ///
@@ -346,7 +357,7 @@ pub const SERVICE_UPDATABLE_COLUMNS: &str =
 pub const SERVICE_TEMPLATE_COLUMNS: &str =
     "id, name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, \
      restart_mode, enabled, show_file_tree, open_enabled, open_port, sort_index, \
-     tool_commands, open_tool_id, crash_restart";
+     tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart";
 
 /// 由列清单生成 `VALUES` 用的命名占位符（`:列名`，顺序与列清单一致）。
 ///
@@ -385,6 +396,8 @@ pub fn query_services_by_project(conn: &Connection, project_id: &str) -> Result<
             open_port: row.get("open_port")?,
             sort_index: row.get("sort_index")?,
             tool_commands: row.get("tool_commands")?,
+            build_command: row.get("build_command")?,
+            build_timeout_secs: row.get("build_timeout_secs")?,
             boot_enabled: row.get::<_, i32>("boot_enabled")? != 0,
             boot_order: row.get("boot_order")?,
             boot_check: row.get("boot_check")?,
@@ -581,7 +594,7 @@ mod tests {
             ).unwrap();
             assert_eq!(has, 1, "projects.{col} 应被补齐");
         }
-        for col in ["watch_paths", "env_vars", "restart_mode", "enabled", "show_file_tree", "sort_index", "tool_commands", "health_check"] {
+        for col in ["watch_paths", "env_vars", "restart_mode", "enabled", "show_file_tree", "sort_index", "tool_commands", "build_command", "build_timeout_secs", "health_check"] {
             let has: i32 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('services') WHERE name=?1", [col], |r| r.get(0),
             ).unwrap();
@@ -623,6 +636,9 @@ mod tests {
         assert!(s.show_file_tree);
         assert_eq!(s.sort_index, 7);
         assert_eq!(s.tool_commands, "[{\"id\":\"c1\"}]");
+        // 重启前构建：旧行没有配置 → 空命令 + 默认 600 秒
+        assert_eq!(s.build_command, "");
+        assert_eq!(s.build_timeout_secs, crate::models::DEFAULT_BUILD_TIMEOUT_SECS);
     }
 
     /// 共享列清单必须覆盖 `services` 的**全部**列，且 UPDATE 清单必须是它的子集。

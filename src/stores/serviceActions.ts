@@ -110,6 +110,17 @@ export async function startSingleService(projectId: string, serviceId: string): 
   watchApi.start(projectId, serviceId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
 }
 
+/**
+ * 构建并启动单个服务（先构建，成功才启动）。
+ *
+ * 与 `startSingleService` 同口径追加文件监听：构建成功启动后，模式 1/2 的服务仍需监听
+ * 后续改动；少了这一步会表现为"构建并启动后改代码不再自动重启"。
+ */
+export async function buildStartSingleService(projectId: string, serviceId: string): Promise<void> {
+  await processApi.buildAndStart(serviceId);
+  watchApi.start(projectId, serviceId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+}
+
 /** 停止单个服务：连同它的文件监听一起停（否则改了代码还会触发重启已停的服务） */
 export async function stopSingleService(projectId: string, serviceId: string): Promise<void> {
   await processApi.stop(serviceId);

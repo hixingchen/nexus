@@ -9,6 +9,9 @@ pub struct Project {
     pub sort_index: i32,
 }
 
+/// 构建超时默认值（秒）：重启前构建未配置超时时使用
+pub const DEFAULT_BUILD_TIMEOUT_SECS: i64 = 600;
+
 /// 工具命令定义
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCommand {
@@ -62,6 +65,13 @@ pub struct Service {
     pub open_port: i32,
     pub sort_index: i32,
     pub tool_commands: String,  // JSON array of ToolCommand
+    /// 重启前构建命令（空串 = 不构建）。
+    ///
+    /// 只在**重启**路径执行：手动重启、模式 1/2 的文件变更重启、模式 3 的 AI 改动重启。
+    /// 启动（start/start_project）、开机启动、崩溃自动重启都不执行——那些路径只跑 `command`。
+    pub build_command: String,
+    /// 构建超时（秒）：0 = 不限制；默认 600
+    pub build_timeout_secs: i64,
     /// 是否由开机启动器在登录前启动（`enabled=false` 时被抑制）
     pub boot_enabled: bool,
     /// 开机启动顺序（与展示用的 `sort_index` 解耦：拖拽排序不能改变启动顺序）
@@ -99,6 +109,10 @@ pub struct ServiceTemplate {
     pub open_enabled: bool,
     pub open_port: i32,
     pub tool_commands: String,
+    /// 重启前构建命令（空串 = 不构建）；从模板添加服务时复制
+    pub build_command: String,
+    /// 构建超时（秒）：0 = 不限制；默认 600
+    pub build_timeout_secs: i64,
     /// 模板携带的默认打开工具（从模板添加服务时复制为新服务的绑定）
     pub open_tool_id: String,
     /// 从模板添加服务时一并复制的崩溃自动重启开关（默认开）

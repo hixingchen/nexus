@@ -74,6 +74,14 @@ pub(crate) fn validate_tool_commands(raw: &str) -> Result<(), String> {
         .map_err(|e| format!("工具命令配置不是合法 JSON: {}", e))
 }
 
+/// 构建超时：0 = 不限制，正数 = 秒数。负数没有语义，保存时直接拒绝。
+pub(crate) fn validate_build_timeout(secs: i64) -> Result<(), String> {
+    if secs < 0 {
+        return Err("构建超时不能为负数（0 = 不限制）".into());
+    }
+    Ok(())
+}
+
 /// 目录收口：工作目录 + 监听路径（两者都是"即将进入白名单的根"）。
 ///
 /// `watch_paths` 为空 / `[]` 表示"跟随工作目录"（值由上面已校验过的 cwd 派生），跳过；
@@ -115,6 +123,13 @@ pub struct UpdateServiceParams {
     #[serde(default)]
     pub open_port: i32,
     pub tool_commands: String,
+    /// 重启前构建命令；**不传 = 保持原值**（旧前端/通用 MCP 的全量更新不应把已配置的
+    /// 构建命令静默清空），空串 = 不构建
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// 构建超时（秒）：0 = 不限制；**不传 = 保持原值**
+    #[serde(default)]
+    pub build_timeout_secs: Option<i64>,
     /// 开机启动（见 core::boot）：保存前会校验 boot_check 并同步 manifest。
     /// 默认值让旧前端/旧测试的载荷仍能反序列化（不传 = 不开机启动）。
     #[serde(default)]
@@ -150,6 +165,12 @@ pub struct AddServiceParams {
     pub env_vars: String,
     pub restart_mode: i32,
     pub tool_commands: String,
+    /// 重启前构建命令；不传 = 不构建（空串）
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// 构建超时（秒）：不传 = 600；0 = 不限制
+    #[serde(default)]
+    pub build_timeout_secs: Option<i64>,
     /// 以下四项不传时用默认值（`None`）。
     ///
     /// 为什么要放开：此前"添加服务"只能填名称/命令/工作目录，其余四项在
@@ -273,6 +294,11 @@ pub(crate) fn insert_service_row(
         )?;
         // 不传 = 开启：这是本次改动之前所有服务的既有行为
         let crash_restart = params.crash_restart.unwrap_or(true);
+        // 重启前构建：不传 = 不构建；超时默认 600 秒（0 = 不限）
+        let build_command = params.build_command.as_deref().unwrap_or("").trim().to_string();
+        let build_timeout_secs = params.build_timeout_secs
+            .unwrap_or(crate::models::DEFAULT_BUILD_TIMEOUT_SECS);
+        validate_build_timeout(build_timeout_secs)?;
         conn.execute(
             &format!(
                 "INSERT INTO services ({}) VALUES ({})",
@@ -288,6 +314,7 @@ pub(crate) fn insert_service_row(
                 ":enabled": en, ":show_file_tree": sft,
                 ":open_enabled": if open_enabled { 1 } else { 0 }, ":open_port": open_port,
                 ":sort_index": max_sort + 1, ":tool_commands": tool_commands,
+                ":build_command": build_command, ":build_timeout_secs": build_timeout_secs,
                 ":boot_enabled": boot_enabled, ":boot_order": boot_order,
                 ":boot_check": boot_check, ":boot_required": boot_required,
                 ":boot_credential_mode": boot_credential_mode,
@@ -302,6 +329,7 @@ pub(crate) fn insert_service_row(
             show_file_tree: sft, open_enabled, open_port,
             sort_index: max_sort + 1,
             tool_commands: tool_commands.to_string(),
+            build_command, build_timeout_secs,
             boot_enabled, boot_order, boot_check, boot_required, boot_credential_mode, health_check,
             crash_restart,
         })
@@ -483,15 +511,31 @@ pub(crate) fn write_service_update(
         let en = if params.enabled { 1 } else { 0 };
         let sft = if params.show_file_tree { 1 } else { 0 };
         validate_open_port(params.open_port)?;
-        let old: (String, String, String, String, i32) = conn.query_row(
-            "SELECT cwd, watch_paths, project_id, health_check, crash_restart FROM services WHERE id=?1",
+        struct ExistingService {
+            cwd: String,
+            project_id: String,
+            health_check: String,
+            crash_restart: i32,
+            build_command: String,
+            build_timeout_secs: i64,
+        }
+        let old = conn.query_row(
+            "SELECT cwd, project_id, health_check, crash_restart, \
+                    build_command, build_timeout_secs FROM services WHERE id=?1",
             [&params.id],
-            |r| Ok((r.get("cwd")?, r.get("watch_paths")?, r.get("project_id")?, r.get("health_check")?, r.get("crash_restart")?)),
+            |r| Ok(ExistingService {
+                cwd: r.get("cwd")?,
+                project_id: r.get("project_id")?,
+                health_check: r.get("health_check")?,
+                crash_restart: r.get("crash_restart")?,
+                build_command: r.get("build_command")?,
+                build_timeout_secs: r.get("build_timeout_secs")?,
+            }),
         ).map_err(|e| format!("查询服务失败: {}", e))?;
         ensure_open_port_unique_in_project(
-            conn, &old.2, params.open_enabled, params.open_port, Some(&params.id),
+            conn, &old.project_id, params.open_enabled, params.open_port, Some(&params.id),
         )?;
-        let default_old = serde_json::to_string(&vec![old.0.clone()]).unwrap_or_default();
+        let default_old = serde_json::to_string(&vec![old.cwd.clone()]).unwrap_or_default();
         let wp = if params.watch_paths.trim().is_empty() || params.watch_paths.trim() == "[]" {
             if cwd.is_empty() { "[]".to_string() } else {
                 serde_json::to_string(&vec![cwd.to_string()]).unwrap_or_else(|_| "[]".to_string())
@@ -512,10 +556,17 @@ pub(crate) fn write_service_update(
         let boot_credential_mode = crate::core::boot::BootMode::parse(boot_mode_raw)?.as_str().to_string();
         let health_check = match &params.health_check {
             Some(raw) => crate::core::health::normalize(raw)?,
-            None => old.3.clone(),
+            None => old.health_check.clone(),
         };
         // 不传 = 保持原值：旧前端/MCP 的全量更新不应把用户的关闭状态重置回开启
-        let crash_restart = params.crash_restart.unwrap_or(old.4 != 0);
+        let crash_restart = params.crash_restart.unwrap_or(old.crash_restart != 0);
+        // 重启前构建：不传 = 保持原值（同 health_check / crash_restart 的口径）
+        let build_command = match &params.build_command {
+            Some(raw) => raw.trim().to_string(),
+            None => old.build_command.clone(),
+        };
+        let build_timeout_secs = params.build_timeout_secs.unwrap_or(old.build_timeout_secs);
+        validate_build_timeout(build_timeout_secs)?;
         let affected = conn.execute(
             &format!(
                 "UPDATE services SET {} WHERE id=:id",
@@ -530,6 +581,7 @@ pub(crate) fn write_service_update(
                 ":open_enabled": if params.open_enabled { 1 } else { 0 },
                 ":open_port": params.open_port,
                 ":tool_commands": tool_commands,
+                ":build_command": build_command, ":build_timeout_secs": build_timeout_secs,
                 ":boot_enabled": params.boot_enabled, ":boot_order": params.boot_order,
                 ":boot_check": boot_check, ":boot_required": params.boot_required,
                 ":boot_credential_mode": boot_credential_mode,
@@ -539,7 +591,7 @@ pub(crate) fn write_service_update(
             },
         ).map_err(|e| format!("更新服务失败: {}", e))?;
         if affected == 0 { return Err("服务不存在".into()); }
-        Ok(old.2)
+        Ok(old.project_id)
     })
 }
 
@@ -656,7 +708,7 @@ pub async fn delete_service(app: tauri::AppHandle, id: String) -> Result<DeleteR
 pub fn get_service_templates(state: State<AppState>) -> Result<Vec<ServiceTemplate>, String> {
     state.db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, open_tool_id, crash_restart, created_at
+            "SELECT id, name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart, created_at
              FROM service_templates ORDER BY sort_index, name"
         ).map_err(|e| format!("查询模板失败: {}", e))?;
         let rows = stmt.query_map([], |row| Ok(ServiceTemplate {
@@ -675,6 +727,8 @@ pub fn get_service_templates(state: State<AppState>) -> Result<Vec<ServiceTempla
             open_enabled: row.get::<_, i32>("open_enabled")? != 0,
             open_port: row.get("open_port")?,
             tool_commands: row.get("tool_commands")?,
+            build_command: row.get("build_command")?,
+            build_timeout_secs: row.get("build_timeout_secs")?,
             open_tool_id: row.get("open_tool_id")?,
             crash_restart: row.get::<_, i32>("crash_restart")? != 0,
             created_at: row.get("created_at")?,
@@ -694,7 +748,7 @@ pub(crate) fn save_service_as_template_impl(db: &Database, service_id: &str) -> 
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
     db.with_conn(|conn| {
         let t = conn.query_row(
-            "SELECT name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, crash_restart
+            "SELECT name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, crash_restart
              FROM services WHERE id=?1",
             [service_id],
             |row| Ok((
@@ -711,10 +765,12 @@ pub(crate) fn save_service_as_template_impl(db: &Database, service_id: &str) -> 
                 row.get::<_, bool>("open_enabled")?,
                 row.get::<_, i32>("open_port")?,
                 row.get::<_, String>("tool_commands")?,
+                row.get::<_, String>("build_command")?,
+                row.get::<_, i64>("build_timeout_secs")?,
                 row.get::<_, i32>("crash_restart")? != 0,
             )),
         ).map_err(|e| format!("服务不存在: {}", e))?;
-        let (name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, crash_restart) = t;
+        let (name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, crash_restart) = t;
         // 模板随服务带走当前绑定的打开工具（从模板添加服务时复制为新服务绑定）
         let open_tool_id: String = conn.query_row(
             "SELECT tool_id FROM service_open_tools WHERE service_id=?1", [service_id],
@@ -737,7 +793,9 @@ pub(crate) fn save_service_as_template_impl(db: &Database, service_id: &str) -> 
                 ":restart_mode": restart_mode, ":enabled": en, ":show_file_tree": sft,
                 ":open_enabled": if open_enabled { 1 } else { 0 }, ":open_port": open_port,
                 // 「另存为模板」固定落 0（模板库「新建」接在末尾，见那里的说明）
-                ":sort_index": 0, ":tool_commands": tool_commands, ":open_tool_id": open_tool_id,
+                ":sort_index": 0, ":tool_commands": tool_commands,
+                ":build_command": build_command, ":build_timeout_secs": build_timeout_secs,
+                ":open_tool_id": open_tool_id,
                 ":crash_restart": if crash_restart { 1 } else { 0 },
             },
         ).map_err(|e| format!("保存模板失败: {}", e))?;
@@ -748,7 +806,7 @@ pub(crate) fn save_service_as_template_impl(db: &Database, service_id: &str) -> 
         Ok(ServiceTemplate {
             id, name, command, cwd, watch_paths, watch_include, watch_exclude,
             env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port,
-            tool_commands, open_tool_id, crash_restart,
+            tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart,
             created_at,
         })
     })
@@ -783,7 +841,7 @@ fn add_service_from_template_impl(
     // 但驱动器根/系统目录一律拒绝——模板可能是从别处导入或被写坏的）
     let t = db.with_conn(|conn| {
         conn.query_row(
-            "SELECT name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, open_tool_id, crash_restart
+            "SELECT name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart
              FROM service_templates WHERE id=?1",
             [template_id],
             |row| Ok((
@@ -800,12 +858,14 @@ fn add_service_from_template_impl(
                 row.get::<_, bool>("open_enabled")?,
                 row.get::<_, i32>("open_port")?,
                 row.get::<_, String>("tool_commands")?,
+                row.get::<_, String>("build_command")?,
+                row.get::<_, i64>("build_timeout_secs")?,
                 row.get::<_, String>("open_tool_id")?,
                 row.get::<_, i32>("crash_restart")? != 0,
             )),
         ).map_err(|e| format!("模板不存在: {}", e))
     })?;
-    let (name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, open_tool_id, crash_restart) = t;
+    let (name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart) = t;
     validate_open_port(open_port)?;
     validate_config_dirs(db, paths, &cwd, &watch_paths)?;
 
@@ -839,6 +899,8 @@ fn add_service_from_template_impl(
                 ":restart_mode": restart_mode, ":enabled": en, ":show_file_tree": sft,
                 ":open_enabled": if open_enabled { 1 } else { 0 }, ":open_port": open_port,
                 ":sort_index": max_sort + 1, ":tool_commands": tool_commands,
+                // 重启前构建随模板复制（与启动命令配套）
+                ":build_command": build_command, ":build_timeout_secs": build_timeout_secs,
                 // 模板不携带开机启动：从模板添加的服务默认不参与登录前启动
                 ":boot_enabled": 0, ":boot_order": 0, ":boot_check": "", ":boot_required": 0,
                 ":boot_credential_mode": "s4u",
@@ -864,7 +926,7 @@ fn add_service_from_template_impl(
         Ok(Service {
             id, project_id: project_id.to_string(), name, command, cwd, watch_paths, watch_include, watch_exclude,
             env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port,
-            sort_index: max_sort + 1, tool_commands,
+            sort_index: max_sort + 1, tool_commands, build_command, build_timeout_secs,
             boot_enabled: false, boot_order: 0, boot_check: String::new(), boot_required: false,
             boot_credential_mode: "s4u".into(), health_check: String::new(), crash_restart,
         })
@@ -929,6 +991,12 @@ pub struct UpdateServiceTemplateParams {
     /// 从模板添加服务时复制的崩溃自动重启开关；不传 = 保持原值
     #[serde(default)]
     pub crash_restart: Option<bool>,
+    /// 重启前构建命令；不传 = 保持原值（旧前端不该把已配置的命令清空）
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// 构建超时（秒）；不传 = 保持原值
+    #[serde(default)]
+    pub build_timeout_secs: Option<i64>,
 }
 
 /// 更新服务模板配置（编辑模板本身，不影响已从模板添加的项目服务）
@@ -950,15 +1018,24 @@ pub fn update_service_template(
         let en = if params.enabled { 1 } else { 0 };
         let sft = if params.show_file_tree { 1 } else { 0 };
         // 不传 = 保持原值（旧前端/旧调用点不该把用户的关闭状态重置回开启）
+        let old: (i32, String, i64) = conn.query_row(
+            "SELECT crash_restart, build_command, build_timeout_secs FROM service_templates WHERE id=?1",
+            [&params.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(|_| "模板不存在".to_string())?;
         let crash_restart: i32 = match params.crash_restart {
             Some(v) => if v { 1 } else { 0 },
-            None => conn
-                .query_row("SELECT crash_restart FROM service_templates WHERE id=?1", [&params.id], |r| r.get(0))
-                .unwrap_or(1),
+            None => old.0,
         };
+        let build_command = params.build_command
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old.1);
+        let build_timeout_secs = params.build_timeout_secs.unwrap_or(old.2);
+        validate_build_timeout(build_timeout_secs)?;
         let affected = conn.execute(
-            "UPDATE service_templates SET name=?1, command=?2, cwd=?3, watch_paths=?4, watch_include=?5, watch_exclude=?6, env_vars=?7, restart_mode=?8, enabled=?9, show_file_tree=?10, tool_commands=?11, open_tool_id=?13, open_enabled=?14, open_port=?15, crash_restart=?16 WHERE id=?12",
-            rusqlite::params![params.name.trim(), params.command, cwd, params.watch_paths, params.watch_include, params.watch_exclude, params.env_vars, params.restart_mode, en, sft, tool_commands, params.id, params.open_tool_id, if params.open_enabled { 1 } else { 0 }, params.open_port, crash_restart],
+            "UPDATE service_templates SET name=?1, command=?2, cwd=?3, watch_paths=?4, watch_include=?5, watch_exclude=?6, env_vars=?7, restart_mode=?8, enabled=?9, show_file_tree=?10, tool_commands=?11, open_tool_id=?13, open_enabled=?14, open_port=?15, crash_restart=?16, build_command=?17, build_timeout_secs=?18 WHERE id=?12",
+            rusqlite::params![params.name.trim(), params.command, cwd, params.watch_paths, params.watch_include, params.watch_exclude, params.env_vars, params.restart_mode, en, sft, tool_commands, params.id, params.open_tool_id, if params.open_enabled { 1 } else { 0 }, params.open_port, crash_restart, build_command, build_timeout_secs],
         ).map_err(|e| format!("更新模板失败: {}", e))?;
         if affected == 0 { return Err("模板不存在".into()); }
         Ok(())
@@ -988,6 +1065,12 @@ pub struct CreateServiceTemplateParams {
     /// 从模板添加服务时复制的崩溃自动重启开关；不传 = 默认开启
     #[serde(default)]
     pub crash_restart: Option<bool>,
+    /// 重启前构建命令；不传 = 不构建
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// 构建超时（秒）；不传 = 600
+    #[serde(default)]
+    pub build_timeout_secs: Option<i64>,
 }
 
 /// 在模板库里直接新建模板（不必先有服务再"另存为模板"）
@@ -1017,6 +1100,10 @@ pub fn create_service_template(
     } else {
         params.watch_exclude
     };
+    let build_command = params.build_command.as_deref().unwrap_or("").trim().to_string();
+    let build_timeout_secs = params.build_timeout_secs
+        .unwrap_or(crate::models::DEFAULT_BUILD_TIMEOUT_SECS);
+    validate_build_timeout(build_timeout_secs)?;
 
     state.db.with_conn(|conn| {
         let id = uuid::Uuid::new_v4().to_string();
@@ -1041,6 +1128,7 @@ pub fn create_service_template(
                 ":restart_mode": params.restart_mode, ":enabled": en, ":show_file_tree": sft,
                 ":open_enabled": if params.open_enabled { 1 } else { 0 }, ":open_port": params.open_port,
                 ":sort_index": next_sort, ":tool_commands": tool_commands,
+                ":build_command": build_command, ":build_timeout_secs": build_timeout_secs,
                 ":open_tool_id": params.open_tool_id,
                 ":crash_restart": if crash_restart { 1 } else { 0 },
             },
@@ -1063,6 +1151,8 @@ pub fn create_service_template(
             open_enabled: params.open_enabled,
             open_port: params.open_port,
             tool_commands,
+            build_command,
+            build_timeout_secs,
             open_tool_id: params.open_tool_id,
             crash_restart,
             created_at,
@@ -1097,6 +1187,8 @@ mod tests {
             env_vars: String::new(),
             restart_mode: 1,
             tool_commands: String::new(),
+            build_command: None,
+            build_timeout_secs: None,
             watch_include: None,
             watch_exclude: None,
             enabled: None,
@@ -1245,7 +1337,8 @@ mod tests {
             cwd: "C:/p".into(), watch_paths: String::new(), watch_include: "*".into(),
             watch_exclude: String::new(), env_vars: String::new(), restart_mode: 1,
             enabled: true, show_file_tree: false, open_enabled: true, open_port: 10001,
-            tool_commands: "[]".into(), boot_enabled: false, boot_order: 0,
+            tool_commands: "[]".into(), build_command: None, build_timeout_secs: None,
+            boot_enabled: false, boot_order: 0,
             boot_check: String::new(), boot_required: false, boot_credential_mode: "s4u".into(),
             health_check: None,
             crash_restart: None,
@@ -1262,7 +1355,8 @@ mod tests {
             cwd: "C:/p".into(), watch_paths: String::new(), watch_include: "*".into(),
             watch_exclude: String::new(), env_vars: String::new(), restart_mode: 1,
             enabled: true, show_file_tree: false, open_enabled: true, open_port: 10001,
-            tool_commands: "[]".into(), boot_enabled: false, boot_order: 0,
+            tool_commands: "[]".into(), build_command: None, build_timeout_secs: None,
+            boot_enabled: false, boot_order: 0,
             boot_check: String::new(), boot_required: false, boot_credential_mode: "s4u".into(),
             health_check: None,
             crash_restart: None,
@@ -1320,6 +1414,8 @@ mod tests {
             open_enabled: false,
             open_port: 0,
             tool_commands: "[]".into(),
+            build_command: None,
+            build_timeout_secs: None,
             boot_enabled: false,
             boot_order: 0,
             boot_check: String::new(),

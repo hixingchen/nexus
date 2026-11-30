@@ -80,6 +80,10 @@ pub struct ServiceDraftPayload {
     pub open_enabled: bool,
     /// 浏览器打开端口；0 = 自动
     pub open_port: i32,
+    /// 重启前构建命令（空 = 不构建）；预填到面板，用户保存时才落库
+    pub build_command: String,
+    /// 构建超时（秒）：0 = 不限制
+    pub build_timeout_secs: i64,
 }
 
 
@@ -685,6 +689,12 @@ struct UpdateServiceArgs {
     open_port: Option<i32>,
     #[serde(default)]
     tool_commands: Option<String>,
+    /// 重启前构建命令：省略 = 保持原值；空串 = 不构建
+    #[serde(default)]
+    build_command: Option<String>,
+    /// 构建超时（秒）：0 = 不限制；省略 = 保持原值
+    #[serde(default)]
+    build_timeout_secs: Option<i64>,
     #[serde(default)]
     crash_restart: Option<bool>,
     #[serde(default)]
@@ -734,6 +744,12 @@ struct PrepareAddServiceArgs {
     /// 浏览器打开端口；0 = 自动
     #[serde(default, alias = "openPort")]
     open_port: Option<i32>,
+    /// 重启前构建命令；编译型/产物型服务填写，开发服务器省略
+    #[serde(default, alias = "buildCommand")]
+    build_command: Option<String>,
+    /// 构建超时（秒）：0 = 不限制；省略 = 600
+    #[serde(default, alias = "buildTimeoutSecs")]
+    build_timeout_secs: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -847,7 +863,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "start_service",
-                "启动当前项目中的某个服务（直接执行，无需确认）。启动前会检查端口占用：被占用时**不会启动**，直接返回占用进程（PID/进程名/路径）与 port_conflict。启动成功后会自动挂上该服务的文件监听（只对 restart_mode 为 1/2 的服务生效；watch_error 表示监听启动失败）。启动后应调用 wait_for_ready 并读日志；失败时自动附带最近日志。若目标服务不在列表，先通过 Nexus 添加，不要用终端直接跑。若用户要启动整个项目，改用 start_project；响应里的 other_enabled_not_running 是项目内其他已启用但未运行的服务。",
+                "启动当前项目中的某个服务（直接执行，无需确认）。启动前会检查端口占用：被占用时**不会启动**，直接返回占用进程（PID/进程名/路径）与 port_conflict。启动**不执行**该服务的「重启前构建命令」；需要先构建请用 restart_service（对已停止的服务同样会先构建再启动）。启动成功后会自动挂上该服务的文件监听（只对 restart_mode 为 1/2 的服务生效；watch_error 表示监听启动失败）。启动后应调用 wait_for_ready 并读日志；失败时自动附带最近日志。若目标服务不在列表，先通过 Nexus 添加，不要用终端直接跑。若用户要启动整个项目，改用 start_project；响应里的 other_enabled_not_running 是项目内其他已启用但未运行的服务。",
                 service_arg_schema("要启动的服务 id 或名称"),
             ),
             Tool::new(
@@ -857,12 +873,12 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "restart_service",
-                "重启当前项目中的某个服务（直接执行，无需确认）。重启后应调用 wait_for_ready；失败时自动附带最近日志。",
+                "重启当前项目中的某个服务（直接执行，无需确认）。如果该服务配置了「重启前构建命令」，会先停止服务再构建（输出写进服务日志），构建成功才启动；构建失败时服务保持停止并返回失败原因。重启后应调用 wait_for_ready；失败时自动附带最近日志。",
                 service_arg_schema("要重启的服务 id 或名称"),
             ),
             Tool::new(
                 "restart_services_after_edit",
-                "代码修改完成后调用：传入本轮修改过的文件绝对路径。Nexus 会找出当前项目中开启了「AI 修改后重启」（restart_mode=3）、正在运行、且监听路径命中这些文件的服务，并按顺序逐个重启。只用于 AI 自己改完代码后的收尾；人工改代码不要调用。仍在启动/构建中的服务会被跳过（避免打断构建），可稍后再次调用；重启后如需确认状态调用 wait_for_ready。",
+                "代码修改完成后调用：传入本轮修改过的文件绝对路径。Nexus 会找出当前项目中开启了「AI 修改后重启」（restart_mode=3）、正在运行、且监听路径命中这些文件的服务，并按顺序逐个重启（配置了「重启前构建命令」的服务会先停止再构建，构建失败则服务保持停止并返回原因）。只用于 AI 自己改完代码后的收尾；人工改代码不要调用。仍在启动/构建中的服务会被跳过（避免打断构建），可稍后再次调用；重启后如需确认状态调用 wait_for_ready。",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -879,13 +895,13 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "update_service",
-                "修改当前项目中某个服务的启动配置（命令、工作目录、环境变量、监听路径、启用/展示、监听/重启模式、浏览器打开、工具命令、崩溃自动重启、就绪检查、开机启动），直接生效。只修改传入的字段；修改后正在运行的进程不会自动重启，需要调用 restart_service。修改命令/工作目录/环境变量/工具命令/开机启动会弹用户确认。",
+                "修改当前项目中某个服务的启动配置（命令、工作目录、环境变量、监听路径、启用/展示、监听/重启模式、重启前构建命令、浏览器打开、工具命令、崩溃自动重启、就绪检查、开机启动），直接生效。只修改传入的字段；修改后正在运行的进程不会自动重启，需要调用 restart_service。修改命令/工作目录/环境变量/工具命令/重启前构建命令/开机启动会弹用户确认。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "service": { "type": "string", "description": "服务 id 或名称（在当前项目内唯一）" },
                         "name": { "type": "string", "description": "服务名称（展示/日志用）；省略则保持不变" },
-                        "command": { "type": "string", "description": "启动命令（完整命令行，在工作目录执行；需要构建就写构建+启动）；省略则保持不变。修改会弹确认" },
+                        "command": { "type": "string", "description": "启动命令（完整命令行，在工作目录执行）；只写启动，编译型/产物型服务的构建写进 build_command，不要再把构建塞进启动命令；省略则保持不变。修改会弹确认" },
                         "cwd": { "type": "string", "description": "服务工作目录（启动命令、构建产物、相对监听路径都以它为基准）；省略则保持不变。修改会弹确认" },
                         "env_set": {
                             "type": "object",
@@ -911,6 +927,8 @@ impl NexusMcpServer {
                         "open_enabled": { "type": "boolean", "description": "是否允许在浏览器中打开；只有浏览器可访问的前端/门户才开，后端 API/中间件保持关闭；省略则保持不变" },
                         "open_port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "浏览器打开端口；0=自动；非 0 时项目内唯一；省略则保持不变" },
                         "tool_commands": { "type": "string", "description": "工具命令 JSON 数组字符串，每项 {id,name,command,timeout_secs?}（timeout_secs 省略=60，0=不限）。例：[{\"id\":\"build\",\"name\":\"全量构建\",\"command\":\"mvn ...\",\"timeout_secs\":0}]。用于构建/清理/安装等，不放启动命令；省略则保持不变。修改会弹确认" },
+                        "build_command": { "type": "string", "description": "重启前构建命令：重启时先停止服务再构建，成功才启动（手动/文件变更/AI 改动）；启动、开机启动、崩溃恢复都不执行；空串=不构建。构建失败时服务保持停止。配置了它时启动命令应写纯启动（不要再包含构建）。编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）应配置；开发服务器（npm run dev 等）不需要。省略则保持不变。修改会弹确认" },
+                        "build_timeout_secs": { "type": "integer", "minimum": 0, "description": "构建超时（秒）：0=不限制；默认 600；省略则保持不变" },
                         "crash_restart": { "type": "boolean", "description": "稳定运行后崩溃是否自动重启；默认开；一次性/调试服务可关；省略则保持不变" },
                         "health_check": { "type": "string", "description": "本地就绪检查 JSON。例：{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":8080,\"timeoutSecs\":60} 或 {\"type\":\"logContains\",\"pattern\":\"Started\",\"timeoutSecs\":120}；配置后 start_project 会等它就绪，自动重启观察窗也用它；空串=进程存活即就绪；省略则保持不变" },
                         "boot_enabled": { "type": "boolean", "description": "登录后由开机启动器拉起；只给需要常驻、不依赖 Nexus 打开的服务；省略则保持不变。修改会弹确认" },
@@ -925,7 +943,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "start_project",
-                "启动当前项目的全部已启用服务（已在运行的服务会跳过；直接执行，无需确认）。按 sort_index 顺序启动；配了 health_check 会等它就绪再启动下一个。启动前逐个检查端口占用，被占用的服务会跳过并在 errors 中写明占用进程。启动后自动挂项目级文件监听（仅 1/2 模式，3 模式不挂；watch_error 表示监听启动失败）。启动后必须调用 wait_for_ready 并检查 failed/failed_logs；部分失败时会自动附带失败服务的最近日志。not_enabled 里的服务未启用、不会随项目启动，需要时先 update_service 打开 enabled 或单独 start_service。若项目应有服务不在列表，先通过 Nexus 添加，不要用终端直接跑。",
+                "启动当前项目的全部已启用服务（已在运行的服务会跳过；直接执行，无需确认）。按 sort_index 顺序启动；配了 health_check 会等它就绪再启动下一个。启动前逐个检查端口占用，被占用的服务会跳过并在 errors 中写明占用进程。启动**不执行**各服务的「重启前构建命令」；需要先构建请逐个调用 restart_service。启动后自动挂项目级文件监听（仅 1/2 模式，3 模式不挂；watch_error 表示监听启动失败）。启动后必须调用 wait_for_ready 并检查 failed/failed_logs；部分失败时会自动附带失败服务的最近日志。not_enabled 里的服务未启用、不会随项目启动，需要时先 update_service 打开 enabled 或单独 start_service。若项目应有服务不在列表，先通过 Nexus 添加，不要用终端直接跑。",
                 schema(json!({
                     "type": "object",
                     "properties": {},
@@ -943,12 +961,12 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；open_enabled 省略 = 关闭，前端/门户才传 true。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "服务名称" },
-                        "command": { "type": "string", "description": "启动命令（完整命令行）" },
+                        "command": { "type": "string", "description": "启动命令（完整命令行）；只写启动，构建写进 build_command" },
                         "cwd": { "type": "string", "description": "工作目录；省略时用当前项目根目录" },
                         "env_vars": {
                             "type": "string",
@@ -979,6 +997,15 @@ impl NexusMcpServer {
                             "minimum": 0,
                             "maximum": 65535,
                             "description": "浏览器打开端口；0 = 自动，非 0 时项目内唯一。只有 open_enabled=true 时才有意义"
+                        },
+                        "build_command": {
+                            "type": "string",
+                            "description": "重启前构建命令：编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）填写，重启时先停服务再构建、成功才启动；开发服务器（npm run dev 等）省略。省略 = 不构建"
+                        },
+                        "build_timeout_secs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "构建超时（秒）：0 = 不限制；省略 = 600"
                         }
                     },
                     "required": ["name", "command", "restart_mode", "show_file_tree"],
@@ -1080,6 +1107,9 @@ impl NexusMcpServer {
                     // 重启策略：0=关闭监听，1=确认重启，2=自动重启，3=仅 AI 修改后重启。
                     // AI 需要据此判断哪些服务会在 restart_services_after_edit 里被重启。
                     "restart_mode": s.restart_mode,
+                    // 重启前构建：AI 需要知道重启时会不会先构建、构建命令是什么
+                    "build_command": s.build_command,
+                    "build_timeout_secs": s.build_timeout_secs,
                     // 浏览器打开设置：AI 新建服务时据此参考现有同类服务的做法
                     "open_enabled": s.open_enabled,
                     "open_port": s.open_port,
@@ -1520,6 +1550,8 @@ impl NexusMcpServer {
             || args.open_enabled.is_some()
             || args.open_port.is_some()
             || args.tool_commands.is_some()
+            || args.build_command.is_some()
+            || args.build_timeout_secs.is_some()
             || args.crash_restart.is_some()
             || args.health_check.is_some()
             || args.boot_enabled.is_some()
@@ -1540,9 +1572,11 @@ impl NexusMcpServer {
             || args.boot_check.is_some()
             || args.boot_required.is_some()
             || args.boot_credential_mode.is_some();
+        let build_command_changed = args.build_command.is_some();
         let risky_change = args.command.is_some()
             || args.cwd.is_some()
             || args.tool_commands.is_some()
+            || build_command_changed
             || boot_change
             || args.env_set.as_ref().is_some_and(|m| !m.is_empty())
             || args.env_unset.as_ref().is_some_and(|v| !v.is_empty());
@@ -1583,6 +1617,12 @@ impl NexusMcpServer {
         let tool_commands = args.tool_commands.unwrap_or_else(|| current.tool_commands.clone());
         // 工具命令是持久化的任意命令：合法性在弹确认框前就拦下，别让用户批完才报错
         crate::commands::service::validate_tool_commands(&tool_commands)?;
+        // 重启前构建：省略 = 保持原值（同 health_check / crash_restart 的口径）
+        let build_command = args.build_command
+            .map(|c| c.trim().to_string())
+            .unwrap_or_else(|| current.build_command.clone());
+        let build_timeout_secs = args.build_timeout_secs.unwrap_or(current.build_timeout_secs);
+        crate::commands::service::validate_build_timeout(build_timeout_secs)?;
         let boot_enabled = args.boot_enabled.unwrap_or(current.boot_enabled);
         let boot_order = args.boot_order.unwrap_or(current.boot_order);
         let boot_check = args.boot_check.unwrap_or_else(|| current.boot_check.clone());
@@ -1636,6 +1676,14 @@ impl NexusMcpServer {
                 let shown: String = tool_commands.chars().take(1_200).collect();
                 detail.push_str(&format!("\n\n工具命令将变为：{}", shown));
             }
+            if build_command_changed {
+                let shown: String = build_command.chars().take(1_200).collect();
+                detail.push_str(&format!(
+                    "\n\n重启前构建命令将变为：{}（超时 {} 秒）",
+                    if shown.trim().is_empty() { "（不构建）".to_string() } else { shown },
+                    build_timeout_secs
+                ));
+            }
             if boot_change {
                 let check: String = boot_check.chars().take(300).collect();
                 detail.push_str(&format!(
@@ -1643,7 +1691,9 @@ impl NexusMcpServer {
                     boot_enabled, boot_order, check, boot_required, boot_credential_mode
                 ));
             }
-            detail.push_str("\n\n修改后，下次启动服务将执行上面的命令。");
+            detail.push_str(
+                "\n\n修改后，下次启动/重启按上述配置执行；重启前构建命令只在重启时执行（先停服务再构建）。",
+            );
             crate::commands::mcp_confirm::ask(&self.app, "AI 请求修改服务配置", &detail).await?;
         }
 
@@ -1662,6 +1712,8 @@ impl NexusMcpServer {
             open_enabled,
             open_port,
             tool_commands,
+            build_command: Some(build_command),
+            build_timeout_secs: Some(build_timeout_secs),
             boot_enabled,
             boot_order,
             boot_check,
@@ -1834,6 +1886,10 @@ impl NexusMcpServer {
         if !(0..=65535).contains(&open_port) {
             return Err("open_port 必须在 0-65535 之间（0 = 自动）".into());
         }
+        let build_command = args.build_command.unwrap_or_default().trim().to_string();
+        let build_timeout_secs = args.build_timeout_secs
+            .unwrap_or(crate::models::DEFAULT_BUILD_TIMEOUT_SECS);
+        crate::commands::service::validate_build_timeout(build_timeout_secs)?;
 
         {
             let state = self.app.state::<AppState>();
@@ -1863,6 +1919,8 @@ impl NexusMcpServer {
                     show_file_tree,
                     open_enabled,
                     open_port,
+                    build_command,
+                    build_timeout_secs,
                 },
             )
             .map_err(|e| format!("打开服务编辑面板失败: {}", e))?;
@@ -1929,8 +1987,10 @@ impl ServerHandler for NexusMcpServer {
                  中间件/基础设施、构建/脚本服务传 false。\
                  ③ open_enabled：只有浏览器可访问的前端/门户才开并给 open_port；\
                  后端 API、中间件、构建/脚本服务保持关闭（false/0）；省略 open_enabled 按关闭处理。\
-                 服务属性选择：command 写完整构建+启动；cwd 用服务模块目录；\
-                 watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
+                 服务属性选择：command 写启动命令；编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）\
+                 把构建写进 build_command（重启时先停服务再构建、成功才启动；启动/开机启动/崩溃恢复都不构建），\
+                 不要再把构建塞进 command 导致重复构建；开发服务器（npm run dev 等）不需要 build_command；\
+                 cwd 用服务模块目录；watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
                  watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
                  env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
                  enabled 控制是否跟随 start_project；\
@@ -2362,6 +2422,8 @@ mod tests {
             open_port: 0,
             sort_index: 0,
             tool_commands: "[]".into(),
+            build_command: String::new(),
+            build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
             boot_enabled: false,
             boot_order: 0,
             boot_check: "".into(),

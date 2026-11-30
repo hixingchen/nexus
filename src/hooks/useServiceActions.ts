@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { processApi, type Service } from '../services/service';
-import { startSingleService, stopSingleService } from '../stores/serviceActions';
+import { buildStartSingleService, startSingleService, stopSingleService } from '../stores/serviceActions';
 import { reportError } from '../utils/error';
 import { notify } from '../utils/notify';
 import { usePortConflictStore } from '../stores/portConflict';
@@ -24,8 +24,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> 
   });
 }
 
-/** 服务动作：卡片按钮与右键菜单共同的三档操作 */
-export type ServiceActionName = 'start' | 'stop' | 'restart';
+/** 服务动作：卡片按钮与右键菜单共同的操作 */
+export type ServiceActionName = 'start' | 'stop' | 'restart' | 'buildStart';
 
 /**
  * 服务动作的共享实现（启动 / 停止 / 重启）。
@@ -59,7 +59,7 @@ export function useServiceActions(onDone: () => void) {
   const runAction = useCallback(async (service: Service, action: ServiceActionName) => {
     mark(service.id, true);
     try {
-      if (action === 'start') {
+      if (action === 'start' || action === 'buildStart') {
         // 启动前端口冲突预检：配置了 open_port 或上次监听端口被占时，先让用户决定
         // 「结束占用进程 / 仍然尝试 / 取消」，不要直接 spawn 出来撞 EADDRINUSE。
         // 检查失败不阻断启动（照常继续，真正的失败仍会走原有错误提示）。
@@ -69,15 +69,20 @@ export function useServiceActions(onDone: () => void) {
             const proceed = await usePortConflictStore.getState().ask({
               serviceName: service.name,
               conflict,
-              actionLabel: '启动服务',
+              actionLabel: action === 'buildStart' ? '构建并启动' : '启动服务',
             });
             if (!proceed) return;
           }
         } catch (err: unknown) {
           reportError('检查端口占用失败（继续启动）', err, { variant: 'warning', silent: true });
         }
-        // 共享动作层：启动进程 + 追加该服务的文件监听（口径与详情页一致）
-        await startSingleService(service.project_id, service.id);
+        if (action === 'buildStart') {
+          // 后端先构建、成功才启动；构建输出写进该服务日志；启动后补挂文件监听
+          await buildStartSingleService(service.project_id, service.id);
+        } else {
+          // 共享动作层：启动进程 + 追加该服务的文件监听（口径与详情页一致）
+          await startSingleService(service.project_id, service.id);
+        }
       } else if (action === 'stop') {
         // 停止进程 + 移除监听 + 清日志（后端已清缓冲，前端缓存同步清）。
         // 加前端超时：后端卡住时也要把按钮恢复，不能让整张卡永久 disabled。
@@ -91,7 +96,9 @@ export function useServiceActions(onDone: () => void) {
       }
       onDone();
     } catch (err: unknown) {
-      reportError(`${action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启'}服务失败`, err);
+      const label = action === 'start' ? '启动' : action === 'stop' ? '停止'
+        : action === 'buildStart' ? '构建并启动' : '重启';
+      reportError(`${label}服务失败`, err);
       // 任何失败都刷新：卡片要能显示后端此刻的真实状态（失败/仍在运行/已停止），
       // 特别是停止超时——后端可能还在清理，下一次轮询会纠正显示
       onDone();
