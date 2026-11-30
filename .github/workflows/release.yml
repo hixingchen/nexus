@@ -316,6 +316,10 @@ jobs:
       - name: 上传到同一个 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 本 job 只下载 artifact、没有 checkout，工作目录里没有 .git。
+          # `gh release upload` 在无仓库上下文时会直接失败（v2.9.0 实测：
+          # "fatal: not a git repository"），显式给出仓库名。
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release upload "$GITHUB_REF_NAME" \
             linux-package/nexus-*-linux-x86_64.tar.gz \
