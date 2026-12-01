@@ -478,6 +478,14 @@ pub fn run() {
             commands::ai::ai_runtime_import,
             commands::ai::create_ai_panel_webview,
             commands::ai::ai_panel_focus,
+            // AI 规则（数据库管理 + 同步 dsh 全局指令文件，见 commands/ai_rules.rs）
+            commands::ai_rules::get_ai_rules,
+            commands::ai_rules::save_ai_rules,
+            commands::ai_rules::set_ai_rules_auto_optimize,
+            commands::ai_rules::reset_ai_rules,
+            commands::ai_rules::list_ai_rules_history,
+            commands::ai_rules::get_ai_rules_history_item,
+            commands::ai_rules::restore_ai_rules,
             // AI（MCP）高危操作的界面确认：返回用户是否允许（见 commands/mcp_confirm.rs）
             commands::mcp_confirm::mcp_confirm_response,
             commands::notify::notify_system,

@@ -253,6 +253,13 @@ pub(crate) fn insert_service_row(
     cwd: &str,
     tool_commands: &str,
 ) -> Result<Service, String> {
+    // 空 cwd 的服务会顺利落库、直到点启动才报"工作目录为空"（core::process::start 拒绝）：
+    // 建的时候就应该挡下来，并说明要填服务实际目录。
+    if cwd.trim().is_empty() {
+        return Err(
+            "工作目录不能为空：请填服务实际所在的目录（启动命令、构建产物所在的目录）".into(),
+        );
+    }
     db.with_conn(|conn| {
         let exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM projects WHERE id=?1", [&params.project_id], |r| r.get(0)
@@ -1203,6 +1210,20 @@ mod tests {
             health_check: None,
             crash_restart: None,
         }
+    }
+
+    /// 空工作目录必须在创建入口就拒绝：否则服务能顺利建出来，直到点启动才报
+    /// "工作目录为空"（core::process::start），用户还以为创建成功了。
+    #[test]
+    fn insert_service_row_rejects_empty_cwd() {
+        let db = test_db();
+        let err = insert_service_row(&db, &add_params("S", ""), "", "[]")
+            .expect_err("空 cwd 不得落库");
+        assert!(err.contains("工作目录"), "错误要说明原因: {}", err);
+        assert!(
+            insert_service_row(&db, &add_params("S2", "  "), "  ", "[]").is_err(),
+            "纯空白同样拒绝"
+        );
     }
 
     /// MCP 从模板创建服务后覆盖 restart_mode：只改这一列，且拒绝越界值。

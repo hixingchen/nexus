@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod ai_rules;
 pub mod auto_restart;
 pub mod boot;
 pub mod classfile;

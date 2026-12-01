@@ -1,10 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
-import { marked } from 'marked';
-import DOMPurify, { type Config as PurifyConfig } from 'dompurify';
 import readmeRaw from '../../../README.md?raw';
 import { Modal } from '../ui/Modal';
 import { reportError } from '../../utils/error';
+import { renderMarkdownHtml } from '../../utils/markdownHtml';
 import { headingSlug } from '../../utils/markdown';
 import { REPO_URL, repoBlobUrl } from '../../utils/links';
 
@@ -27,27 +26,16 @@ import { REPO_URL, repoBlobUrl } from '../../utils/links';
  */
 
 /**
- * 清洗配置与 `components/editor/MarkdownPreview.tsx` **逐条一致**。
- *
- * 为什么不因为"README 是我们自己的文件"就省掉这一步：清洗口径一旦分叉，就会分叉在没人看的
- * 那一份上。README 会随 PR 变化（谁都能往里加一段 HTML），而"自己人写的内容"不是一条
- * 可以放松的安全边界；真出了事，这里少一条规则不会有任何提示。
- *
- * 具体条目（`style`/`form` 为什么必须禁）见 MarkdownPreview.tsx 的头注释与 SEC-25/26。
- */
-const SANITIZE_CONFIG: PurifyConfig = {
-  USE_PROFILES: { html: true },
-  FORBID_TAGS: ['style', 'form'],
-  FORBID_ATTR: ['style'],
-};
-
-/**
  * README 的渲染结果，模块级只算一次。
+ *
+ * 清洗走 `utils/markdownHtml.ts` 的统一入口（与编辑器预览、AI 规则预览同一份安全边界）。
+ * 不因为"README 是我们自己的文件"就省掉这一步：README 会随 PR 变化（谁都能往里加一段
+ * HTML），而"自己人写的内容"不是一条可以放松的安全边界。
  *
  * 为什么不放 `useMemo`：内容是编译期常量，与 props / 生命周期无关；放模块级还顺带避开
  * "每次打开弹窗重排一遍 markdown"（marked 解析 + DOMPurify 清洗都不是零成本）。
  */
-const README_HTML = DOMPurify.sanitize(marked.parse(readmeRaw, { async: false }) as string, SANITIZE_CONFIG);
+const README_HTML = renderMarkdownHtml(readmeRaw);
 
 /** README 里的标题（`h1`~`h6`），补 id 与找锚点用同一份选择器 */
 const HEADING_SELECTOR = 'h1, h2, h3, h4, h5, h6';

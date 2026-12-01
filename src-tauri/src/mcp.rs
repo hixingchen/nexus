@@ -717,7 +717,7 @@ struct PrepareAddServiceArgs {
     name: String,
     /// 启动命令（必填）
     command: String,
-    /// 工作目录；省略时用当前项目根目录
+    /// 服务实际所在目录；**必填**——不能用项目根/上级目录代替
     #[serde(default)]
     cwd: Option<String>,
     /// dotenv 格式的 KEY=VALUE 行；省略 = 不配置
@@ -750,6 +750,41 @@ struct PrepareAddServiceArgs {
     /// 构建超时（秒）：0 = 不限制；省略 = 600
     #[serde(default, alias = "buildTimeoutSecs")]
     build_timeout_secs: Option<i64>,
+}
+
+/// AI 预填「添加服务」的工作目录：必填，且**不做"落到项目根"的静默回退**。
+///
+/// 回退看起来无害，实际会把「服务在 D:\a\b」预填成「D:\a」：面板、确认框、
+/// 后续 watch_paths 全都继承这个父目录，而这类差异用户很难一眼看出来（铁律：工作目录要准）。
+/// 模型不确定某个目录时应在调用前先查项目结构或问用户，而不是让它省略。
+fn required_service_cwd(provided: Option<&str>) -> Result<String, String> {
+    match provided.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => Ok(c.replace('\\', "/")),
+        None => Err(
+            "cwd 必填：填该服务实际所在的目录（启动命令、构建产物、相对路径都以它为基准）。\
+             服务在 D:\\a\\b 就填 D:\\a\\b，不能用项目根/上级目录 D:\\a 代替；\
+             只有服务确实位于项目根时才填项目根。不确定时先查项目结构或问用户"
+                .into(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateAiRulesArgs {
+    /// 完整规则文档（markdown）
+    content: String,
+    /// 为什么改；写入历史，便于回滚
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AppendAiRuleArgs {
+    /// 一行可执行判据（遇到 X 就做 Y）
+    rule: String,
+    /// 触发这次优化的失败/返工场景；写入历史，不进规则正文
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -961,13 +996,13 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "服务名称" },
                         "command": { "type": "string", "description": "启动命令（完整命令行）；只写启动，构建写进 build_command" },
-                        "cwd": { "type": "string", "description": "工作目录；省略时用当前项目根目录" },
+                        "cwd": { "type": "string", "description": "必填。该服务实际所在的目录（启动命令、构建产物、相对监听路径都以它为基准）：服务在 D:\\a\\b 就填 D:\\a\\b，不要用项目根或上级目录 D:\\a 代替（只有服务确实位于项目根时才填项目根）；必须是已存在的绝对路径" },
                         "env_vars": {
                             "type": "string",
                             "description": "环境变量，dotenv 格式（每行 KEY=VALUE）；省略 = 不配置。不要把密钥回显到回复/日志"
@@ -1008,7 +1043,42 @@ impl NexusMcpServer {
                             "description": "构建超时（秒）：0 = 不限制；省略 = 600"
                         }
                     },
-                    "required": ["name", "command", "restart_mode", "show_file_tree"],
+                    "required": ["name", "command", "cwd", "restart_mode", "show_file_tree"],
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "get_ai_rules",
+                "读取 Nexus 管理的 AI 规则（全局，保存在 Nexus 数据库；dsh 启动会话时同步到它的全局指令文件）。用户问规则内容、或你准备追加经验规则前先读它。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "update_ai_rules",
+                "替换整个 AI 规则文档（会弹用户确认；对下一次启动的 AI 会话生效）。只在用户明确要求修改规则时用；记录一条失败教训请用 append_ai_rule。正文不要包含 Nexus 管理标记，不要写密钥。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "完整规则文档（markdown）；不含 Nexus 管理标记，不含密钥" },
+                        "reason": { "type": "string", "description": "为什么改（写入历史，便于回滚）" }
+                    },
+                    "required": ["content"],
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "append_ai_rule",
+                "在规则文档的「经验规则」节追加一行可执行判据（遇到 X 就做 Y）。只在本轮发生失败/返工/被纠正、且判断以后还会再出现时用；trigger 写触发场景（进历史，不进规则正文）。是否弹确认取决于「AI 自动优化」开关。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "rule": { "type": "string", "description": "单行可执行判据，例如「遇到陈旧实例先确认进程与代码版本」" },
+                        "trigger": { "type": "string", "description": "触发这次优化的失败/返工场景（写入历史）" }
+                    },
+                    "required": ["rule"],
                     "additionalProperties": false
                 })),
             ),
@@ -1849,10 +1919,7 @@ impl NexusMcpServer {
         if command.is_empty() {
             return Err("command 不能为空".into());
         }
-        let cwd = match args.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(c) => c.replace('\\', "/"),
-            None => project.path.clone(),
-        };
+        let cwd = required_service_cwd(args.cwd.as_deref())?;
         let watch_paths = args.watch_paths.unwrap_or_default();
         let watch_include = args
             .watch_include
@@ -1910,7 +1977,7 @@ impl NexusMcpServer {
                     project_id: project.id.clone(),
                     name: name.clone(),
                     command,
-                    cwd,
+                    cwd: cwd.clone(),
                     watch_paths,
                     watch_include,
                     watch_exclude,
@@ -1931,11 +1998,101 @@ impl NexusMcpServer {
         Ok(json!({
             "ok": true,
             "opened": true,
+            // 回传最终预填的工作目录：模型据此核对是不是服务实际所在目录（不是父目录）
+            "cwd": cwd,
             "restart_mode": restart_mode,
             "show_file_tree": show_file_tree,
             "open_enabled": open_enabled,
             "open_port": open_port,
             "note": "已打开预填的「添加服务」面板，等待用户检查并点「保存」；服务尚未创建",
+        }))
+    }
+
+    /// AI 规则：读取（只读，不需要确认）。
+    fn tool_get_ai_rules(&self) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        let view = crate::commands::ai_rules::view(&state.db)?;
+        Ok(json!({
+            "ok": true,
+            "content": view.content,
+            "auto_optimize": view.auto_optimize,
+            "effective_path": view.effective_path,
+            "updated_at": view.updated_at,
+            "last_synced_at": view.last_synced_at,
+            "last_sync_error": view.last_sync_error,
+            "note": "规则在 dsh 启动会话时加载；修改后对新会话生效",
+        }))
+    }
+
+    /// AI 规则：整篇替换（用户确认后保存并同步到 dsh）。
+    async fn tool_update_ai_rules(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let args: UpdateAiRulesArgs = parse_args(args)?;
+        // 先校验（大小/管理标记），避免先弹确认再报错
+        crate::core::ai_rules::validate_rules(&args.content)?;
+        let preview: String = args.content.chars().take(2000).collect();
+        let omitted = args.content.chars().count() > 2000;
+        let mut detail = format!(
+            "替换 AI 规则（全局，所有项目的 AI 会话都会使用；下一次启动会话后生效）\n\n{}",
+            if preview.trim().is_empty() { "（清空规则）".to_string() } else { preview }
+        );
+        if omitted {
+            detail.push_str("\n\n…（内容过长，完整内容请在 设置 > AI 规则 查看）");
+        }
+        if let Some(reason) = args.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            detail.push_str(&format!("\n\n修改原因：{}", reason));
+        }
+        crate::commands::mcp_confirm::ask(&self.app, "AI 请求修改 AI 规则", &detail).await?;
+        let state = self.app.state::<AppState>();
+        let reason = args
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("AI 更新规则");
+        let view = crate::commands::ai_rules::save_and_sync(&state.db, &args.content, reason, "ai")?;
+        let sync_error = (!view.last_sync_error.is_empty()).then(|| view.last_sync_error.clone());
+        Ok(json!({
+            "ok": true,
+            "applied": true,
+            "synced": sync_error.is_none(),
+            "sync_error": sync_error,
+            "note": "已保存；下一次启动 AI 会话生效",
+        }))
+    }
+
+    /// AI 规则：在「经验规则」节追加一行。自动优化开关关闭时先弹用户确认。
+    async fn tool_append_ai_rule(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let args: AppendAiRuleArgs = parse_args(args)?;
+        let rule = args.rule.trim().to_string();
+        if rule.is_empty() {
+            return Err("rule 不能为空".into());
+        }
+        let state = self.app.state::<AppState>();
+        // 纯文本校验先跑：单行/长度/重复，避免先弹确认再报错
+        let current = crate::commands::ai_rules::current_content(&state.db)?;
+        crate::core::ai_rules::append_experience_rule(&current, &rule)?;
+        let auto = crate::commands::ai_rules::auto_optimize_enabled(&state.db)?;
+        if !auto {
+            let detail = format!(
+                "追加一条 AI 经验规则（全局，所有项目；下一次启动会话后生效）\n\n{}\n\n触发原因：{}",
+                rule,
+                args.trigger
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("（未填写）")
+            );
+            crate::commands::mcp_confirm::ask(&self.app, "AI 请求追加经验规则", &detail).await?;
+        }
+        let view = crate::commands::ai_rules::append_and_sync(&state.db, &rule, args.trigger.as_deref())?;
+        let sync_error = (!view.last_sync_error.is_empty()).then(|| view.last_sync_error.clone());
+        Ok(json!({
+            "ok": true,
+            "appended": rule,
+            "auto": auto,
+            "synced": sync_error.is_none(),
+            "sync_error": sync_error,
+            "note": "已追加；下一次启动 AI 会话生效",
         }))
     }
 }
@@ -1956,8 +2113,9 @@ impl ServerHandler for NexusMcpServer {
                  用户说“启动项目/服务”时，先 list_services + get_running 查现状；已在运行的不重复启动。\
                  目标服务不在服务列表：不要直接在 shell 起进程（Nexus 看不到、停不掉、没有日志/端口/重启管理）。\
                  先通过 Nexus 添加：用户要现在跑 → nexus_invoke add_service（会弹确认，需完整字段）；\
-                 配置需要用户检查/修改 → prepare_add_service；启动命令/工作目录不确定时用 prepare_add_service 让用户确认或先问用户，\
-                 不要猜一个命令直接跑。创建后 start_service/start_project，并 wait_for_ready。\
+                 配置需要用户检查/修改 → prepare_add_service；启动命令/工作目录不确定时先查项目结构或问用户，\
+                 不要用项目根/上级目录顶替（服务在 D:\\a\\b 就填 D:\\a\\b），也不要猜一个命令直接跑。\
+                 创建后 start_service/start_project，并 wait_for_ready。\
                  服务已存在但 enabled=false：直接 start_service，或 update_service 打开 enabled；不要重复创建。\
                  新增服务名在当前项目内保持唯一（重名会让按名称解析失败）；先查 list_services 避免重复登记。\
                  中间件端口已被外部进程占用：先报告占用进程，不要重复启动或擅自结束外部进程；是否交给 Nexus 管理由用户决定。\
@@ -1990,7 +2148,8 @@ impl ServerHandler for NexusMcpServer {
                  服务属性选择：command 写启动命令；编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）\
                  把构建写进 build_command（重启时先停服务再构建、成功才启动；启动/开机启动/崩溃恢复都不构建），\
                  不要再把构建塞进 command 导致重复构建；开发服务器（npm run dev 等）不需要 build_command；\
-                 cwd 用服务模块目录；watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
+                 cwd 必须是服务实际所在目录（如服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；\
+                 watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
                  watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
                  env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
                  enabled 控制是否跟随 start_project；\
@@ -2005,6 +2164,11 @@ impl ServerHandler for NexusMcpServer {
                  添加服务可直接用 nexus_invoke 调 add_service，也可用 prepare_add_service 打开预填面板；\
                  从模板添加（add_service_from_template）时显式传 restartMode/openEnabled/showFileTree，\
                  覆盖模板里不符合当前项目的值。\
+                 AI 规则（全局，保存在 Nexus 数据库，dsh 启动会话时加载）：\
+                 用户要求查看/修改规则时用 get_ai_rules / update_ai_rules；\
+                 本轮发生失败/返工/被纠正、且判断该失败以后还会再出现时，用 append_ai_rule \
+                 追加一行「遇到 X 就做 Y」（trigger 写触发场景）；不确定就只修当前问题。\
+                 规则修改对新启动的会话生效；不要直接编辑 ~/.dsh/AGENTS.md（管理块会被覆盖）；不要把密钥写进规则。\
                  run_tool_command 可能长时间运行；若超时，命令可能仍在后台跑，不要立即重跑，先查日志。",
             )
     }
@@ -2045,6 +2209,9 @@ impl ServerHandler for NexusMcpServer {
             "start_project" => self.tool_start_project().await,
             "stop_project" => self.tool_stop_project().await,
             "prepare_add_service" => self.tool_prepare_add_service(request.arguments).await,
+            "get_ai_rules" => self.tool_get_ai_rules(),
+            "update_ai_rules" => self.tool_update_ai_rules(request.arguments).await,
+            "append_ai_rule" => self.tool_append_ai_rule(request.arguments).await,
             _ => return Err(McpError::method_not_found::<CallToolRequestMethod>()),
         };
         log::info!(
@@ -2335,6 +2502,71 @@ mod tests {
             required.iter().any(|v| v.as_str() == Some("show_file_tree")),
             "show_file_tree 必须标为必填: {}",
             Value::Object((**schema).clone())
+        );
+    }
+
+    /// 工具 schema 同样必须把 cwd 标为必填：模型只按 schema 填参，
+    /// 可选就会省略，而省略曾静默落到项目根（服务实际在子目录时即父目录）。
+    #[test]
+    fn prepare_add_service_schema_requires_cwd() {
+        let tool = NexusMcpServer::tools()
+            .into_iter()
+            .find(|t| t.name.as_ref() == "prepare_add_service")
+            .expect("工具存在");
+        let schema = &tool.input_schema;
+        assert!(
+            schema["properties"].get("cwd").is_some(),
+            "schema 缺少 cwd: {}",
+            Value::Object((**schema).clone())
+        );
+        let required = schema["required"].as_array().expect("required 是数组");
+        assert!(
+            required.iter().any(|v| v.as_str() == Some("cwd")),
+            "cwd 必须标为必填: {}",
+            Value::Object((**schema).clone())
+        );
+        let desc = schema["properties"]["cwd"]["description"]
+            .as_str()
+            .expect("cwd 描述");
+        assert!(
+            desc.contains("实际") && desc.contains("上级"),
+            "cwd 描述必须说明用实际目录、不能用上级目录: {}",
+            desc
+        );
+    }
+
+    /// AI 规则工具必须出现在 tools/list：模型只能看到这里列出的工具。
+    #[test]
+    fn ai_rules_tools_are_registered_with_required_args() {
+        let tools = NexusMcpServer::tools();
+        assert!(
+            tools.iter().any(|t| t.name.as_ref() == "get_ai_rules"),
+            "缺少 get_ai_rules"
+        );
+        let update = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "update_ai_rules")
+            .expect("缺少 update_ai_rules");
+        let required = update.input_schema["required"].as_array().expect("required");
+        assert!(required.iter().any(|v| v.as_str() == Some("content")));
+        let append = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "append_ai_rule")
+            .expect("缺少 append_ai_rule");
+        let required = append.input_schema["required"].as_array().expect("required");
+        assert!(required.iter().any(|v| v.as_str() == Some("rule")));
+    }
+
+    /// cwd 必填且不回退项目根：回退会把「服务实际目录 D:\a\b」悄悄填成项目根 D:\a，
+    /// 面板/确认框/监听路径全部继承父目录，用户很难看出差异。
+    #[test]
+    fn prepare_add_service_cwd_is_required_and_not_defaulted() {
+        assert!(required_service_cwd(None).is_err(), "省略 cwd 必须报错，不能落到项目根");
+        assert!(required_service_cwd(Some("   ")).is_err(), "空白 cwd 同样必须报错");
+        assert_eq!(
+            required_service_cwd(Some(r"D:\a\b")).unwrap(),
+            "D:/a/b",
+            "反斜杠统一成正斜杠存储"
         );
     }
 

@@ -132,6 +132,12 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             state.paths.ensure_project_dir_allowed(&state.db, dir, "AI 会话工作目录")?;
         }
 
+        // AI 规则：数据库是唯一事实源，启动 dsh 前同步到它的用户全局指令文件
+        // （$DSH_HOME/AGENTS.md 的管理块）。失败不阻塞会话，但错误会落库并在设置页可见。
+        if let Err(e) = crate::commands::ai_rules::sync_now(&state.db) {
+            log::warn!("[ai] 同步 AI 规则到 dsh 失败: {}", e);
+        }
+
         // 代数必须在**慢操作之前**取：runtime.probe / workspace bump / spawn 都可能耗时
         // 数秒，期间用户完全可能点停止。原实现把 fetch_add 放在这些操作之后，停止先递增
         // 的 epoch 会被本次启动的更高 epoch 覆盖，于是“点了停止，会话又起来了”。

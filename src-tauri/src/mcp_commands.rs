@@ -77,8 +77,8 @@ pub fn catalog() -> Value {
         c("toggle_pin_project", "切换项目收藏（只影响排序）", json!({ "id": "string" }), false),
         // ── 服务 ──────────────────────────────────────────────
         c("get_services", "列出项目下的服务（含完整字段与环境变量值；不要把密钥回显到回复/日志；修改优先用语义 update_service）", json!({ "projectId": "string" }), false),
-        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动；编译型/产物型服务（启动命令直接跑 jar/dist/exe）应把构建写进 buildCommand（重启时先停服务再构建、成功才启动；启动/开机/崩溃恢复不构建），启动命令只写纯启动；开发服务器（npm run dev）不需要 buildCommand", json!({
-            "projectId": "string", "name": "string", "command": "string", "cwd": "string",
+        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；cwd 必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a，也不能留空；不确定时先查项目目录结构或问用户）；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动；编译型/产物型服务（启动命令直接跑 jar/dist/exe）应把构建写进 buildCommand（重启时先停服务再构建、成功才启动；启动/开机/崩溃恢复不构建），启动命令只写纯启动；开发服务器（npm run dev）不需要 buildCommand", json!({
+            "projectId": "string", "name": "string", "command": "string", "cwd": "string(服务实际所在目录的绝对路径；不是项目根/上级目录)",
             "watchPaths": "string(JSON数组)", "envVars": "string(dotenv或JSON)",
             "restartMode": 3, "toolCommands": "string(JSON数组)",
             "buildCommand": "string?(重启前构建命令；空=不构建)", "buildTimeoutSecs": 600,
@@ -507,6 +507,25 @@ fn optional_show_file_tree(params: &Value, command: &str) -> Result<Option<bool>
     }
 }
 
+/// 读取 MCP 创建服务的工作目录；**add_service 必须显式给出**。
+///
+/// 后端对空 cwd 按"未配置"放行（服务此时起不来），而项目根/上级目录又总是合法目录——
+/// 两者都不会报错，最终表现为"服务的工作目录不准"。所以在弹确认框之前先挡一次，
+/// 让模型拿到可修正的错误，而不是建出一条目录不对的服务。
+fn required_add_service_cwd(params: &Value) -> Result<String, String> {
+    params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            "add_service 必须传 cwd：服务实际所在目录（如服务在 D:\\a\\b 就填 D:\\a\\b），\
+             不能用项目根/上级目录代替，也不能留空"
+                .to_string()
+        })
+}
+
 fn restart_mode_label(mode: i64) -> &'static str {
     match mode {
         0 => "0（关闭监听）",
@@ -584,6 +603,8 @@ pub async fn invoke(
     // add_service 必须显式给出 restartMode/showFileTree（不能无脑套默认值）；
     // 模板可省略（沿用模板）。
     if command == "add_service" {
+        // 工作目录：必须显式给出服务实际目录（空/缺省不能让后端静默兜底成项目根）
+        required_add_service_cwd(params)?;
         if optional_restart_mode(params, command)?.is_none() {
             return Err(
                 "add_service 必须传 restartMode：需要 AI 修改代码后重启的服务传 3，\
@@ -1279,6 +1300,19 @@ mod tests {
         assert!(optional_show_file_tree(&json!({ "showFileTree": "true" }), "add_service").is_err());
     }
 
+    /// add_service 的 cwd 必填：缺失/空白/类型错误在弹确认框之前就报错，
+    /// 避免模型省成项目根或空串（服务随后起不来或跑在父目录）。
+    #[test]
+    fn add_service_requires_explicit_cwd() {
+        assert!(required_add_service_cwd(&json!({})).is_err(), "缺省必须报错");
+        assert!(required_add_service_cwd(&json!({ "cwd": "   " })).is_err(), "空白必须报错");
+        assert!(required_add_service_cwd(&json!({ "cwd": 3 })).is_err(), "类型错误必须报错");
+        assert_eq!(
+            required_add_service_cwd(&json!({ "cwd": " D:/a/b " })).unwrap(),
+            "D:/a/b"
+        );
+    }
+
     /// 目录里必须列出 showFileTree（模型只通过 nexus_commands 发现参数）；
     /// 否则 AI 走 nexus_invoke 时不知道要判断目录树。
     #[test]
@@ -1291,6 +1325,24 @@ mod tests {
             .find(|e| e["name"].as_str() == Some("add_service"))
             .expect("目录缺少 add_service");
         assert!(add["params"].get("showFileTree").is_some(), "add_service 未列出 showFileTree");
+    }
+
+    /// 目录里的 cwd 说明必须明确"服务实际所在目录，不是项目根/上级目录"：
+    /// 模型只按目录发现参数，措辞含糊时它会省成项目根（服务在子目录时即父目录）。
+    #[test]
+    fn add_service_catalog_demands_exact_cwd() {
+        let cat = catalog();
+        let add = cat["commands"]
+            .as_array()
+            .expect("commands 是数组")
+            .iter()
+            .find(|e| e["name"].as_str() == Some("add_service"))
+            .expect("目录缺少 add_service");
+        let cwd = add["params"]["cwd"].as_str().expect("cwd 参数说明");
+        assert!(cwd.contains("实际"), "cwd 说明必须强调实际目录: {}", cwd);
+        assert!(cwd.contains("上级"), "cwd 说明必须禁止上级目录: {}", cwd);
+        let desc = add["description"].as_str().expect("描述");
+        assert!(desc.contains("实际所在目录"), "描述必须要求精确 cwd: {}", desc);
     }
 
     /// 项目边界：直接带 projectId / 项目 id / 服务 id 三类都要解析出目标项目；

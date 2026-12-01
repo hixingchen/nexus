@@ -10,6 +10,7 @@
 //! 这类故障在界面上表现为"某个字段莫名其妙是空的"，很难定位。这里把字段名钉住。
 
 use crate::commands::ai::{AiMcpStatus, AiRuntimeStatus, AiStatus, DshVersionInfo};
+use crate::commands::ai_rules::{AiRulesHistoryDetail, AiRulesHistoryItem, AiRulesView};
 use crate::core::ai::DshProbe;
 use crate::mcp::ServiceDraftPayload;
 use crate::mcp_commands::NexusDataChanged;
@@ -113,6 +114,50 @@ fn test_response_dtos_are_snake_case() {
     );
     // MCP 工具服务状态：界面据此显示「AI 操作能力不可用」及原因
     assert_eq!(keys_of(&status.mcp), sorted(&["enabled", "error"]));
+
+    // AI 规则（设置 > AI 规则）：内容 + 同步状态都要原样到前端；
+    // history 列表的预览字段被截断展示，但字段名同样钉住。
+    let rules = AiRulesView {
+        content: "c".into(),
+        auto_optimize: false,
+        updated_at: "t".into(),
+        effective_path: None,
+        last_synced_at: "".into(),
+        last_sync_error: "".into(),
+    };
+    assert_eq!(
+        keys_of(&rules),
+        sorted(&[
+            "content",
+            "auto_optimize",
+            "updated_at",
+            "effective_path",
+            "last_synced_at",
+            "last_sync_error"
+        ])
+    );
+    let rules_history = AiRulesHistoryItem {
+        id: 1,
+        reason: "r".into(),
+        source: "user".into(),
+        created_at: "t".into(),
+        preview: "p".into(),
+    };
+    assert_eq!(
+        keys_of(&rules_history),
+        sorted(&["id", "reason", "source", "created_at", "preview"])
+    );
+    let rules_history_detail = AiRulesHistoryDetail {
+        id: 1,
+        reason: "r".into(),
+        source: "user".into(),
+        created_at: "t".into(),
+        content: "c".into(),
+    };
+    assert_eq!(
+        keys_of(&rules_history_detail),
+        sorted(&["id", "reason", "source", "created_at", "content"])
+    );
 
     // AI 预填「添加服务」面板（`mcp-open-service-draft` 事件载荷）
     let draft = ServiceDraftPayload {
@@ -970,6 +1015,8 @@ const COVERED_RESPONSE: &[&str] = &[
         "DetectedToolsResult",
         "Service", "ServiceTemplate", "ProjectDetail",
         "ImportTemplatesResult", "UpdateServiceResult", "OpenToolUsage",
+        // AI 规则（设置 > AI 规则）：invoke 返回值 + 历史列表项/历史全文
+        "AiRulesView", "AiRulesHistoryItem", "AiRulesHistoryDetail",
         "NodeRuntimeStatus", "NodeVersionInfo", "NodeVersionIndex",
         "NvmCommandResult", "NvmInstallResult",
         // 开机启动的命令结果/状态（IPC 载荷）
@@ -1042,6 +1089,9 @@ fn test_every_deserializable_struct_is_covered() {
         "ConflictPolicy", "ToolCommand", "Entry", "RunnerLockInfo", "LogsArgs", "ServiceArgs",
         "PrepareAddServiceArgs", "UpdateServiceArgs", "RestartAfterEditArgs", "AiEditedPayload",
         "WaitArgs", "InvokeArgs",
+        // AI 规则相关的 MCP 工具参数（在 mcp.rs 内反序列化，不经 Tauri IPC；
+        // 字段名由工具 schema 定义）
+        "UpdateAiRulesArgs", "AppendAiRuleArgs",
     ];
 
     let found = scan_ipc_structs();

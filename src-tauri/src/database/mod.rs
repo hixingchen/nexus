@@ -137,7 +137,7 @@ impl Database {
 /// 历史教训：版本号不匹配曾触发删表重建——用户升级即清空全部项目/服务配置。
 /// 表结构变更一律走下方 MIGRATION_COLUMNS 增量 ALTER（幂等加列），
 /// 任何旧版本数据库都能原地升级，禁止再引入 DROP 任何用户表。
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
 
 /// 建表 + 迁移（`pub(crate)`：命令层的 SQL 路径测试要自己搭一个内存库，见 commands/service.rs 的 tests）
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -250,6 +250,24 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
             tool_id TEXT NOT NULL REFERENCES open_tools(id) ON DELETE CASCADE
         );
+        -- AI 规则（全局、单行）：数据库是唯一事实源；启动 dsh 前同步到其全局指令文件。
+        -- auto_optimize=1 时 AI 经验追加（append_ai_rule）不弹确认，但仍记历史可回滚。
+        CREATE TABLE IF NOT EXISTS ai_rules (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            content TEXT NOT NULL DEFAULT '',
+            auto_optimize INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            last_synced_at TEXT NOT NULL DEFAULT '',
+            last_sync_error TEXT NOT NULL DEFAULT ''
+        );
+        -- 规则版本历史：AI 自动追加/用户手改/恢复默认都留快照，便于回滚
+        CREATE TABLE IF NOT EXISTS ai_rules_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'user',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
         -- 服务按项目过滤是主查询路径（列表/运行状态/启动全部），缺索引时全表扫描
         CREATE INDEX IF NOT EXISTS idx_services_project_id ON services(project_id);
         -- 反向查询（某工具被哪些服务绑定）：删除工具前查引用、绑定列表展示都走此列
@@ -261,6 +279,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     if let Err(e) = conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_name ON projects(name)") {
         log::warn!("[nexus] 创建项目名唯一索引失败（可能已有重名项目，建议手动清理）: {}", e);
     }
+
+    // AI 规则：空库首次播种内置默认值。已有行绝不覆盖——用户的修改优先于升级默认值。
+    seed_ai_rules(conn)?;
 
     // 增量迁移：老库逐列补齐（幂等——列已存在直接跳过；新库 CREATE 已带全部列）。
     // 新增表结构字段时两条缺一不可：① 上方 CREATE TABLE 加列 ② 此处追加一行
@@ -274,6 +295,31 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         [SCHEMA_VERSION],
     ).map_err(|e| format!("写入 schema 版本失败: {}", e))?;
 
+    Ok(())
+}
+
+/// AI 规则首次播种：空表时写入内置默认规则并留一条历史记录。
+///
+/// 规则正文随 Nexus 二进制分发（`include_str!`），所以别人电脑不依赖任何个人文件；
+/// 播种后以数据库为准，升级不覆盖用户修改。
+fn seed_ai_rules(conn: &Connection) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ai_rules", [], |r| r.get(0))
+        .map_err(|e| format!("读取 AI 规则失败: {}", e))?;
+    if count > 0 {
+        return Ok(());
+    }
+    let default = crate::core::ai_rules::DEFAULT_RULES;
+    conn.execute(
+        "INSERT INTO ai_rules (id, content, auto_optimize) VALUES (1, ?1, 0)",
+        [default],
+    )
+    .map_err(|e| format!("播种 AI 规则失败: {}", e))?;
+    conn.execute(
+        "INSERT INTO ai_rules_history (content, reason, source) VALUES (?1, '首次播种（内置默认规则）', 'default')",
+        [default],
+    )
+    .map_err(|e| format!("记录 AI 规则历史失败: {}", e))?;
     Ok(())
 }
 
@@ -540,16 +586,44 @@ mod tests {
         let conn = in_memory();
         init_schema(&conn).unwrap();
         let count: i32 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('schema_version','layout','projects','services','service_templates','open_tools','service_open_tools')",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('schema_version','layout','projects','services','service_templates','open_tools','service_open_tools','ai_rules','ai_rules_history')",
             [], |r| r.get(0),
         ).unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, 9);
         // services.project_id 索引（服务查询主路径）
         let idx: i32 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_services_project_id'",
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(idx, 1);
+    }
+
+    /// AI 规则只在空库播种一次：内置默认版随 Nexus 分发，之后用户的修改永远优先。
+    #[test]
+    fn test_ai_rules_seeded_once_and_user_edit_preserved() {
+        let conn = in_memory();
+        init_schema(&conn).unwrap();
+        let content: String = conn
+            .query_row("SELECT content FROM ai_rules WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(content, crate::core::ai_rules::DEFAULT_RULES);
+        let history: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_rules_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(history, 1, "首次播种应留一条历史版本");
+
+        // 用户改过之后，再跑一次 init（模拟升级）不得覆盖
+        conn.execute("UPDATE ai_rules SET content='用户改过' WHERE id=1", [])
+            .unwrap();
+        init_schema(&conn).unwrap();
+        let after: String = conn
+            .query_row("SELECT content FROM ai_rules WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, "用户改过");
+        let history: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_rules_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(history, 1, "重复启动不应重复播种");
     }
 
     /// 老库（低版本、缺列）升级：数据保留、缺列补齐、版本号更新——绝不删表
