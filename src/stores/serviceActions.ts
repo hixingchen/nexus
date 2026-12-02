@@ -108,6 +108,9 @@ export async function stopProjectWithFeedback(
 export async function startSingleService(projectId: string, serviceId: string): Promise<void> {
   await processApi.start(serviceId);
   watchApi.start(projectId, serviceId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+  // 立即刷新运行状态（与项目级启动同口径）：否则卡片要等 3 秒轮询才从"未运行"
+  // 跳到"运行中"，动作按钮在这段时间里会闪一下（日志按钮出现 → 消失 → 再出现）
+  await useRunningStore.getState().refresh();
 }
 
 /**
@@ -119,6 +122,20 @@ export async function startSingleService(projectId: string, serviceId: string): 
 export async function buildStartSingleService(projectId: string, serviceId: string): Promise<void> {
   await processApi.buildAndStart(serviceId);
   watchApi.start(projectId, serviceId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+  // 构建成功后服务已启动：立即刷新，别等 3 秒轮询才切换运行态
+  await useRunningStore.getState().refresh();
+}
+
+/**
+ * 构建并重启单个服务（手动「构建并重启」；运行中/未运行都可用）。
+ *
+ * 与 buildStartSingleService 同口径：构建成功启动后补挂文件监听、立即刷新运行状态。
+ * 纯重启（不构建）走 `processApi.restart`，两者不要混用。
+ */
+export async function buildRestartSingleService(projectId: string, serviceId: string): Promise<void> {
+  await processApi.buildAndRestart(serviceId);
+  watchApi.start(projectId, serviceId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+  await useRunningStore.getState().refresh();
 }
 
 /** 停止单个服务：连同它的文件监听一起停（否则改了代码还会触发重启已停的服务） */
@@ -128,4 +145,6 @@ export async function stopSingleService(projectId: string, serviceId: string): P
   useLogStore.getState().clearLogs(serviceId);
   // 显式停止信号：日志面板据此关闭（只认用户动作，不认重启中间的空窗）
   useRunningStore.getState().markStopped([serviceId]);
+  // 停止完成立即刷新（构建中停止也走这里：取消后服务保持停止，状态当场落地）
+  await useRunningStore.getState().refresh();
 }

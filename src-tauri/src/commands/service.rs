@@ -93,7 +93,10 @@ pub(crate) fn validate_config_dirs(
     cwd: &str,
     watch_paths: &str,
 ) -> Result<(), String> {
-    paths.ensure_config_dir_allowed(db, cwd, "工作目录")?;
+    // 工作目录允许在项目外（AI 添加服务时没有「选择目录」按钮）：服务可以不在
+    // 项目目录里，但路径必须准确——真实存在的目录、非驱动器根/系统/用户敏感目录。
+    // 监听路径的显式值仍按完整收口（默认跟随 cwd 时不校验）。
+    paths.ensure_service_dir_allowed(cwd, "工作目录")?;
     let follows_cwd = watch_paths.trim().is_empty() || watch_paths.trim() == "[]";
     if !follows_cwd {
         paths.ensure_watch_paths_allowed(db, watch_paths)?;
@@ -246,6 +249,28 @@ pub fn add_service(
     Ok(svc)
 }
 
+/// 工具命令为空（未提供 / 显式空列表）时按**工作目录的真实项目配置**预填常用项
+/// （见 `core::tool_suggestions`，读 package.json scripts / pom.xml /
+/// build.gradle 等真实文件）。
+///
+/// AI 直接 `add_service` 与从模板添加都不经过编辑面板，这里是它们拿到常用命令的
+/// 确定性入口——只靠工具描述引导 AI 自己填 `toolCommands` 实测经常为空。
+/// 落在列表里的条目随时可在面板里改 / 删；更新服务（update_service）不做推断，
+/// 尊重用户清空的选择。
+fn fill_suggested_tool_commands(cwd: &str, tool_commands: &str) -> String {
+    if !tool_commands.trim().is_empty() && tool_commands.trim() != "[]" {
+        return tool_commands.to_string();
+    }
+    let suggested = crate::core::tool_suggestions::suggest_tool_commands_for_dir(
+        std::path::Path::new(cwd.trim()),
+    );
+    if suggested.is_empty() {
+        "[]".to_string()
+    } else {
+        serde_json::to_string(&suggested).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
 /// 插入服务行（只有 Database 依赖，便于测试；命令侧先做路径收口校验再调它）
 pub(crate) fn insert_service_row(
     db: &Database,
@@ -260,6 +285,7 @@ pub(crate) fn insert_service_row(
             "工作目录不能为空：请填服务实际所在的目录（启动命令、构建产物所在的目录）".into(),
         );
     }
+    let tool_commands = fill_suggested_tool_commands(cwd, tool_commands);
     db.with_conn(|conn| {
         let exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM projects WHERE id=?1", [&params.project_id], |r| r.get(0)
@@ -875,6 +901,8 @@ fn add_service_from_template_impl(
     let (name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, build_timeout_secs, open_tool_id, crash_restart) = t;
     validate_open_port(open_port)?;
     validate_config_dirs(db, paths, &cwd, &watch_paths)?;
+    // 模板没配工具命令时，同样按模板工作目录的真实项目配置预填（与 add_service 同口径）
+    let tool_commands = fill_suggested_tool_commands(&cwd, &tool_commands);
 
     db.with_conn_mut(|conn| {
         // 事务包裹：服务行 + 打开工具绑定必须原子写入——绑定插入失败（外键等）
@@ -1226,6 +1254,52 @@ mod tests {
         );
     }
 
+    /// 创建服务时按工作目录的真实项目配置预填常用工具命令
+    /// （AI 直接 add_service 不经过编辑面板，只靠工具描述引导 AI 自己填
+    /// toolCommands 实测经常为空；目录里有 package.json 才按真实 scripts 预填）。
+    #[test]
+    fn insert_service_row_fills_suggested_tool_commands() {
+        let db = test_db();
+        let dir = std::env::temp_dir()
+            .join(format!("nexus-svc-sugg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"dev":"vite","build":"vite build","test":"vitest"}}"#,
+        )
+        .expect("写 package.json");
+        let cwd = dir.to_string_lossy().replace('\\', "/");
+
+        let svc = insert_service_row(&db, &add_params("S", &cwd), &cwd, "[]")
+            .expect("插入服务");
+        let cmds: Vec<crate::models::ToolCommand> =
+            serde_json::from_str(&svc.tool_commands).expect("工具命令应是合法 JSON");
+        assert!(
+            cmds.iter().any(|c| c.command == "npm run build"),
+            "有 package.json 的目录应预填真实构建脚本，实际: {}",
+            svc.tool_commands
+        );
+        assert!(cmds.iter().any(|c| c.command == "npm run test"));
+
+        // 显式提供（或用户已在面板里点选）的工具命令不被覆盖
+        let custom = r#"[{"id":"x","name":"自定义","command":"echo hi"}]"#;
+        let svc2 = insert_service_row(&db, &add_params("S2", &cwd), &cwd, custom)
+            .expect("插入服务");
+        assert_eq!(svc2.tool_commands, custom);
+
+        // 目录里没有可识别的项目配置：保持空列表（不猜）
+        let empty_dir = std::env::temp_dir()
+            .join(format!("nexus-svc-nosugg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty_dir).expect("建临时目录");
+        let empty_cwd = empty_dir.to_string_lossy().replace('\\', "/");
+        let svc3 = insert_service_row(&db, &add_params("S3", &empty_cwd), &empty_cwd, "[]")
+            .expect("插入服务");
+        assert_eq!(svc3.tool_commands, "[]");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
     /// MCP 从模板创建服务后覆盖 restart_mode：只改这一列，且拒绝越界值。
     #[test]
     fn set_service_restart_mode_updates_row_and_rejects_invalid() {
@@ -1538,10 +1612,8 @@ mod tests {
         db
     }
 
-    /// cwd 收口：已登记项目目录之下的目录通过；项目外的已存在目录被拒**且说明原因**。
-    ///
-    /// 不收口的话，一次 `add_service{cwd:"C:/"}` 就能把文件读写白名单扩到整个盘
-    /// （见 commands/paths.rs 的"配置路径收口"）——而这条路径此前没有任何测试。
+    /// cwd 收口：**允许项目外目录**（AI 添加服务时没有「选择目录」按钮，服务可以
+    /// 不在项目目录里），但路径必须准确——真实存在的目录、非系统/敏感目录。
     #[test]
     fn test_validate_config_dirs_cwd_scope() {
         let (project, sub, outside) = scope_fixture();
@@ -1551,17 +1623,23 @@ mod tests {
         // 合法：落在已登记项目目录之下（老项目必须还能改配置）
         validate_config_dirs(&db, &paths, &sub.to_string_lossy(), "[]").expect("项目目录下的 cwd 应通过");
 
-        // 非法：存在但不在任何已登记目录之下
-        let err = validate_config_dirs(&db, &paths, &outside.to_string_lossy(), "[]")
-            .expect_err("项目外的目录必须被拒");
-        assert!(err.contains("工作目录"), "错误要说清是哪一项: {}", err);
-        assert!(err.contains("选择目录"), "错误要给出可操作的出路（怎么才能合法）: {}", err);
+        // 合法：项目外的已存在目录（要求的是"路径准确"，不是"必须在项目内"）
+        validate_config_dirs(&db, &paths, &outside.to_string_lossy(), "[]")
+            .expect("项目外的已存在目录应通过");
 
         // 非法：目录不存在（路径写错不能被静默接受）
         let missing = project.join("does-not-exist");
         let err = validate_config_dirs(&db, &paths, &missing.to_string_lossy(), "[]")
             .expect_err("不存在的目录必须被拒");
         assert!(err.contains("不存在或不是目录"), "错误要说清原因: {}", err);
+
+        // 非法：驱动器根（危险目录，防止一次 add_service 把白名单扩到整个盘）
+        #[cfg(windows)]
+        {
+            let err = validate_config_dirs(&db, &paths, "C:\\", "[]")
+                .expect_err("驱动器根必须被拒");
+            assert!(err.contains("工作目录"), "错误要说清是哪一项: {}", err);
+        }
 
         // 合法：cwd 留空 = 未配置（各命令自行决定是否允许为空，这里与旧行为一致）
         validate_config_dirs(&db, &paths, "", "[]").expect("空 cwd 应放行（由调用方决定是否允许）");

@@ -72,7 +72,11 @@ export interface Service {
   open_port?: number;
   sort_index: number;
   tool_commands: string;  // JSON array of ToolCommand
-  /** 重启前构建命令（空串 = 不构建）；只在重启路径执行，启动/开机/崩溃恢复不执行 */
+  /**
+   * 重启前构建命令（空串 = 不构建）。只在显式构建动作（「构建并重启」「构建并启动」）
+   * 与"改代码后重启"（文件变更自动重启、AI 改代码后重启）执行；
+   * 纯重启、启动、开机启动、崩溃恢复都不执行
+   */
   build_command?: string;
   /** 构建超时（秒）：0 = 不限制；缺省 600 */
   build_timeout_secs?: number;
@@ -563,11 +567,18 @@ export const processApi = {
   /**
    * 重启单个服务。
    *
-   * 配置了「重启前构建命令」时会先停止服务再构建（输出进服务日志），成功才启动；
-   * 构建失败时服务保持停止，错误文本里带输出尾部。模式 1/2 的文件变更重启也走这里。
+   * **纯重启**：停止 + 启动，不执行构建（构建是显式动作，见 buildAndRestart）。
    */
   restart: (serviceId: string) =>
     invoke<void>('restart_service', { serviceId }),
+
+  /**
+   * 构建并重启：先停止服务 → 构建（输出进服务日志）→ 成功才启动；运行中/未运行都可用。
+   * 构建失败时服务保持停止，错误文本里带输出尾部。
+   * 模式 1/2 的文件变更重启走这里（"让新代码生效"的重启必须重建产物）。
+   */
+  buildAndRestart: (serviceId: string) =>
+    invoke<void>('build_and_restart_service', { serviceId }),
 
   /** 构建并启动（仅未运行且配置了构建命令的服务）：先构建，成功才启动 */
   buildAndStart: (serviceId: string) =>

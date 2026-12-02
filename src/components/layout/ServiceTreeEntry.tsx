@@ -9,6 +9,7 @@ import { openToolsApi, parseToolCommands, processApi, type FailedService, type R
 import { useServiceActions, type ServiceActionName } from '../../hooks/useServiceActions';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { useToolStore } from '../../stores/toolStore';
+import { useLogStore } from '../../stores/logStore';
 import { usePortConflictStore } from '../../stores/portConflict';
 import { reportError } from '../../utils/error';
 import { portConflictSummary } from '../../utils/serviceFailure';
@@ -180,8 +181,17 @@ export function ServiceTreeEntry({
   // 服务动作与"服务列收起后的圆点条"共用一份实现（见 useServiceActions 的说明）
   // 按 id 问"这条在忙吗"，而不是拿单个 busyId 比（CQ-40：同时操作两条服务时，
   // 单个值会被后来者顶掉，先前那条返回时还会把后者重新点亮）
-  const { isBusy, runAction, unfollowLog } = useServiceActions(onRefresh);
+  const { isBusy, actionOf, runAction, unfollowLog } = useServiceActions(onRefresh);
   const busy = isBusy(service.id);
+  const busyAction = actionOf(service.id);
+  const hasBuildCommand = (service.build_command ?? '').trim() !== '';
+  // 前端缓存过该服务的日志：有东西可看才给日志入口——从未启动、无日志的服务
+  // 不该出现一个点开是空面板的按钮
+  const hasCachedLogs = useLogStore(s => (s.logs[service.id]?.length ?? 0) > 0);
+  // `busy` 只认"服务处于停止、但日志里有构建输出"的动作（构建并启动/构建并重启）。
+  // 普通启动与纯重启都不算：那会让日志按钮在动作瞬间出现又消失，闪一下
+  const buildingNow = busyAction === 'buildStart' || busyAction === 'buildRestart';
+  const canViewLog = running || failed || buildingNow || hasCachedLogs;
 
   /** 卡片按钮入口：先阻止冒泡（卡片点击 = 打开编辑面板），再走共享动作 */
   const handleAction = (e: React.MouseEvent, action: ServiceActionName) => {
@@ -337,9 +347,9 @@ export function ServiceTreeEntry({
                       : `有 ${openResolution.ports.length} 个监听端口，点击选择要打开的那个`}
                   >打开</button>
                 )}
+                {/* 日志按钮**不随 busy 禁用**：构建期间最需要的就是打开日志看 [build] 输出 */}
                 <button
-                  className="px-2 py-1 text-[11px] bg-nexus-info/15 text-nexus-info rounded hover:bg-nexus-info/25 disabled:opacity-40"
-                  disabled={busy}
+                  className="px-2 py-1 text-[11px] bg-nexus-info/15 text-nexus-info rounded hover:bg-nexus-info/25"
                   onClick={e => { e.stopPropagation(); onViewLog?.(); }}
                   title={failed ? '查看失败日志' : '查看日志'}
                 >日志</button>
@@ -349,20 +359,33 @@ export function ServiceTreeEntry({
                   onClick={e => handleAction(e, 'restart')}
                   title="重启"
                 >↻</button>
+                {/* 停止永不随 busy 禁用：重启带构建时段也要能中途取消 */}
                 <button
-                  className="px-2 py-1 text-[11px] bg-nexus-error/15 text-nexus-error rounded hover:bg-nexus-error/25 disabled:opacity-40"
-                  disabled={busy}
+                  className="px-2 py-1 text-[11px] bg-nexus-error/15 text-nexus-error rounded hover:bg-nexus-error/25"
                   onClick={e => handleAction(e, 'stop')}
                   title="停止"
                 >■</button>
               </>
             ) : (
-              <button
-                className="px-2 py-1 text-[11px] bg-nexus-success/15 text-nexus-success rounded hover:bg-nexus-success/25 disabled:opacity-40"
-                disabled={busy}
-                onClick={e => handleAction(e, 'start')}
-                title="启动"
-              >▶</button>
+              <>
+                {/* 有日志可看（构建中/构建失败后）才给入口：关掉自动打开的面板后
+                    能从这里重新打开构建输出 */}
+                {canViewLog && onViewLog && (
+                  <button
+                    className="px-2 py-1 text-[11px] bg-nexus-info/15 text-nexus-info rounded hover:bg-nexus-info/25"
+                    onClick={e => { e.stopPropagation(); onViewLog(); }}
+                    title="查看日志"
+                  >日志</button>
+                )}
+                {/* 构建中 ▶ 置灰（此时确实无法启动）；不做成点击后弹"正在构建中"的错误——
+                    停止构建在右键菜单 */}
+                <button
+                  className="px-2 py-1 text-[11px] bg-nexus-success/15 text-nexus-success rounded hover:bg-nexus-success/25 disabled:opacity-40"
+                  disabled={busy}
+                  onClick={e => handleAction(e, 'start')}
+                  title="启动"
+                >▶</button>
+              </>
             )}
           </div>
         </div>
@@ -447,13 +470,20 @@ export function ServiceTreeEntry({
           followedLog={followedLog}
           openToolName={boundTool?.name ?? null}
           toolCommands={toolCommands}
-          onViewLog={onViewLog}
+          busy={busy}
+          // 有日志可看才给「查看日志」；没日志的服务菜单里不出现该条目
+          onViewLog={canViewLog ? onViewLog : undefined}
           onEdit={onEdit}
           onStart={() => void runAction(service, 'start')}
           onStop={() => void runAction(service, 'stop')}
           onRestart={() => void runAction(service, 'restart')}
-          // 构建并启动：只给"未运行 + 配置了构建命令"的服务（运行中走重启，那里已经会构建）
-          onBuildStart={!running && (service.build_command ?? '').trim() !== ''
+          // 构建并重启：运行中 + 配置了构建命令（重启本身不构建）
+          onBuildRestart={running && hasBuildCommand
+            ? () => void runAction(service, 'buildRestart')
+            : undefined}
+          // 构建并启动：未运行 + 配置了构建命令。
+          // 不自动打开日志：构建期间卡片会给出「日志」入口，用户想跟进构建输出时自己点
+          onBuildStart={!running && hasBuildCommand
             ? () => void runAction(service, 'buildStart')
             : undefined}
           onOpenWithTool={handleOpenWithTool}

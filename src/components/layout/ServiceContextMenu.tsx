@@ -101,6 +101,13 @@ interface ServiceContextMenuProps {
   onRestart: () => void;
   /** 构建并启动：只在未运行且配置了构建命令时由调用方传入 */
   onBuildStart?: () => void;
+  /**
+   * 该服务正在执行动作（启动/停止/构建…）：启停类条目禁用，避免重复发起。
+   * 日志与「停止」不禁用——构建期间最需要的恰恰是看日志和中途取消。
+   */
+  busy?: boolean;
+  /** 构建并重启：只给运行中且配置了构建命令的服务由调用方传入 */
+  onBuildRestart?: () => void;
   onOpenWithTool: () => void;
   onOpenInExplorer: () => void;
   onOpenTerminal: () => void;
@@ -119,7 +126,8 @@ interface ServiceContextMenuProps {
 
 export function ServiceContextMenu({
   x, y, cwd, running, failed, followedLog, openToolName, toolCommands, onViewLog,
-  onStart, onStop, onRestart, onBuildStart, onOpenWithTool, onOpenInExplorer, onOpenTerminal,
+  onStart, onStop, onRestart, onBuildStart, onBuildRestart, busy = false,
+  onOpenWithTool, onOpenInExplorer, onOpenTerminal,
   onRunCommand, onUnfollowLog, onEdit, onDelete, onClose,
 }: ServiceContextMenuProps) {
   /** 所有条目共用的收尾：先执行动作再关菜单（与各站点迁移前的写法一致） */
@@ -142,15 +150,34 @@ export function ServiceContextMenu({
                 onClick={() => run(onUnfollowLog)}
               />
             )}
-            <ContextMenuItem icon={<RestartIcon />} label="重启服务" tone="warning" truncate onClick={() => run(onRestart)} />
+            {/* 「重启」是纯重启（停止+启动，不构建）；构建是显式动作，单独一项 */}
+            <ContextMenuItem
+              icon={<RestartIcon />}
+              label="重启服务"
+              tone="warning"
+              truncate
+              disabled={busy}
+              onClick={() => run(onRestart)}
+            />
+            {onBuildRestart && (
+              <ContextMenuItem
+                icon={<BuildIcon />}
+                label="构建并重启"
+                tone="info"
+                truncate
+                disabled={busy}
+                onClick={() => run(onBuildRestart)}
+              />
+            )}
+            {/* 停止永不随 busy 禁用：构建阶段也要能中途取消 */}
             <ContextMenuItem icon={<StopIcon />} label="停止服务" tone="error" truncate onClick={() => run(onStop)} />
           </>
         ) : failed ? (
           <>
             {onViewLog && <ContextMenuItem icon={<LogIcon />} label="查看失败日志" tone="error" truncate onClick={() => run(onViewLog)} />}
-            <ContextMenuItem icon={<RestartIcon />} label="重新启动" tone="success" truncate onClick={() => run(onStart)} />
+            <ContextMenuItem icon={<RestartIcon />} label="重新启动" tone="success" truncate disabled={busy} onClick={() => run(onStart)} />
             {onBuildStart && (
-              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate onClick={() => run(onBuildStart)} />
+              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate disabled={busy} onClick={() => run(onBuildStart)} />
             )}
             {/* 失败态也要能停止：收尾残留进程（含另开窗口的游离进程）并清掉失败标记。
                 与卡片那三个按钮逐项对齐（卡片 hover = 日志 / 重启 / 停止） */}
@@ -160,9 +187,18 @@ export function ServiceContextMenu({
           </>
         ) : (
           <>
-            <ContextMenuItem icon={<PlayIcon />} label="启动服务" tone="success" truncate onClick={() => run(onStart)} />
+            {/* 未运行也保留日志入口：构建输出写在该服务日志里，面板关掉后要能重新打开 */}
+            {onViewLog && (
+              <ContextMenuItem icon={<LogIcon />} label="查看日志" tone="info" truncate onClick={() => run(onViewLog)} />
+            )}
+            <ContextMenuItem icon={<PlayIcon />} label="启动服务" tone="success" truncate disabled={busy} onClick={() => run(onStart)} />
             {onBuildStart && (
-              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate onClick={() => run(onBuildStart)} />
+              <ContextMenuItem icon={<BuildIcon />} label="构建并启动" tone="info" truncate disabled={busy} onClick={() => run(onBuildStart)} />
+            )}
+            {/* 未运行态忙碌 = 正在构建/启动/重启（构建阶段服务处于停止）：
+                保留取消入口，走与「停止服务」完全一致的收尾（清日志、关日志面板） */}
+            {busy && (
+              <ContextMenuItem icon={<StopIcon />} label="停止构建" tone="error" truncate onClick={() => run(onStop)} />
             )}
           </>
         )}

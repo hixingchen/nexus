@@ -43,7 +43,9 @@ export function RestartConfirm() {
      * 与应用同寿命；卸载即退出，剩下的定时器打到的是模块级函数，不会碰已卸载的 DOM）。
      */
     const restarter = createAutoRestarter({
-      restart: (sid) => processApi.restart(sid),
+      // 文件变更后的重启是"让新代码生效"：必须重新构建产物（编译型服务启动跑的是产物）。
+      // 手动「重启」按钮是纯重启，两者不是同一个动作（见后端 restart_service 的说明）。
+      restart: (sid) => processApi.buildAndRestart(sid),
       probe: async (sid) => {
         // 共享 1 秒内的新鲜数据：观察窗里可能有多个服务同时在探（见 runningStore.refreshIfStale）
         await useRunningStore.getState().refreshIfStale(1000);
@@ -166,7 +168,8 @@ export function RestartConfirm() {
       i.serviceId === item.serviceId ? { ...i, restarting: true } : i
     ));
     try {
-      await processApi.restart(item.serviceId);
+      // 同 createAutoRestarter：文件变更后的重启走构建版
+      await processApi.buildAndRestart(item.serviceId);
     } catch (e) { reportError('重启服务失败', e); }
     setItems(prev => prev.filter(i => i.serviceId !== item.serviceId));
   }, []);

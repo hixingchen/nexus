@@ -308,7 +308,7 @@ export function AiRulesSection() {
 
       <section>
         <SectionTitle>历史版本</SectionTitle>
-        <div className="rounded-md border border-nexus-border bg-nexus-bg/30 divide-y divide-nexus-border/60">
+        <div className="max-h-[280px] overflow-auto rounded-md border border-nexus-border bg-nexus-bg/30 divide-y divide-nexus-border/60">
           {history.length === 0 && (
             <div className="px-3 py-2 text-[11px] text-nexus-muted">还没有历史版本</div>
           )}

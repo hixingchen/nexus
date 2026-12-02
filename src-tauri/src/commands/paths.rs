@@ -255,6 +255,31 @@ impl PathAllowlist {
         ))
     }
 
+    /// 服务 / 模板**工作目录**的校验：允许项目外目录。
+    ///
+    /// 用户明确要求：AI 添加服务时，服务可以位于项目外（AI 没有「选择目录」按钮），
+    /// 但路径必须**准确**——目录真实存在，且不是驱动器根 / 系统目录 / 用户敏感目录。
+    /// 与 `ensure_config_dir_allowed` 的区别只有"必须在已登记目录内"这一条：
+    /// 服务目录一旦登记就会进入白名单（见 `raw_allowed_roots`：配置可能指向项目外，
+    /// 属合法访问范围），这是要的行为。项目路径、监听路径等其它入口继续用严格版本。
+    pub fn ensure_service_dir_allowed(&self, raw: &str, what: &str) -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(()); // 未配置：由各命令自行决定是否允许为空
+        }
+        let p = Path::new(trimmed);
+        if !p.is_dir() {
+            return Err(format!("{}不存在或不是目录: {}", what, trimmed));
+        }
+        if let Some(reason) = dangerous_dir_reason(p) {
+            return Err(format!(
+                "{}不能是{}（{}）。请选择服务实际所在的代码目录",
+                what, reason, trimmed
+            ));
+        }
+        Ok(())
+    }
+
     /// 校验服务监听路径（JSON 数组）：逐项按配置目录收口
     pub fn ensure_watch_paths_allowed(&self, db: &Database, raw_json: &str) -> Result<(), String> {
         let trimmed = raw_json.trim();

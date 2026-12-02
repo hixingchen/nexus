@@ -274,6 +274,16 @@ impl ProcessManager {
             .unwrap_or(0)
     }
 
+    /// 显式停止的代际登记（构建占位场景用）。
+    ///
+    /// `stop` 内部也会 bump（见 `stop_locked_outcome`），但 stop_service 里"终止构建"发生在
+    /// 本地停止阶段**之前**：被杀构建的错误返回可能先于代际变化，build_and_start 就会把
+    /// "用户取消"误判成普通构建失败（带一长串输出尾部的错误弹窗）。所以取消构建时必须
+    /// 先登记代际。重复 bump 无副作用（只用于新旧比较）。
+    pub(crate) fn note_explicit_stop(&self, key: &str) {
+        self.bump_stop_epoch(key);
+    }
+
     /// 记一次显式停止；返回新代际。停止发生在 `stop` 的最前面——见 `stop_epochs` 的说明。
     fn bump_stop_epoch(&self, key: &str) -> u64 {
         let mut m = self.stop_epochs.lock().unwrap_or_else(|e| {

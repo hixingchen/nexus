@@ -77,10 +77,10 @@ pub fn catalog() -> Value {
         c("toggle_pin_project", "切换项目收藏（只影响排序）", json!({ "id": "string" }), false),
         // ── 服务 ──────────────────────────────────────────────
         c("get_services", "列出项目下的服务（含完整字段与环境变量值；不要把密钥回显到回复/日志；修改优先用语义 update_service）", json!({ "projectId": "string" }), false),
-        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；cwd 必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a，也不能留空；不确定时先查项目目录结构或问用户）；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动；编译型/产物型服务（启动命令直接跑 jar/dist/exe）应把构建写进 buildCommand（重启时先停服务再构建、成功才启动；启动/开机/崩溃恢复不构建），启动命令只写纯启动；开发服务器（npm run dev）不需要 buildCommand", json!({
+        c("add_service", "直接新建服务（不再需要用户保存面板）。用户要求启动但服务不在列表时用它把服务纳入 Nexus 管理，创建后再 start_service；不要用终端直接跑。所有开关都要按项目实际情况判断，不要照抄默认值：restartMode 和 showFileTree 必填——代码会被 AI 修改且需要重启的服务传 restartMode=3、showFileTree=true，中间件/基础设施/构建脚本传 restartMode=0、showFileTree=false；cwd 必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a，也不能留空；不确定时先查项目目录结构或问用户）；openEnabled 只有浏览器可访问的前端/门户才传 true，后端 API/中间件保持 false（省略=false），openPort 0=自动；编译型/产物型服务（启动命令直接跑 jar/dist/exe）应把构建写进 buildCommand（重启时先停服务再构建、成功才启动；启动/开机/崩溃恢复不构建），启动命令只写纯启动；开发服务器（npm run dev）不需要 buildCommand；toolCommands 省略时会读取服务工作目录的真实项目配置自动预填（package.json 实际 scripts / pom.xml / build.gradle / go.mod 等），无需手填，有特殊命令再显式传；创建后必须立即 start_service（或 start_project）并 wait_for_ready + 读日志验证运行，不要添加完就结束；验证失败且日志显示依赖缺失时按依赖流程处理：先查重（已登记/已运行/外部提供的依赖不重复添加），缺失且本机可管理的依赖先向用户说明并征得同意再 add_service，配好 health_check 并排在依赖方之前", json!({
             "projectId": "string", "name": "string", "command": "string", "cwd": "string(服务实际所在目录的绝对路径；不是项目根/上级目录)",
             "watchPaths": "string(JSON数组)", "envVars": "string(dotenv或JSON)",
-            "restartMode": 3, "toolCommands": "string(JSON数组)",
+            "restartMode": 3, "toolCommands": "string?(省略/空=按工作目录实际项目配置自动预填)",
             "buildCommand": "string?(重启前构建命令；空=不构建)", "buildTimeoutSecs": 600,
             "watchInclude": "string?", "watchExclude": "string?", "enabled": "bool?",
             "showFileTree": true, "openEnabled": false, "openPort": 0,

@@ -46,6 +46,7 @@ import type { NexusDataChanged, ServiceDraftPayload } from '../../services/aiSer
 import { failureLabel, portConflictSummary } from '../../utils/serviceFailure';
 import { openInExplorer, openTerminal, pickOpenFile, pickSaveFile } from '../../services/system';
 import { useToolStore } from '../../stores/toolStore';
+import { useLogStore } from '../../stores/logStore';
 import { useServiceActions } from '../../hooks/useServiceActions';
 import { LAYOUT_KEYS, saveLayout, useLayoutStore } from '../../stores/layoutStore';
 import { useRunToolCommand } from '../../hooks/useToolCommandRunner';
@@ -821,9 +822,11 @@ function CollapsedView({
   /** 右键菜单指向的服务（null = 菜单没开） */
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   // 动作与展开态的服务卡片共用一份实现（见 useServiceActions 的说明）
-  const { runAction, unfollowLog } = useServiceActions(load);
+  const { isBusy, actionOf, runAction, unfollowLog } = useServiceActions(load);
   // 服务对象与工具绑定都现查、不快照：菜单可能开着好几秒，期间 services 会重新加载
   const menuSvc = menu ? services.find(s => s.id === menu.id) : undefined;
+  // 菜单指向的服务是否有可看的日志（构建中面板打开过即有）：没有就不给「查看日志」
+  const menuHasLogs = useLogStore(s => (menu ? (s.logs[menu.id]?.length ?? 0) > 0 : false));
   const boundToolId = useToolStore(s => (menu ? s.bindings[menu.id] : undefined));
   const openTools = useToolStore(s => s.openTools);
   const boundTool = openTools.find(t => t.id === boundToolId);
@@ -870,10 +873,12 @@ function CollapsedView({
               key={svc.id}
               // 与展开态的服务卡片同一个属性名：两处都靠它标识"这一格是哪个服务"
               data-service-id={svc.id}
-              disabled={!clickable}
-              onClick={() => onViewLog(svc)}
-              // 右键菜单与展开态的服务卡片同一份（ServiceContextMenu 的前几组）：
-              // 未运行的服务在这里连点击都是 disabled，没有右键就等于"收起后完全够不着"
+              // 不用 HTML `disabled`：disabled 的按钮连右键事件都不会派发，未运行的服务
+              // 就彻底够不着（构建中「停止构建」只能走右键菜单）。改成 aria-disabled
+              // 表达状态，点击在处理器里按 clickable 拦截。
+              aria-disabled={!clickable}
+              onClick={() => { if (clickable) onViewLog(svc); }}
+              // 右键菜单与展开态的服务卡片同一份（ServiceContextMenu 的前几组）
               onContextMenu={e => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -907,11 +912,22 @@ function CollapsedView({
           followedLog={followedLogOf(menuSvc)}
           openToolName={boundTool?.name ?? null}
           toolCommands={menuCommands}
-          onViewLog={() => onViewLog(menuSvc)}
+          busy={isBusy(menuSvc.id)}
+          // 有日志可看（运行/失败/构建中/缓存过日志）才给入口，与展开态卡片同口径；
+          // 普通启动进行中不算（那时日志按钮会在启动瞬间闪一下）
+          onViewLog={isServiceRunning(menuSvc) || failedInfoOf(menuSvc) !== null
+            || actionOf(menuSvc.id) === 'buildStart' || actionOf(menuSvc.id) === 'buildRestart'
+            || menuHasLogs
+            ? () => onViewLog(menuSvc)
+            : undefined}
           onStart={() => void runAction(menuSvc, 'start')}
           onStop={() => void runAction(menuSvc, 'stop')}
           onRestart={() => void runAction(menuSvc, 'restart')}
-          // 构建并启动：与展开态卡片同口径（未运行 + 配置了构建命令）
+          // 构建并重启：与展开态卡片同口径（运行中 + 配置了构建命令）
+          onBuildRestart={isServiceRunning(menuSvc) && (menuSvc.build_command ?? '').trim() !== ''
+            ? () => void runAction(menuSvc, 'buildRestart')
+            : undefined}
+          // 构建并启动：与展开态卡片同口径（未运行 + 配置了构建命令）；不自动打开日志
           onBuildStart={!isServiceRunning(menuSvc) && (menuSvc.build_command ?? '').trim() !== ''
             ? () => void runAction(menuSvc, 'buildStart')
             : undefined}

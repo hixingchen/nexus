@@ -79,6 +79,21 @@ impl ToolCmdTable {
     fn peek(&self, run_id: &str) -> Option<RunningToolCmd> {
         self.entries.lock().ok().and_then(|m| m.get(run_id).copied())
     }
+
+    /// 构建进程 spawn 后登记真实 pid。
+    ///
+    /// `reserve` 只占位（pid=0），`set_pid` 是 RunTableGuard 的私有路径；构建的 guard 在
+    /// `build_and_start` / `restart` 的调用栈上，构建执行段拿不到它——但「停止」要按
+    /// `build:<service_id>` 杀掉构建进程树，必须有人把 pid 写进表。找不到表项时 no-op
+    /// （构建恰好已结束、guard 已回收）。
+    fn set_pid_by_run_id(&self, run_id: &str, pid: u32) {
+        if let Ok(mut table) = self.entries.lock() {
+            if let Some(entry) = table.get_mut(run_id) {
+                entry.pid = pid;
+                entry.started_at = crate::core::process::process_start_time_millis(pid);
+            }
+        }
+    }
 }
 
 /// 运行表生命周期守卫：正常结束、任一早退（`?`）、甚至 panic 都会移除本 run_id 的表项。
@@ -430,6 +445,15 @@ fn decide_start_route(
 /// 同族的 stop/restart/get_running 早已隔离，只有"启动"这一侧此前遗漏。
 #[tauri::command]
 pub async fn start_service(app_handle: tauri::AppHandle, service_id: String) -> Result<(), String> {
+    // 构建占位存在 = 该服务正在构建：此时启动会让它跑在未完成的产物上。
+    // build_and_start / restart 在构建完成时会自行启动（走 start_service_inner，不经过这里），
+    // 这里只拦"构建期间从其他入口（全部启动、MCP 等）绕过构建"的启动。
+    {
+        let state = app_handle.state::<AppState>();
+        if state.tool_cmds.peek(&format!("build:{}", service_id)).is_some() {
+            return Err("服务正在构建中，构建完成后会自动启动；请等待构建结束".into());
+        }
+    }
     start_service_inner(app_handle, service_id, false).await
 }
 
@@ -525,6 +549,22 @@ pub async fn stop_service(app: tauri::AppHandle, service_id: String) -> Result<(
         // 分阶段留痕：停止卡住时，nexus.log 里能直接看出卡在开机启动器还是本地收尸，
         // 而不是只看到前端那条“超过 25 秒未返回”。
         let started = std::time::Instant::now();
+        // 构建进行中：停止 = 取消构建。先推进停止代际**再**终止构建进程树——
+        // 构建被杀后 build_and_start 可能先于本地停止阶段返回，代际没变的话它会
+        // 把"被终止的构建"当普通构建失败报出来（带长输出尾部的错误弹窗）。
+        // 代际变化后它一律返回"已取消构建与启动"（见 build_and_start_service 的检查）。
+        let build_run_id = format!("build:{}", service_id);
+        if state.tool_cmds.peek(&build_run_id).is_some() {
+            state.process_mgr.note_explicit_stop(&service_id);
+            match stop_tool_command_inner(&state.tool_cmds, &build_run_id) {
+                Ok(()) => log::info!("[nexus] stop_service {}: 已终止进行中的构建", service_id),
+                // 刚占位未 spawn（pid=0）时杀不掉：窗口极小，构建跑完也不会启动服务
+                Err(e) => log::warn!(
+                    "[nexus] stop_service {}: 终止构建失败（{}），构建可能仍会跑完，但不会再自动启动服务",
+                    service_id, e
+                ),
+            }
+        }
         let boot_result = crate::commands::boot::stop_boot_service(&service_id);
         log::info!(
             "[nexus] stop_service {}: 开机启动器阶段完成 ({:?})，结果={:?}",
@@ -593,7 +633,9 @@ struct BuildProcessResult {
 
 /// 执行构建进程并收集输出（**不依赖 AppHandle，可单测**）。
 ///
-/// `on_batch` 收到按 50ms 合帧 / 64KB 切批后的输出批次（与工具命令输出同一套机制）。
+/// `on_spawn` 在进程创建后立即收到 pid：调用方据此把 pid 登记进运行表，「停止」才能
+/// 结束这条构建（见 `set_pid_by_run_id`）。`on_batch` 收到按 50ms 合帧 / 64KB 切批后的
+/// 输出批次（与工具命令输出同一套机制）。
 /// 超时会终止整棵进程树；返回结果由调用方决定"算不算失败、要不要重启"。
 fn run_build_process(
     command: &str,
@@ -601,6 +643,7 @@ fn run_build_process(
     env_vars: &str,
     timeout_secs: i64,
     job: Option<JobHandle>,
+    on_spawn: impl FnOnce(u32),
     on_batch: impl FnMut(Vec<ToolCommandLogLine>) + Send + 'static,
 ) -> Result<BuildProcessResult, String> {
     let envs = crate::core::process::parse_env_vars(env_vars)?;
@@ -612,6 +655,7 @@ fn run_build_process(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("构建启动失败: {}", e))?;
+    on_spawn(child.id());
     #[cfg(windows)]
     if let Some(job) = &job {
         if let Err(e) = job.assign_child(&child) {
@@ -739,12 +783,15 @@ fn run_restart_build_blocking(
     let app_for_flush = app.clone();
     let key = service_id.to_string();
     let stream_to_log = build_logs_to_service_log(info);
+    // 与 build_and_start / restart 占位时用的 run_id 一致：停止路径按它杀构建进程树
+    let build_run_id = format!("build:{}", service_id);
     let result = run_build_process(
         command,
         &info.cwd,
         &info.env_vars,
         info.build_timeout_secs,
         job,
+        |pid| state.tool_cmds.set_pid_by_run_id(&build_run_id, pid),
         move |batch: Vec<ToolCommandLogLine>| {
             if !stream_to_log { return; }
             let state = app_for_flush.state::<AppState>();
@@ -791,22 +838,29 @@ async fn run_configured_build(app: &tauri::AppHandle, service_id: &str) -> Resul
     Ok(true)
 }
 
-/// 重启服务。
+/// 重启服务（**纯重启**：停止 + 启动，不执行构建）。
 ///
-/// 配置了「重启前构建命令」时：**先停止服务 → 构建 → 成功才启动**。
-/// 先停是为了让构建能覆盖运行中的产物（Windows 下运行中的 jar/exe 被文件锁占用）；
-/// 构建失败时服务保持停止，返回构建错误与输出尾部。
-/// 未配置构建命令时行为与之前完全一致（stop + start）。
+/// 构建是独立动作：`build_and_restart_service`（先停 → 构建 → 启动）与
+/// `build_and_start_service`（未运行时构建并启动）。“重启”保持可预期、无编译副作用；
+/// 文件变更自动重启与 AI 改代码后重启这类“重新构建新代码”的场景走带构建的版本。
 #[tauri::command]
 pub async fn restart_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
+    if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
+    restart_service_impl(app, service_id).await
+}
+
+/// 构建并重启：**先停止服务 → 构建 → 成功才启动**（运行中/未运行都可用）。
+///
+/// 先停是为了让构建能覆盖运行中的产物（Windows 下运行中的 jar/exe 被文件锁占用）；
+/// 构建失败时服务保持停止，返回构建错误与输出尾部。
+/// 未配置构建命令时等价于普通重启。
+#[tauri::command]
+pub async fn build_and_restart_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
     let info = {
         let state = app.state::<AppState>();
         get_service_info(&state.db, &service_id)?
     };
-    if info.build_command.trim().is_empty() {
-        return restart_service_impl(app, service_id).await;
-    }
     // 构建互斥：必须在**停止服务之前**占位。并发触发直接报"正在构建中"，
     // 不能让它先停掉服务、再把前一次构建的停止代际打乱。
     let _build_guard = {
@@ -822,13 +876,17 @@ pub async fn restart_service(app: tauri::AppHandle, service_id: String) -> Resul
         let state = app.state::<AppState>();
         state.process_mgr.stop_epoch(&service_id)
     };
-    run_configured_build(&app, &service_id).await?;
-    {
+    let build_result = run_configured_build(&app, &service_id).await;
+    // 构建期间用户点了停止（stop_service 会先终止构建）：按"已取消"返回——
+    // 构建被终止的非零退出码不能伪装成"构建失败"。未被停止时构建失败照常带出原因。
+    let epoch_now = {
         let state = app.state::<AppState>();
-        if state.process_mgr.stop_epoch(&service_id) != stop_epoch {
-            return Err("服务在构建期间被停止，已取消启动".into());
-        }
+        state.process_mgr.stop_epoch(&service_id)
+    };
+    if epoch_now != stop_epoch {
+        return Err("服务在构建期间被停止，已取消构建与启动".into());
     }
+    build_result?;
     // 构建输出已经写进日志缓冲，启动时保留它
     start_service_inner(app, service_id, true).await
 }
@@ -851,7 +909,7 @@ pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) 
             || crate::commands::boot::live_boot_service(&service_id).is_some()
         {
             return Err(format!(
-                "服务「{}」已在运行；如需重新构建并重启，请使用「重启」",
+                "服务「{}」已在运行；如需重新构建并重启，请使用「构建并重启」",
                 info.name
             ));
         }
@@ -865,13 +923,17 @@ pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) 
         let state = app.state::<AppState>();
         state.process_mgr.stop_epoch(&service_id)
     };
-    run_configured_build(&app, &service_id).await?;
-    {
+    let build_result = run_configured_build(&app, &service_id).await;
+    // 同 restart_service：构建期间被显式停止时按"已取消"返回，不让终止构建的退出码
+    // 显示成构建失败
+    let epoch_now = {
         let state = app.state::<AppState>();
-        if state.process_mgr.stop_epoch(&service_id) != stop_epoch {
-            return Err("服务在构建期间被停止，已取消启动".into());
-        }
+        state.process_mgr.stop_epoch(&service_id)
+    };
+    if epoch_now != stop_epoch {
+        return Err("服务在构建期间被停止，已取消构建与启动".into());
     }
+    build_result?;
     // 构建输出已经写进日志缓冲，启动时保留它
     start_service_inner(app, service_id, true).await
 }
@@ -1075,6 +1137,12 @@ pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: St
                 id, name, command: cmd, cwd, env_vars, open_port, boot_enabled,
                 boot_credential_mode: boot_mode, health_check: health_raw, crash_restart,
             } = svc;
+            // 正在构建的服务跳过：构建完成后 build_and_start 会自行启动它；
+            // 此刻启动等于让服务跑在未完成的产物上（与 start_service 同一个判据）
+            if state.tool_cmds.peek(&format!("build:{}", id)).is_some() {
+                errors.push(format!("{}: 正在构建中，已跳过（构建完成后会自动启动）", name));
+                continue;
+            }
             if boot_ids.contains(id) { continue; }
             // 本地已在运行：直接跳过（必须排在开机启动路由之前，否则本地实例 +
             // 开机启动配置会再起一份 boot 实例）
@@ -2424,6 +2492,30 @@ mod tests {
         let _ = victim.wait();
     }
 
+    /// 「构建中停止」的底层保证：构建占位（pid=0）时不可停止，spawn 后回填 pid
+    /// 才能按 `build:<service_id>` 真的终止构建进程树。
+    ///
+    /// 没有回填这一步，stop_service 里的停止分支永远只会得到"正在启动中"，
+    /// 用户点停止后构建仍会跑完——这正是"构建一半想停止"要防的事。
+    #[cfg(windows)]
+    #[test]
+    fn test_build_pid_registration_enables_stop() {
+        let table = ToolCmdTable::new();
+        let mut victim = spawn_victim(20);
+        let pid = victim.id();
+        let run_id = "build:svc-build-stop";
+        let _guard = table.reserve(run_id).expect("构建占位");
+
+        // 占位阶段（pid=0）：停止必须被拒绝，而不是去杀 0 号/未知进程
+        let err = stop_tool_command_inner(&table, run_id).expect_err("pid=0 时必须拒绝");
+        assert!(err.contains("启动中"), "错误应说明还在启动中，实际: {}", err);
+
+        table.set_pid_by_run_id(run_id, pid);
+        stop_tool_command_inner(&table, run_id).expect("登记真实 pid 后应当终止构建");
+        assert!(wait_gone(pid), "构建进程应被终止 (pid={})", pid);
+        let _ = victim.wait();
+    }
+
     // ── ③ 超时分支 ───────────────────────────────────────────────
 
     /// 超时分支必须把进程真的杀干净，并且如实报告。
@@ -2616,7 +2708,7 @@ mod tests {
         let (sink, got) = collect_build();
         let (cmd, cwd) = node_command("ok", "console.log('build-ok')");
         let res = run_build_process(
-            &cmd, &cwd, "", 30, None, sink,
+            &cmd, &cwd, "", 30, None, |_| {}, sink,
         ).expect("构建命令应当执行完成");
         assert!(res.success, "退出码 0 应判成功: {:?}", res.output);
         assert!(!res.timed_out);
@@ -2632,7 +2724,7 @@ mod tests {
         let (sink, _got) = collect_build();
         let (cmd, cwd) = node_command("fail", "console.error('build-boom'); process.exit(7)");
         let res = run_build_process(
-            &cmd, &cwd, "", 30, None, sink,
+            &cmd, &cwd, "", 30, None, |_| {}, sink,
         ).expect("构建命令本身应当执行完成（失败由结果表达）");
         assert!(!res.success);
         assert!(!res.timed_out);
@@ -2649,7 +2741,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (cmd, cwd) = node_command("slow", "setTimeout(() => {}, 60000)");
         let res = run_build_process(
-            &cmd, &cwd, "", 1, None, sink,
+            &cmd, &cwd, "", 1, None, |_| {}, sink,
         ).expect("超时路径应返回结果而不是 Err");
         assert!(res.timed_out, "1 秒超时必须命中");
         assert!(!res.success);

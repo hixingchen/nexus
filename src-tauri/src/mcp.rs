@@ -584,7 +584,9 @@ async fn restart_services_for_changed_files(
             Some(_) => {}
         }
 
-        match crate::commands::process::restart_service(app.clone(), svc.id.clone()).await {
+        // 改代码后的重启必须重新构建（编译型服务启动跑的是产物）；
+        // 与前端「重启」（纯重启）区分，见 restart_service 的说明
+        match crate::commands::process::build_and_restart_service(app.clone(), svc.id.clone()).await {
             Ok(()) => {
                 log::info!(
                     "[mcp] {} 重启服务 {} ({})，命中 {} 个文件（样例 {}）",
@@ -996,7 +998,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。用户保存后你仍要 start_service + wait_for_ready + 读日志验证运行；失败且涉及依赖时按依赖流程处理（先查重，外部依赖只报告，缺失且本机可管理的依赖先征得用户同意再添加，配好就绪检查并排在依赖方之前）。",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -1573,7 +1575,8 @@ impl NexusMcpServer {
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = crate::commands::process::restart_service(self.app.clone(), service.id.clone()).await {
+        // AI 的「重启」是"让新代码生效"：走构建并重启（纯重启由界面按钮发起）
+        if let Err(e) = crate::commands::process::build_and_restart_service(self.app.clone(), service.id.clone()).await {
             let log_tail = self.failure_log_tail(&service).await;
             log::warn!("[mcp] 重启服务 {} ({}) 失败: {}（已附带日志）", service.name, service.id, e);
             return Ok(json!({
@@ -2115,7 +2118,8 @@ impl ServerHandler for NexusMcpServer {
                  先通过 Nexus 添加：用户要现在跑 → nexus_invoke add_service（会弹确认，需完整字段）；\
                  配置需要用户检查/修改 → prepare_add_service；启动命令/工作目录不确定时先查项目结构或问用户，\
                  不要用项目根/上级目录顶替（服务在 D:\\a\\b 就填 D:\\a\\b），也不要猜一个命令直接跑。\
-                 创建后 start_service/start_project，并 wait_for_ready。\
+                 创建后必须立即 start_service/start_project，wait_for_ready 并读日志验证运行——添加完就结束等于没完成；\
+                 验证失败/日志显示依赖缺失时按下面的依赖流程处理。\
                  服务已存在但 enabled=false：直接 start_service，或 update_service 打开 enabled；不要重复创建。\
                  新增服务名在当前项目内保持唯一（重名会让按名称解析失败）；先查 list_services 避免重复登记。\
                  中间件端口已被外部进程占用：先报告占用进程，不要重复启动或擅自结束外部进程；是否交给 Nexus 管理由用户决定。\
@@ -2129,8 +2133,14 @@ impl ServerHandler for NexusMcpServer {
                  start_project 的 not_enabled / start_service 的 other_enabled_not_running 是提示：这些服务没起；\
                  该起就起，不要只报告一个服务成功。\
                  启动/重启后必须 wait_for_ready，并检查 running/failed/failed_logs；进程活着不等于业务可用；\
-                 日志里出现连接拒绝/端口/找不到依赖时，通过 Nexus 启动对应服务（缺失先 add_service）再重启本服务，\
-                 不要用 shell 起依赖。汇报时说明：启动了哪些、哪些未启用/跳过/失败/未就绪，以及日志里的关键错误。\
+                 日志里出现连接拒绝/端口/找不到依赖时，先按真实证据识别依赖（配置里的连接串、docker-compose、\
+                 日志里的 host 与端口），不要猜：\
+                 依赖已登记或已在运行 → 不重复添加；已由系统服务/容器/远程提供 → 只确认连通性并在回复里说明，\
+                 不要重复启动，也不要擅自结束外部进程。\
+                 依赖缺失且属于本机可管理的服务 → 先向用户说明「缺什么、判断依据、建议配置」，**征得同意后**再 add_service；\
+                 添加后配 health_check（TCP/日志关键字）并用 sort_index 排在依赖方之前，启动并 wait_for_ready 验证就绪，\
+                 再重启/验证主服务。远程依赖只在报告里给地址，不要当作本地服务添加。不要用 shell 起依赖。\
+                 汇报时说明：启动了哪些、哪些未启用/跳过/失败/未就绪，以及日志里的关键错误。\
                  项目启动顺序：给中间件/依赖服务配 health_check（TCP/日志）并用 sort_index 排在前面，\
                  start_project 会等它们就绪再起后面的服务；没有 health_check 时只按顺序 spawn，不保证依赖已就绪。\
                  代码修改完成后（本轮结束前），如果改动过任何文件，必须调用 \

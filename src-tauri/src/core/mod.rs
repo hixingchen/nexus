@@ -18,6 +18,7 @@ pub mod process;
 pub mod redact;
 pub mod restart_policy;
 pub mod runtime;
+pub mod tool_suggestions;
 pub mod textenc;
 pub mod winenv;
 #[cfg(windows)]

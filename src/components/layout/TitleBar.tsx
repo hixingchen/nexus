@@ -6,7 +6,7 @@ import { compareVersions } from '../../utils/version';
 import { nodeApi } from '../../services/service';
 import { getAppVersion } from '../../services/system';
 import { LATEST_RELEASE_API, NEW_ISSUE_URL, REPO_URL } from '../../utils/links';
-import type { SettingsSection } from '../settings/SettingsModal';
+import { SECTIONS, type SettingsSection } from '../settings/sections';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { LAYOUT_KEYS, useLayoutStore } from '../../stores/layoutStore';
@@ -61,7 +61,7 @@ export function TitleBar({ projectName }: TitleBarProps) {
   /**
    * 设置面板的开关与**初始分类**。
    *
-   * 分类跟着"从哪进来的"走：菜单进来是「通用」，标题栏右侧的 Node 按钮进来是「Node 版本」。
+   * 分类跟着"从哪进来的"走：菜单进来是所点的那一栏，标题栏右侧的 Node 按钮进来是「Node 版本」。
    * 两个入口打开的是**同一个面板**（不是两套界面渲染同一份状态）。
    */
   const [settings, setSettings] = useState<{ open: boolean; section: SettingsSection }>({
@@ -168,8 +168,11 @@ export function TitleBar({ projectName }: TitleBarProps) {
           open={openMenu === 'settings'}
           onToggle={() => setOpenMenu(openMenu === 'settings' ? null : 'settings')}
         >
-          <MenuItem onClick={() => openSettings('general')}>通用</MenuItem>
-          <MenuItem onClick={() => openSettings('node')}>Node 版本</MenuItem>
+          {/* 只列常用项（sections.ts 里 menu: true），与面板左栏同源；其余分类在
+              面板左栏可达。下拉保持短小，常改的项才值得占菜单位置 */}
+          {SECTIONS.filter((s) => s.menu).map(({ key, label }) => (
+            <MenuItem key={key} onClick={() => openSettings(key)}>{label}</MenuItem>
+          ))}
         </TitleMenu>
 
         <TitleMenu
