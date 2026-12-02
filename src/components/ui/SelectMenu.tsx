@@ -15,6 +15,13 @@ interface SelectMenuProps<T extends string> {
   title?: string;
   /** 触发器外观（尺寸/配色由调用方决定；菜单浮层统一用面板配色） */
   className?: string;
+  /**
+   * 浮层最小宽度（默认 132）。
+   *
+   * 窄触发器（如知识库的「类别」两字下拉）与 132 的默认值差距太大会显得割裂；
+   * 调用方把触发器与这里设成同一宽度，浮层就与触发器对齐。
+   */
+  menuMinWidth?: number;
 }
 
 /**
@@ -33,6 +40,7 @@ export function SelectMenu<T extends string>({
   ariaLabel,
   title,
   className = '',
+  menuMinWidth = 132,
 }: SelectMenuProps<T>) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number; width: number } | null>(null);
@@ -58,7 +66,7 @@ export function SelectMenu<T extends string>({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const width = Math.max(rect.width, 132);
+    const width = Math.max(rect.width, menuMinWidth);
     setPos({
       left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
       top: rect.bottom + 4,

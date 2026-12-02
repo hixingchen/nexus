@@ -268,6 +268,7 @@ fn save_picker_title(purpose: Option<&str>) -> &'static str {
     match purpose {
         Some("exportTemplates") => "导出模板文件",
         Some("exportAiRuntime") => "导出 AI 运行时",
+        Some("exportKnowledge") => "导出项目知识库",
         _ => "保存文件",
     }
 }
@@ -297,6 +298,7 @@ pub async fn pick_save_file(
         builder = match filter.as_deref() {
             Some("exportAiRuntime") => builder.add_filter("ZIP", &["zip"]),
             Some("exportTemplates") => builder.add_filter("JSON", &["json"]),
+            Some("exportKnowledge") => builder.add_filter("ZIP", &["zip"]),
             _ => builder,
         };
         if let Some(name) = default_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
@@ -323,6 +325,7 @@ fn open_picker_title(purpose: Option<&str>) -> &'static str {
     match purpose {
         Some("importAiRuntime") => "选择 AI 运行时压缩包",
         Some("importTemplates") => "选择模板文件",
+        Some("importKnowledge") => "选择知识库压缩包",
         _ => "选择文件",
     }
 }
@@ -345,6 +348,7 @@ pub async fn pick_open_file(
         match filter.as_deref() {
             Some("importAiRuntime") => builder = builder.add_filter("ZIP", &["zip"]),
             Some("importTemplates") => builder = builder.add_filter("JSON", &["json"]),
+            Some("importKnowledge") => builder = builder.add_filter("ZIP", &["zip"]),
             _ => {}
         }
         // 同 pick_directory：blocking_* 必须放在 spawn_blocking 里，别卡住 IPC 线程

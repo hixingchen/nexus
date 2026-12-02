@@ -200,6 +200,48 @@ export interface ToolCommandLogBatchPayload {
   lines: ToolCommandLogLine[];
 }
 
+// ─── Project Knowledge API ──────────────────────────────────
+
+/**
+ * 项目知识条目：AI 跨会话积累的**项目事实**（依赖/启动/踩坑/约定），
+ * 保存在 Nexus 数据库，随项目删除；会话上下文自动注入其目录摘要。
+ */
+export interface ProjectKnowledgeEntry {
+  id: string;
+  project_id: string;
+  /** dependency | startup | pitfall | convention | note */
+  kind: string;
+  title: string;
+  content: string;
+  /** ai = 会话中由 AI 记录；user = 界面手工编辑 */
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 知识库导入结果（与后端 `KnowledgeImportResult` 对应） */
+export interface KnowledgeImportResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}
+
+export const knowledgeApi = {
+  list: (projectId: string, query?: string) =>
+    invoke<ProjectKnowledgeEntry[]>('list_project_knowledge', { projectId, query }),
+  /** 传 id = 按条目编辑（允许改标题，不会新增）；不传 = 新增（按 kind+title 去重） */
+  upsert: (projectId: string, kind: string, title: string, content: string, id?: string) =>
+    invoke<ProjectKnowledgeEntry>('upsert_project_knowledge', { projectId, kind, title, content, id }),
+  remove: (id: string) => invoke<void>('delete_project_knowledge', { id }),
+  /** 导出为 zip（path 来自系统保存对话框）；返回导出条数 */
+  exportZip: (projectId: string, path: string) =>
+    invoke<number>('export_project_knowledge', { projectId, path }),
+  /** 从 zip 导入（合并：按 kind+title 更新/新增，不删除现有条目） */
+  importZip: (projectId: string, path: string) =>
+    invoke<KnowledgeImportResult>('import_project_knowledge', { projectId, path }),
+};
+
 // ─── Service API (scoped to project) ────────────────────────
 
 export const serviceApi = {

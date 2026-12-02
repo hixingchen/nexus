@@ -35,10 +35,10 @@ export function pickDirectory(opts?: { purpose?: PickPurpose; defaultPath?: stri
 }
 
 /** 保存对话框的用途键（标题由后端决定，同 `PickPurpose`） */
-export type SavePurpose = 'exportTemplates' | 'exportAiRuntime';
+export type SavePurpose = 'exportTemplates' | 'exportAiRuntime' | 'exportKnowledge';
 
 /** 打开对话框的用途键（标题与扩展名过滤同样由后端决定） */
-export type OpenPurpose = 'importAiRuntime' | 'importTemplates';
+export type OpenPurpose = 'importAiRuntime' | 'importTemplates' | 'importKnowledge';
 
 /**
  * 原生文件保存对话框（由 Rust 侧弹框）。

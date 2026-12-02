@@ -112,6 +112,25 @@ struct AiEditedPayload {
 ///
 /// 与 MCP 工具 `restart_services_after_edit` 走同一个重启函数——插件只是把
 /// "模型忘了调工具"的那一轮补上，匹配/重启/跳过规则不分叉。
+/// 会话知识目录注入：dsh 插件在每次组装模型提示时拉取当前项目的知识摘要。
+///
+/// 空 body = 该项目还没有知识（空串不贡献上下文）；读库失败也返回空体——
+/// 注入是非关键路径，不能影响对话。
+async fn ai_knowledge_handler(
+    axum::extract::State((app, project)): axum::extract::State<(tauri::AppHandle, Option<BoundProject>)>,
+) -> axum::response::Response {
+    let Some(project) = project else {
+        return axum::response::Response::new(axum::body::Body::empty());
+    };
+    let state = app.state::<AppState>();
+    let text = crate::core::knowledge::context_digest(&state.db, &project.id, 30)
+        .unwrap_or_else(|e| {
+            log::warn!("[mcp] 生成项目知识摘要失败: {}", e);
+            String::new()
+        });
+    axum::response::Response::new(axum::body::Body::from(text))
+}
+
 async fn ai_edited_handler(
     axum::extract::State((app, project)): axum::extract::State<(tauri::AppHandle, Option<BoundProject>)>,
     axum::Json(payload): axum::Json<AiEditedPayload>,
@@ -157,8 +176,8 @@ async fn ai_edited_handler(
 /// MCP 服务句柄：随 `AiSession` 存放，drop 即收尾。
 pub struct McpHandle {
     patch_path: PathBuf,
-    /// 会话级 dsh 插件文件（回合结束上报改动），与 patch 一起清理
-    plugin_path: PathBuf,
+    /// 会话级 dsh 插件文件（回合结束上报改动 / 知识库注入），与 patch 一起清理
+    plugin_paths: Vec<PathBuf>,
     cancel: CancellationToken,
 }
 
@@ -172,7 +191,8 @@ impl McpHandle {
 impl Drop for McpHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
-        for path in [&self.patch_path, &self.plugin_path] {
+        let paths = std::iter::once(&self.patch_path).chain(self.plugin_paths.iter());
+        for path in paths {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -211,7 +231,7 @@ pub(crate) fn start_session(
         .local_addr()
         .map_err(|e| format!("读取 MCP 服务端口失败: {}", e))?
         .port();
-    let (patch_path, plugin_path) = write_patch_file(port, &token, cwd)?;
+    let (patch_path, plugin_paths) = write_patch_file(port, &token, cwd)?;
 
     let cancel = CancellationToken::new();
     let server_app = app.clone();
@@ -248,6 +268,8 @@ pub(crate) fn start_session(
             // dsh 插件在 `agent/turn-stopping` 时调用：AI 改完代码、回合关闭前，
             // 由 Nexus 按改动文件重启 mode=3 服务。同一 Bearer token，只对本会话生效。
             .route("/ai/edited", axum::routing::post(ai_edited_handler))
+            // dsh 知识注入插件在每次组装提示时调用：返回当前绑定项目的知识目录摘要
+            .route("/ai/knowledge", axum::routing::post(ai_knowledge_handler))
             .with_state(ai_state)
             // Bearer 校验：端口在回环上，本机其它进程理论上可访问；token 每次会话随机，
             // 且只写进 dsh 的会话级 patch 文件。失败一律 401，不暴露任何服务信息。
@@ -288,7 +310,7 @@ pub(crate) fn start_session(
     );
     Ok(McpHandle {
         patch_path,
-        plugin_path,
+        plugin_paths,
         cancel,
     })
 }
@@ -297,7 +319,13 @@ pub(crate) fn start_session(
 ///
 /// 抽成纯函数便于单测；Cordis patch 的 `- insert:` 语法是硬要求，
 /// 少一层缩进/写错 entry 会让整个会话启动失败。
-fn build_patch_body(port: u16, token: &str, plugin_url: &str, cwd: &str) -> String {
+fn build_patch_body(
+    port: u16,
+    token: &str,
+    plugin_url: &str,
+    knowledge_url: &str,
+    cwd: &str,
+) -> String {
     let yaml = |s: &str| s.replace('\'', "''");
     format!(
         "# Nexus 生成（会话级 MCP 工具入口 + 回合结束重启钩子）：dsh 停止时自动删除，请勿手改。\n\
@@ -317,8 +345,14 @@ fn build_patch_body(port: u16, token: &str, plugin_url: &str, cwd: &str) -> Stri
          \x20     config:\n\
          \x20       url: http://127.0.0.1:{port}/ai/edited\n\
          \x20       token: '{token}'\n\
-         \x20       cwd: '{cwd}'\n",
+         \x20       cwd: '{cwd}'\n\
+         \x20   - id: nexus-project-knowledge\n\
+         \x20     name: '{knowledge_url}'\n\
+         \x20     config:\n\
+         \x20       url: http://127.0.0.1:{port}/ai/knowledge\n\
+         \x20       token: '{token}'\n",
         plugin_url = yaml(plugin_url),
+        knowledge_url = yaml(knowledge_url),
         cwd = yaml(cwd),
     )
 }
@@ -331,33 +365,45 @@ fn write_patch_file(
     port: u16,
     token: &str,
     cwd: Option<&str>,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let dir = crate::data_dir().join("ai");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建 MCP 配置目录失败（{}）: {}", dir.display(), e))?;
     let nonce = uuid::Uuid::new_v4().simple();
-    let plugin_path = dir.join(format!("nexus-ai-restart-{}-{}.js", std::process::id(), nonce));
-    let path = dir.join(format!("nexus-mcp-{}-{}.yml", std::process::id(), nonce));
+    let pid = std::process::id();
+    let restart_path = dir.join(format!("nexus-ai-restart-{pid}-{nonce}.js"));
+    let knowledge_path = dir.join(format!("nexus-knowledge-{pid}-{nonce}.js"));
+    let path = dir.join(format!("nexus-mcp-{pid}-{nonce}.yml"));
 
-    std::fs::write(&plugin_path, include_str!("scripts/nexus_ai_restart.js"))
-        .map_err(|e| format!("写入会话插件失败（{}）: {}", plugin_path.display(), e))?;
+    let write_plugin = |p: &PathBuf, source: &str| -> Result<(), String> {
+        std::fs::write(p, source)
+            .map_err(|e| format!("写入会话插件失败（{}）: {}", p.display(), e))
+    };
+    write_plugin(&restart_path, include_str!("scripts/nexus_ai_restart.js"))?;
+    if let Err(e) = write_plugin(&knowledge_path, include_str!("scripts/nexus_project_knowledge.js")) {
+        let _ = std::fs::remove_file(&restart_path);
+        return Err(e);
+    }
 
     // Windows 路径 → file URL。插件内容里没有 import，Cordis 用原生 ESM 直接加载。
-    let plugin_url = format!(
-        "file:///{}",
-        plugin_path.to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .replace(' ', "%20")
-    );
+    let to_file_url = |p: &PathBuf| {
+        format!(
+            "file:///{}",
+            p.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .replace(' ', "%20")
+        )
+    };
     let cwd = cwd.unwrap_or("").replace('\\', "/");
-    let body = build_patch_body(port, token, &plugin_url, &cwd);
+    let body = build_patch_body(port, token, &to_file_url(&restart_path), &to_file_url(&knowledge_path), &cwd);
     if let Err(e) = std::fs::write(&path, body) {
-        // patch 没写成，插件文件不能留下（否则下次启动清理前会多一个孤儿文件）
-        let _ = std::fs::remove_file(&plugin_path);
+        // patch 没写成，插件文件不能留下（否则下次启动清理前会多两个孤儿文件）
+        let _ = std::fs::remove_file(&restart_path);
+        let _ = std::fs::remove_file(&knowledge_path);
         return Err(format!("写入 MCP patch 文件失败（{}）: {}", path.display(), e));
     }
-    Ok((path, plugin_path))
+    Ok((path, vec![restart_path, knowledge_path]))
 }
 
 /// 清理上次进程遗留的 MCP patch 文件（内含一次性 Bearer token）。
@@ -376,6 +422,7 @@ pub(crate) fn cleanup_stale_patch_files() {
         let Some(rest) = name
             .strip_prefix("nexus-mcp-")
             .or_else(|| name.strip_prefix("nexus-ai-restart-"))
+            .or_else(|| name.strip_prefix("nexus-knowledge-"))
         else { continue };
         if !(name.ends_with(".yml") || name.ends_with(".js")) { continue; }
         let Some(pid) = rest.split('-').next().and_then(|s| s.parse::<u32>().ok()) else { continue };
@@ -763,9 +810,10 @@ fn required_service_cwd(provided: Option<&str>) -> Result<String, String> {
     match provided.map(str::trim).filter(|s| !s.is_empty()) {
         Some(c) => Ok(c.replace('\\', "/")),
         None => Err(
-            "cwd 必填：填该服务实际所在的目录（启动命令、构建产物、相对路径都以它为基准）。\
-             服务在 D:\\a\\b 就填 D:\\a\\b，不能用项目根/上级目录 D:\\a 代替；\
-             只有服务确实位于项目根时才填项目根。不确定时先查项目结构或问用户"
+            "cwd 必填：服务实际所在目录（服务根），以启动命令、相对路径与构建产物所依赖的\
+             最小自洽目录为准；父级有工作区/多模块配置或启动脚本表明应从上层启动时取上层；\
+             不能用项目根/上级目录顶替，也不要用缺少运行配置的子目录顶替。\
+             不确定时先查 README/启动脚本/构建配置或实际启动验证，最后问用户"
                 .into(),
         ),
     }
@@ -787,6 +835,30 @@ struct AppendAiRuleArgs {
     /// 触发这次优化的失败/返工场景；写入历史，不进规则正文
     #[serde(default)]
     trigger: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GetProjectKnowledgeArgs {
+    /// 按标题/内容包含匹配；省略 = 全部
+    #[serde(default)]
+    query: Option<String>,
+    /// 按类别过滤；省略 = 全部
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpsertProjectKnowledgeArgs {
+    kind: String,
+    title: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteProjectKnowledgeArgs {
+    id: String,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -998,13 +1070,13 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录（服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。用户保存后你仍要 start_service + wait_for_ready + 读日志验证运行；失败且涉及依赖时按依赖流程处理（先查重，外部依赖只报告，缺失且本机可管理的依赖先征得用户同意再添加，配好就绪检查并排在依赖方之前）。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录，判定规则（通用）：从启动命令引用的相对路径/脚本/模块反推必需目录；父级若有工作区/多模块配置（workspaces、多模块构建文件、go.work）或启动脚本/README 表明应从上层启动或构建，则取上层；最终取能让启动命令、相对路径与构建产物成立的**最小自洽目录**——不能用项目根/上级目录顶替，也不能用缺少运行所需配置的子目录顶替；不确定时先读 README/启动脚本/构建配置或实际启动验证一次，最后才问用户；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。用户保存后你仍要 start_service + wait_for_ready + 读日志验证运行；失败且涉及依赖时按依赖流程处理（先查重，外部依赖只报告，缺失且本机可管理的依赖先征得用户同意再添加，配好就绪检查并排在依赖方之前）。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "服务名称" },
                         "command": { "type": "string", "description": "启动命令（完整命令行）；只写启动，构建写进 build_command" },
-                        "cwd": { "type": "string", "description": "必填。该服务实际所在的目录（启动命令、构建产物、相对监听路径都以它为基准）：服务在 D:\\a\\b 就填 D:\\a\\b，不要用项目根或上级目录 D:\\a 代替（只有服务确实位于项目根时才填项目根）；必须是已存在的绝对路径" },
+                        "cwd": { "type": "string", "description": "必填。服务实际所在目录（服务根）的已存在绝对路径，判定：从启动命令引用的相对路径/脚本/模块反推必需目录；父级若有工作区/多模块配置或启动脚本/README 表明应从上层启动或构建，则取上层；最终取能让启动命令、相对路径与构建产物成立的最小自洽目录；不要用项目根/上级目录顶替，也不要用缺少运行配置的子目录顶替" },
                         "env_vars": {
                             "type": "string",
                             "description": "环境变量，dotenv 格式（每行 KEY=VALUE）；省略 = 不配置。不要把密钥回显到回复/日志"
@@ -1088,6 +1160,45 @@ impl NexusMcpServer {
                 "delete_service",
                 "删除当前项目中的某个服务（先停进程；只删 Nexus 记录，不删文件）。删除前会弹用户确认。只用于用户明确要求删除，或你为临时测试添加的服务在测试完成后清理；不要删除用户已有的非临时服务。",
                 service_arg_schema("要删除的服务 id 或名称"),
+            ),
+            Tool::new(
+                "get_project_knowledge",
+                "读取当前项目知识库（AI 跨会话积累的项目事实：依赖关系/启动方式/踩坑/约定，保存在 Nexus 数据库，随项目删除）。**开始处理项目任务前先调用一次**；写入前也用它查重。query 按标题/内容包含匹配，kind 按类别过滤。项目知识库的目录摘要会由 Nexus 自动注入每轮上下文，这里用于读取详情。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "可选：按标题/内容包含匹配" },
+                        "kind": { "type": "string", "description": "可选：dependency / startup / pitfall / convention / note" }
+                    },
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "upsert_project_knowledge",
+                "记录/更新一条项目知识（同一 kind+title 视为同一条事实，更新而不是重复追加）。写入要求：基于本项目的实际观察/验证，不写猜测；不重复可查的配置（命令/端口以 Nexus 数据库为准），只写推导结论与验证方法；不写密钥/凭据；标题一句话、内容简短。内容支持 Markdown（列表/代码块/链接等）。kind：dependency（依赖关系）、startup（启动顺序/方式）、pitfall（坑与处理）、convention（项目约定）、note（其它）。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "description": "dependency / startup / pitfall / convention / note" },
+                        "title": { "type": "string", "description": "一句话短标题（同 kind 内唯一，更新事实时复用原标题）" },
+                        "content": { "type": "string", "description": "简短结论与验证方法，支持 Markdown；不写密钥，不抄配置" }
+                    },
+                    "required": ["kind", "title", "content"],
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "delete_project_knowledge",
+                "删除一条项目知识（不可逆，必须传 confirm: true）。用户明确要求删除，或条目已错误/过时且被新条目取代时使用。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "知识条目 id（get_project_knowledge 返回）" },
+                        "confirm": { "type": "boolean", "description": "必须显式传 true" }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                })),
             ),
         ]
     }
@@ -2098,6 +2209,82 @@ impl NexusMcpServer {
             "note": "已追加；下一次启动 AI 会话生效",
         }))
     }
+
+    fn tool_get_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let project = self.require_project()?;
+        let args: GetProjectKnowledgeArgs = parse_args(args)?;
+        let state = self.app.state::<AppState>();
+        let kind = args
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        let entries: Vec<_> = crate::core::knowledge::list(&state.db, &project.id, args.query.as_deref())?
+            .into_iter()
+            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .collect();
+        let total = entries.len();
+        // 返回有界：AI 通常是按 query/kind 查；全量留给用户界面
+        const MAX_RETURN: usize = 10;
+        let items: Vec<Value> = entries
+            .iter()
+            .take(MAX_RETURN)
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "kind": e.kind,
+                    "title": e.title,
+                    "content": e.content,
+                    "updated_at": e.updated_at,
+                })
+            })
+            .collect();
+        let note = if total > MAX_RETURN {
+            format!("共 {total} 条，仅返回最近 {MAX_RETURN} 条；用 query/kind 缩小范围")
+        } else {
+            String::new()
+        };
+        Ok(json!({ "ok": true, "total": total, "items": items, "note": note }))
+    }
+
+    fn tool_upsert_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let project = self.require_project()?;
+        let args: UpsertProjectKnowledgeArgs = parse_args(args)?;
+        let state = self.app.state::<AppState>();
+        let entry = crate::core::knowledge::upsert(
+            &state.db,
+            &project.id,
+            &args.kind,
+            &args.title,
+            &args.content,
+            "ai",
+        )?;
+        Ok(json!({
+            "ok": true,
+            "id": entry.id,
+            "kind": entry.kind,
+            "title": entry.title,
+            "updated_at": entry.updated_at,
+            "note": "已写入项目知识库；同一事实请复用原 kind+title 更新，不要重复新增",
+        }))
+    }
+
+    fn tool_delete_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let project = self.require_project()?;
+        let args: DeleteProjectKnowledgeArgs = parse_args(args)?;
+        if !args.confirm {
+            return Err("删除项目知识不可逆，必须传 confirm: true（先向用户确认）".into());
+        }
+        let state = self.app.state::<AppState>();
+        let Some(entry) = crate::core::knowledge::find(&state.db, &args.id)? else {
+            return Err("知识条目不存在（可能已被删除）".into());
+        };
+        if entry.project_id != project.id {
+            return Err("知识条目不属于当前项目".into());
+        }
+        crate::core::knowledge::delete(&state.db, &args.id)?;
+        Ok(json!({ "ok": true, "deleted": args.id }))
+    }
 }
 
 impl ServerHandler for NexusMcpServer {
@@ -2158,7 +2345,11 @@ impl ServerHandler for NexusMcpServer {
                  服务属性选择：command 写启动命令；编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）\
                  把构建写进 build_command（重启时先停服务再构建、成功才启动；启动/开机启动/崩溃恢复都不构建），\
                  不要再把构建塞进 command 导致重复构建；开发服务器（npm run dev 等）不需要 build_command；\
-                 cwd 必须是服务实际所在目录（如服务在 D:\\a\\b 就填 D:\\a\\b，不能填项目根/上级目录 D:\\a）；\
+                 cwd 必须是服务实际所在目录，判定规则（通用）：\
+                 从启动命令引用的相对路径/脚本/模块（jar、启动脚本、--prefix、模块名）反推必需目录；\
+                 父级若有工作区/多模块配置（workspaces、多模块构建文件、go.work）或启动脚本/README 表明应从上层启动或构建，则取上层；\
+                 最终取能让启动命令、相对路径与构建产物成立的**最小自洽目录**——既不能用项目根/上级目录顶替，也不能用缺少运行所需配置的子目录顶替；\
+                 不确定时先读 README/启动脚本/构建配置或实际启动验证一次，最后才问用户；\
                  watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
                  watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
                  env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
@@ -2179,6 +2370,16 @@ impl ServerHandler for NexusMcpServer {
                  本轮发生失败/返工/被纠正、且判断该失败以后还会再出现时，用 append_ai_rule \
                  追加一行「遇到 X 就做 Y」（trigger 写触发场景）；不确定就只修当前问题。\
                  规则修改对新启动的会话生效；不要直接编辑 ~/.dsh/AGENTS.md（管理块会被覆盖）；不要把密钥写进规则。\
+                 项目知识库（项目级，随项目删除；每轮上下文已自动注入其目录摘要）：\
+                 开始处理项目任务前先 get_project_knowledge 读一次；写入前先查重（同一 kind+title 会更新而不是重复新增）。\
+                 只记录基于本项目实际观察/验证的事实（依赖关系、启动顺序、踩坑、项目约定）；不写猜测，\
+                 不重复可查的配置（命令/端口以 Nexus 数据库为准），不写密钥/凭据。\
+                 发现条目过时/错误用 upsert_project_knowledge 纠正；确需删除时用 delete_project_knowledge（confirm: true）。\
+                 写入位置判定（AI 规则与项目知识库不要混用）：\
+                 ① 换个项目/会话仍然成立的**做法或偏好**（遇到 X 就做 Y、用户习惯、通用教训）→ AI 规则（append_ai_rule）；\
+                 ② 只对这个项目成立的**事实**（服务依赖、启动顺序、项目约定、本项目踩过的坑）→ 项目知识库；\
+                 ③ 既像事实又跨项目的（如「本机 MySQL 在 3307」）：先问用户想记在哪，用户不指定时记为项目知识库（不污染全局）；\
+                 ④ 不确定、或只是本次临时结论 → 不写，先解决问题。\
                  run_tool_command 可能长时间运行；若超时，命令可能仍在后台跑，不要立即重跑，先查日志。",
             )
     }
@@ -2222,6 +2423,9 @@ impl ServerHandler for NexusMcpServer {
             "get_ai_rules" => self.tool_get_ai_rules(),
             "update_ai_rules" => self.tool_update_ai_rules(request.arguments).await,
             "append_ai_rule" => self.tool_append_ai_rule(request.arguments).await,
+            "get_project_knowledge" => self.tool_get_project_knowledge(request.arguments),
+            "upsert_project_knowledge" => self.tool_upsert_project_knowledge(request.arguments),
+            "delete_project_knowledge" => self.tool_delete_project_knowledge(request.arguments),
             _ => return Err(McpError::method_not_found::<CallToolRequestMethod>()),
         };
         log::info!(
@@ -2580,21 +2784,25 @@ mod tests {
         );
     }
 
-    /// dsh 会话 patch 必须同时包含 MCP 客户端和回合结束插件；少一个 entry 就等于
-    /// 阶段 2 没挂上（或整个会话起不来）。
+    /// dsh 会话 patch 必须同时包含 MCP 客户端、回合结束插件与知识库注入插件；
+    /// 少一个 entry 就等于对应能力没挂上（或整个会话起不来）。
     #[test]
-    fn patch_body_contains_mcp_and_turn_end_hook() {
+    fn patch_body_contains_mcp_turn_end_and_knowledge_hook() {
         let body = build_patch_body(
             12345,
             "tok",
             "file:///C:/tmp/nexus-ai-restart.js",
+            "file:///C:/tmp/nexus-knowledge.js",
             "C:/work/project",
         );
         assert!(body.contains("- id: mcp-nexus"), "{}", body);
         assert!(body.contains("- id: nexus-ai-restart"), "{}", body);
+        assert!(body.contains("- id: nexus-project-knowledge"), "{}", body);
         assert!(body.contains("url: http://127.0.0.1:12345/mcp"), "{}", body);
         assert!(body.contains("url: http://127.0.0.1:12345/ai/edited"), "{}", body);
+        assert!(body.contains("url: http://127.0.0.1:12345/ai/knowledge"), "{}", body);
         assert!(body.contains("name: 'file:///C:/tmp/nexus-ai-restart.js'"), "{}", body);
+        assert!(body.contains("name: 'file:///C:/tmp/nexus-knowledge.js'"), "{}", body);
         assert!(body.contains("cwd: 'C:/work/project'"), "{}", body);
     }
 

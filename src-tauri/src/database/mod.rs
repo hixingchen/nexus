@@ -137,7 +137,7 @@ impl Database {
 /// 历史教训：版本号不匹配曾触发删表重建——用户升级即清空全部项目/服务配置。
 /// 表结构变更一律走下方 MIGRATION_COLUMNS 增量 ALTER（幂等加列），
 /// 任何旧版本数据库都能原地升级，禁止再引入 DROP 任何用户表。
-const SCHEMA_VERSION: i32 = 16;
+const SCHEMA_VERSION: i32 = 17;
 
 /// 建表 + 迁移（`pub(crate)`：命令层的 SQL 路径测试要自己搭一个内存库，见 commands/service.rs 的 tests）
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -268,6 +268,21 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             source TEXT NOT NULL DEFAULT 'user',
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+        -- 项目知识库：AI 跨会话积累的**项目事实**（依赖关系、启动方式、踩坑、约定）。
+        -- 随项目删除级联（项目没了，知识不再有意义）；同 (kind, title) 唯一——
+        -- AI 用 upsert 更新事实而不是重复追加（重复条目会让注入摘要互相矛盾）。
+        CREATE TABLE IF NOT EXISTS project_knowledge (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL DEFAULT 'note',
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(project_id, kind, title)
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_knowledge_project ON project_knowledge(project_id);
         -- 服务按项目过滤是主查询路径（列表/运行状态/启动全部），缺索引时全表扫描
         CREATE INDEX IF NOT EXISTS idx_services_project_id ON services(project_id);
         -- 反向查询（某工具被哪些服务绑定）：删除工具前查引用、绑定列表展示都走此列

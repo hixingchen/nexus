@@ -5,6 +5,8 @@ pub mod autostart;
 pub mod boot;
 pub mod editor;
 pub mod fileops;
+/// 项目知识库（AI 跨会话积累的项目事实，界面可查看/编辑/删除）
+pub mod knowledge;
 pub mod layout;
 /// AI（MCP）高危操作的用户确认（界面弹窗 → 用户点「允许一次」才执行）
 pub mod mcp_confirm;

@@ -425,6 +425,11 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
       destroyWv(); // url/刷新键变化 → 先销毁再重建
     }
     if (createLockRef.current) return; // 上一次创建仍在途，等它完成（完成后会自查；键变了则由它补建）
+    // 弹窗打开期间**不创建**：子 WebView 创建即按槽位可见（随后才开始加载页面），
+    // 若创建落在弹窗期间，页面加载完成的那一瞬会先露出来、再被移屏——用户实测的
+    // "闪一下然后隐藏"。推迟到弹窗全部关闭后创建，弹窗期间面板保持加载态即可。
+    // （创建在途时弹窗才打开的窄窗口仍走下方"创建后立即移屏"兜底。）
+    if (anyModalOpen) return;
     const slot = slotRef.current;
     if (!slot) return;
     setWvError(null);
@@ -449,8 +454,8 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
         syncRef.current = sync;
         createdForRef.current = key;
         unlistenWinRef.current = unlistens;
-        // 弹窗打开期间创建的 WebView：创建后立即贴屏外（初始定位会瞬时可见，
-        // 创建完成即移走；弹窗期间的重建场景极少，可接受）
+        // 创建在途时弹窗才打开（上面已挡住"先开弹窗再创建"）：创建完成后立即移屏，
+        // 只保留 IPC 往返这一小段可见窗口
         if (modalPause) parkOffscreen(wv);
         setWvReady(true);
       } catch (e) {
@@ -466,9 +471,9 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
         if (want !== '' && want !== key) setCreateNonce(n => n + 1);
       }
     })();
-    // 依赖即触发源：只有"该不该有 WebView / 该载哪个内容键"变化才重跑
-    // （modalPause 移屏、宽度重贴由各自 effect 处理，不在此重建）
-  }, [panelOpen, showFrame, url, refreshNonce, createNonce]);
+    // 依赖即触发源：只有"该不该有 WebView / 该载哪个内容键 / 弹窗是否仍打开"变化才重跑
+    // （弹窗关闭后必须重跑一次，补上被推迟的创建；纯移屏/宽度重贴由各自 effect 处理）
+  }, [panelOpen, showFrame, url, refreshNonce, createNonce, anyModalOpen]);
 
   // 全局弹窗打开：子 WebView 移出屏幕——原生子 WebView 不受 DOM 遮罩（z-index）
   // 约束，不移走则弹窗打开期间 dsh 页面仍可点击操作。纯移动不销毁：会话进程与

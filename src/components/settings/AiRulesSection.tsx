@@ -40,7 +40,8 @@ export function AiRulesSection() {
   const [rules, setRules] = useState<AiRulesView | null>(null);
   const [draft, setDraft] = useState('');
   const [history, setHistory] = useState<AiRulesHistoryItem[]>([]);
-  const [mode, setMode] = useState<'edit' | 'preview'>('edit');
+  // 默认预览：规则是"读多改少"的内容，打开先看效果；要改时再切「编辑」
+  const [mode, setMode] = useState<'edit' | 'preview'>('preview');
   /** 编辑/预览共用同一高度：拖完后切模式不跳变（高度不落库，重开面板回默认） */
   const [contentHeight, setContentHeight] = useState(320);
   const [viewing, setViewing] = useState<HistoryView | null>(null);

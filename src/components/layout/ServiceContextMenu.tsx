@@ -247,6 +247,7 @@ export function ServiceContextMenu({
               icon={<svg width="10" height="10" viewBox="0 0 10 10" fill="none">
                 <polygon points="3,1 3,9 9,5" fill="currentColor" />
               </svg>}
+              // 单行截断保持菜单整齐；完整名称由 ContextMenuItem 的 title 兜底（hover 可见）
               label={cmd.name}
               truncate
               onClick={() => run(() => onRunCommand(cmd))}

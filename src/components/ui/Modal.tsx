@@ -17,13 +17,13 @@ interface ModalProps {
    */
   sidebar?: React.ReactNode;
   /**
-   * 面板形态的**固定高度**（只在给了 `sidebar` 时生效）。
+   * **固定高度**（面板形态与普通弹窗都生效）。
    *
-   * 为什么需要"固定"：面板内容随分类切换长短不一（「通用」三节、Node 版本一屏列表），
-   * 让高度跟着内容走的话，点一下分类整个弹窗就跳一次——连同标题栏和关闭按钮一起挪位，
-   * 用户的鼠标刚对准的按钮就跑了。固定高度之后内容区自己滚动，外框不动。
+   * 为什么需要"固定"：内容随操作切换长短不一（列表 ↔ 表单、分类切换），让高度跟着
+   * 内容走的话，弹窗会不停跳——连同标题栏和关闭按钮一起挪位，用户的鼠标刚对准的
+   * 按钮就跑了。固定高度之后内容区不参与撑开外框，由子组件自己布局/滚动。
    *
-   * 不传则退回"内容撑开、max-height 封顶"（适合内容长度稳定的面板）。
+   * 不传则退回"内容撑开、max-height 封顶"（适合内容长度稳定的弹窗）。
    * 建议值形如 `clamp(440px, calc(100vh - 120px), 700px)`：对内容固定，但对窗口自适应
    * ——写死像素会让它在小窗口（本项目 minHeight 600）里顶出屏幕。
    */
@@ -101,6 +101,8 @@ export function Modal({ open, title, onClose, children, width = '420px', sidebar
   if (!open) return null;
 
   const isPanel = sidebar != null;
+  const hasFixedHeight = height != null;
+  const flexShell = isPanel || hasFixedHeight;
 
   // 遮罩层级 z-[65]：必须高于编辑面板 z-[60]（否则抽屉浮在遮罩上仍可点击），低于右键菜单 z-[70]
   return (
@@ -129,14 +131,18 @@ export function Modal({ open, title, onClose, children, width = '420px', sidebar
         // tabIndex=-1：没有可聚焦控件时（纯提示弹窗）焦点仍有落点，
         // 否则 `:focus` 留在 body 上、Tab 会从页面开头重新开始
         tabIndex={-1}
-        className={`bg-nexus-surface border border-nexus-border rounded-lg shadow-2xl overflow-hidden focus:outline-none ${isPanel ? 'flex flex-col' : ''}`}
+        className={`bg-nexus-surface border border-nexus-border rounded-lg shadow-2xl overflow-hidden focus:outline-none ${flexShell ? 'flex flex-col' : ''}`}
         style={{
           width,
           maxWidth: 'calc(100vw - 40px)',
           // 面板形态要限高：Node 版本那一屏（已装列表 + 搜索 + 输出）会超过一屏高度，
           // 而 Modal 此前只有 maxWidth——高度顶出去时底部按钮就点不到了。
           // 给了 `height` 就用它（固定外框，内容自己滚），否则只封顶、高度仍由内容决定。
-          ...(isPanel ? { maxHeight: 'calc(100vh - 80px)', ...(height ? { height } : null) } : null),
+          ...(isPanel
+            ? { maxHeight: 'calc(100vh - 80px)', ...(height ? { height } : null) }
+            : hasFixedHeight
+              ? { height, maxHeight: 'calc(100vh - 80px)' }
+              : null),
         }}
       >
         <div className="flex items-center justify-between px-4 h-[36px] border-b border-nexus-border bg-nexus-bg/30 flex-shrink-0">
@@ -164,6 +170,12 @@ export function Modal({ open, title, onClose, children, width = '420px', sidebar
             <div className="flex-1 min-w-0 overflow-y-auto p-4">
               {children}
             </div>
+          </div>
+        ) : hasFixedHeight ? (
+          /* 固定高度 + 普通弹窗：内容区不参与撑高外框，由子组件自己排版与滚动
+             （overflow-hidden + 子级 flex 列，滚动交给列表/正文容器） */
+          <div className="flex-1 min-h-0 overflow-hidden p-4">
+            {children}
           </div>
         ) : (
           <div className="p-4">

@@ -197,6 +197,8 @@ export function ContextMenuItem({ label, icon, iconBox, tone = 'accent', truncat
   return (
     <button
       role="menuitem"
+      // 完整文本放 title：截断的条目（长文件名/工具名）hover 也能看到全文
+      title={label}
       className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md ${t.hover} transition-colors${group} text-left${disabledCls}`}
       disabled={disabled}
       onClick={onClick}
@@ -204,7 +206,9 @@ export function ContextMenuItem({ label, icon, iconBox, tone = 'accent', truncat
       {icon && (iconBox
         ? <div className={`${ICON_BOX} ${t.box}`}>{withIconClass(icon, t.icon, false)}</div>
         : withIconClass(icon, t.icon, true))}
-      <span className={`text-[12px] ${t.label}${truncate ? ' truncate' : ''}`}>{label}</span>
+      {/* 不截断的条目允许换行：工具命令名可能很长，菜单宽度固定 180px，
+          换行完整显示比省略号更可用（菜单高度会随内容增加，浮层可滚动） */}
+      <span className={`text-[12px] ${t.label}${truncate ? ' truncate' : ' min-w-0 flex-1 break-words'}`}>{label}</span>
     </button>
   );
 }

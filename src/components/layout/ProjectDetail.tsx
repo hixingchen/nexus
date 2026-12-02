@@ -47,6 +47,7 @@ import { failureLabel, portConflictSummary } from '../../utils/serviceFailure';
 import { openInExplorer, openTerminal, pickOpenFile, pickSaveFile } from '../../services/system';
 import { useToolStore } from '../../stores/toolStore';
 import { useLogStore } from '../../stores/logStore';
+import { ProjectKnowledgeModal } from './ProjectKnowledgeModal';
 import { useServiceActions } from '../../hooks/useServiceActions';
 import { LAYOUT_KEYS, saveLayout, useLayoutStore } from '../../stores/layoutStore';
 import { useRunToolCommand } from '../../hooks/useToolCommandRunner';
@@ -97,6 +98,8 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
   // 只订阅这个布尔：`fileContent` 由 MarkdownPreview 自己订阅（见该组件说明）。
   // 判据走 store 的选择器（按标签各记 + 默认预览），**不要在这里另算一遍**——见它的说明
   const mdPreviewOnThisTab = useEditorStore(selectMdPreviewOnActiveTab);
+  /** 项目知识库管理面板（查看/纠正 AI 积累的项目事实） */
+  const [knowledgeOpen, setKnowledgeOpen] = useState(false);
 
   /**
    * 主区当前分支的标识（日志 / 文件标签 / 空态）：分支宿主的 `key` 由它派生。
@@ -595,6 +598,7 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
         servicesLoading={servicesLoading}
         collapsed={servicePanelCollapsed}
         onToggle={() => { onToggleServicePanel(); setEditingService(null); setEditingTemplate(null); }}
+        onOpenKnowledge={() => setKnowledgeOpen(true)}
         splitPanel={{
           bottom: <TemplateSection
             templates={templates}
@@ -633,6 +637,14 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
         handleReorderServices={handleReorderServices}
         loading={loading}
         load={load}
+      />
+
+      {/* 项目知识库：AI 跨会话积累的项目事实；用户在这里查看/纠正/删除 */}
+      <ProjectKnowledgeModal
+        open={knowledgeOpen}
+        projectId={projectId}
+        projectName={project?.name ?? ''}
+        onClose={() => setKnowledgeOpen(false)}
       />
 
       {/* Modals（"添加服务"不再是弹窗：改用右侧 ServiceEditPanel，与编辑服务、
@@ -723,13 +735,15 @@ interface ServicePanelProps {
   handleReorderServices: (orderedIds: string[]) => void;
   loading: Record<string, boolean>;
   load: () => void;
+  /** 打开项目知识库面板（查看/纠正 AI 积累的项目事实） */
+  onOpenKnowledge: () => void;
 }
 
 function ServicePanel({
   services, servicesLoading, collapsed, onToggle, splitPanel, editingService, onEditService,
   isServiceRunning, failedInfoOf, followedLogOf, runningInfoOf, setDeleteSvcTarget,
   onCreateService, handleStartAll, handleStopAll, handleViewLog,
-  handleRunToolCommand, handleReorderServices, loading, load,
+  handleRunToolCommand, handleReorderServices, loading, load, onOpenKnowledge,
 }: ServicePanelProps) {
   return (
     <div className={`absolute right-0 top-0 bottom-0 z-10 flex flex-col flex-shrink-0 overflow-hidden bg-nexus-surface border-l border-nexus-border ${
@@ -750,6 +764,7 @@ function ServicePanel({
           onViewLog={handleViewLog}
           onRunToolCommand={handleRunToolCommand}
           load={load}
+          onOpenKnowledge={onOpenKnowledge}
         />
       )}
       {/* 展开内容：**收起时整块不挂载**（PERF-37）。
@@ -787,6 +802,7 @@ function ServicePanel({
             loading={loading}
             load={load}
             onToggle={onToggle}
+            onOpenKnowledge={onOpenKnowledge}
           />
         </div>
       )}
@@ -796,6 +812,7 @@ function ServicePanel({
 
 function CollapsedView({
   services, isServiceRunning, failedInfoOf, followedLogOf, onToggle, onViewLog, onRunToolCommand, load,
+  onOpenKnowledge,
 }: {
   services: Service[];
   isServiceRunning: (svc: Service) => boolean;
@@ -809,6 +826,8 @@ function CollapsedView({
   onRunToolCommand: (serviceId: string, commandId: string, commandName: string) => void;
   /** 动作完成后刷新服务列表（与展开态同一个 load：它写的是共享的 svcCacheStore） */
   load: () => void;
+  /** 打开项目知识库面板（收起态也要有入口，与展开态头部一致） */
+  onOpenKnowledge: () => void;
 }) {
   // 图标亮 = 本项目的 AI 会话活跃（判据见 selectAiRunningHere）；
   // 选中底色只表示「面板展开」：面板收起时会话照跑，此时只亮不选中（同满足两态会像被按下的开关）
@@ -858,6 +877,17 @@ function CollapsedView({
           {dshUpdateVersion && (
             <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-nexus-warning" aria-hidden />
           )}
+        </button>
+        {/* 项目知识库：收起态也保留入口（与展开态服务区头部的按钮同一个面板） */}
+        <button
+          className="w-6 h-6 flex items-center justify-center rounded-md text-nexus-muted hover:text-nexus-text hover:bg-nexus-hover/40 transition-colors"
+          title="项目知识库（AI 积累的项目事实，可查看/纠正）"
+          onClick={onOpenKnowledge}
+        >
+          <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M7 3.5C5.5 2.5 3.2 2.3 1.5 3.1V11c1.7-.8 4-.6 5.5.4 1.5-1 3.8-1.2 5.5-.4V3.1C10.8 2.3 8.5 2.5 7 3.5z" />
+            <path d="M7 3.5V11.4" />
+          </svg>
         </button>
       </div>
 
@@ -978,6 +1008,7 @@ interface ExpandedViewProps {
   loading: Record<string, boolean>;
   load: () => void;
   onToggle: () => void;
+  onOpenKnowledge: () => void;
 }
 
 function ExpandedView({
@@ -985,7 +1016,7 @@ function ExpandedView({
   followedLogOf, runningInfoOf, setDeleteSvcTarget, onCreateService,
   handleStartAll, handleStopAll, handleViewLog, handleRunToolCommand,
   handleReorderServices,
-  loading, load, onToggle,
+  loading, load, onToggle, onOpenKnowledge,
 }: ExpandedViewProps) {
   return (
     <ResizablePanel
@@ -1010,6 +1041,7 @@ function ExpandedView({
           loading={loading}
           load={load}
           onToggle={onToggle}
+          onOpenKnowledge={onOpenKnowledge}
         />
       }
       right={splitPanel.bottom}
@@ -1046,6 +1078,8 @@ interface ServiceSectionProps {
   loading: Record<string, boolean>;
   load: () => void;
   onToggle: () => void;
+  /** 打开项目知识库面板（查看/纠正 AI 积累的项目事实） */
+  onOpenKnowledge: () => void;
 }
 
 function ServiceSection({
@@ -1053,7 +1087,7 @@ function ServiceSection({
   isServiceRunning, failedInfoOf, followedLogOf, runningInfoOf,
   setDeleteSvcTarget, onCreateService,
   handleStartAll, handleStopAll, handleViewLog, handleRunToolCommand,
-  handleReorderServices, loading, load, onToggle,
+  handleReorderServices, loading, load, onToggle, onOpenKnowledge,
 }: ServiceSectionProps) {
   // 图标亮 = 本项目的 AI 会话活跃（进程归属判别见 CollapsedView 说明）；
   // 选中底色只在面板展开时给，收起时会话照跑但只亮不选中
@@ -1106,6 +1140,17 @@ function ServiceSection({
             {dshUpdateVersion && (
               <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-nexus-warning" aria-hidden />
             )}
+          </button>
+          <button
+            className="p-1.5 text-nexus-muted hover:text-nexus-text rounded-md hover:bg-nexus-hover/50 flex-shrink-0"
+            title="项目知识库（AI 积累的项目事实，可查看/纠正）"
+            onClick={onOpenKnowledge}
+          >
+            {/* 打开的书：比书签更直接表达"知识/笔记" */}
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M7 3.5C5.5 2.5 3.2 2.3 1.5 3.1V11c1.7-.8 4-.6 5.5.4 1.5-1 3.8-1.2 5.5-.4V3.1C10.8 2.3 8.5 2.5 7 3.5z" />
+              <path d="M7 3.5V11.4" />
+            </svg>
           </button>
           <button
             className="p-1.5 text-nexus-muted hover:text-nexus-text rounded-md hover:bg-nexus-hover/50 flex-shrink-0"

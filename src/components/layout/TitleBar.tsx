@@ -3,7 +3,6 @@ import { open as openUrl } from '@tauri-apps/plugin-shell';
 import { reportError } from '../../utils/error';
 import { notify } from '../../utils/notify';
 import { compareVersions } from '../../utils/version';
-import { nodeApi } from '../../services/service';
 import { getAppVersion } from '../../services/system';
 import { LATEST_RELEASE_API, NEW_ISSUE_URL, REPO_URL } from '../../utils/links';
 import { SECTIONS, type SettingsSection } from '../settings/sections';
@@ -61,8 +60,8 @@ export function TitleBar({ projectName }: TitleBarProps) {
   /**
    * 设置面板的开关与**初始分类**。
    *
-   * 分类跟着"从哪进来的"走：菜单进来是所点的那一栏，标题栏右侧的 Node 按钮进来是「Node 版本」。
-   * 两个入口打开的是**同一个面板**（不是两套界面渲染同一份状态）。
+   * 分类跟着"从哪进来的"走：菜单进来是所点的那一栏。所有入口打开的是**同一个面板**
+   * （不是两套界面渲染同一份状态）。
    */
   const [settings, setSettings] = useState<{ open: boolean; section: SettingsSection }>({
     open: false,
@@ -70,11 +69,6 @@ export function TitleBar({ projectName }: TitleBarProps) {
   });
   /** 帮助菜单里的弹窗（同时只会有一个） */
   const [helpDialog, setHelpDialog] = useState<HelpDialog | null>(null);
-  /**
-   * 面板里切换过 Node 版本就 +1，让标题栏按钮上那个版本号跟着变
-   * （此刻面板还开着，不能等它关闭再刷）。
-   */
-  const [nodeRefreshSeq, setNodeRefreshSeq] = useState(0);
 
   /** 两个菜单共同的容器：点它以外的地方（含点另一个菜单之外的窗口区域）一律收起 */
   const menusRef = useRef<HTMLDivElement>(null);
@@ -198,11 +192,9 @@ export function TitleBar({ projectName }: TitleBarProps) {
         </span>
       </div>
 
-      {/* ── 右侧：工具 ｜ 窗口控制 ──
-           竖线画在这里才有实义：左边是应用自己的功能，右边是系统的窗口按钮。
-           （之前它画在「Nexus」和「Node」之间，隔开的是两件同类的东西，等于没分组） */}
-      <NodeVersionButton onOpen={() => openSettings('node')} refreshSeq={nodeRefreshSeq} />
-      <div className="w-px h-[14px] bg-nexus-border flex-shrink-0 mx-1.5" />
+      {/* ── 右侧：窗口控制 ──
+           Node 版本入口只在「设置 > Node 版本」（设置菜单的常用分类里也可直达），
+           标题栏不再显示版本号、也不占右侧空间 */}
 
       {/* ── 窗口控制 ── */}
       <div className="flex h-full">
@@ -237,7 +229,6 @@ export function TitleBar({ projectName }: TitleBarProps) {
           open
           initialSection={settings.section}
           onClose={() => setSettings(s => ({ ...s, open: false }))}
-          onNodeChanged={() => setNodeRefreshSeq(s => s + 1)}
         />
       </Suspense>
     )}
@@ -417,56 +408,3 @@ function CheckUpdateItem({ onDone }: { onDone: () => void }) {
   );
 }
 
-/**
- * 标题栏右侧的 Node 版本入口（在窗口按钮左边，与它们之间隔一条竖线）。
- *
- * **它与「设置 > Node 版本」是同一个面板的两个入口**，不是两套界面：
- * - 按钮留着，是因为这里能**一眼看到当前版本**（`Node v22.22.1`），而且常见操作
- *   （切版本）只要一次点击——把入口整个搬进菜单，这两件事都要多一步；
- * - 设置里也有它，是因为"Node 版本"在用户心里就是一个设置项，找它的第一反应是去设置里翻。
- * 两边指同一个 `SettingsModal`（只是初始分类不同），所以不存在"两处状态要对齐"的问题。
- *
- * 为什么在这里而不是左上角：左上角是"这个应用能干什么"（菜单），工具排右边是 Windows 上的
- * 通例（Chrome 的扩展图标、VS Code 的布局按钮都在这个位置），
- * 也让左列宽度固定下来——否则项目名会随这里的版本号长短左右漂。
- *
- * 样式上做成圆角小控件（而不是像窗口按钮那样通栏高亮）：它和左上角的菜单是同一层级的
- * 东西，只因为"菜单在左、工具在右"才分居两端；跟系统的三个窗口按钮不是一类。
- */
-function NodeVersionButton({ onOpen, refreshSeq }: {
-  onOpen: () => void;
-  /**
-   * 外部要求刷新的信号（面板里切换过版本时 +1）。
-   *
-   * 为什么不是"面板关闭时再读一次"就够：用户切完之后面板**还开着**（很可能继续看列表），
-   * 而按钮上那个版本号这时就已经是旧的了——用户报过"点了设为当前界面状态没变化"。
-   */
-  refreshSeq: number;
-}) {
-  /** 当前版本（空 = 没装 nvm 或没设置）；直接写在按钮上，省一次点击 */
-  const [version, setVersion] = useState('');
-
-  // 读本地 settings.txt + 软链，毫秒级、不起进程。不轮询：它只在用户自己动手时才变
-  const refresh = useCallback(async () => {
-    try {
-      const rt = await nodeApi.getRuntime();
-      setVersion(rt.available ? rt.current : '');
-    } catch {
-      setVersion('');   // 读不到就不显示版本号，按钮本身照常可用
-    }
-  }, []);
-
-  useEffect(() => { void refresh(); }, [refresh, refreshSeq]);
-
-  return (
-    <button
-      className="h-[22px] px-2 rounded flex items-center flex-shrink-0 text-[12.5px] text-nexus-text-muted hover:text-nexus-text hover:bg-nexus-hover transition-colors"
-      title={version ? `${version} · 点击管理 Node 版本` : '管理 Node 版本'}
-      onClick={(e) => { e.stopPropagation(); onOpen(); }}
-    >
-      {/* 不用图标：一个六边形说明不了"这是 Node"（那是只有熟悉的人认得的形状），
-          而"Node"三个字母谁都看得懂——工具入口先要说清自己是什么 */}
-      Node{version ? ` ${version}` : ''}
-    </button>
-  );
-}

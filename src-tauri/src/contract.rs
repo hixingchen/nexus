@@ -12,6 +12,7 @@
 use crate::commands::ai::{AiMcpStatus, AiRuntimeStatus, AiStatus, DshVersionInfo};
 use crate::commands::ai_rules::{AiRulesHistoryDetail, AiRulesHistoryItem, AiRulesView};
 use crate::core::ai::DshProbe;
+use crate::core::knowledge::{ExportedKnowledge, KnowledgeImportResult, ProjectKnowledge};
 use crate::mcp::ServiceDraftPayload;
 use crate::mcp_commands::NexusDataChanged;
 use crate::core::runtime::{
@@ -157,6 +158,55 @@ fn test_response_dtos_are_snake_case() {
     assert_eq!(
         keys_of(&rules_history_detail),
         sorted(&["id", "reason", "source", "created_at", "content"])
+    );
+
+    // 项目知识库：界面列表/编辑用的条目，字段与数据库列一致（snake_case）
+    let knowledge = ProjectKnowledge {
+        id: "k1".into(),
+        project_id: "p1".into(),
+        kind: "dependency".into(),
+        title: "t".into(),
+        content: "c".into(),
+        source: "ai".into(),
+        created_at: "t".into(),
+        updated_at: "t".into(),
+    };
+    assert_eq!(
+        keys_of(&knowledge),
+        sorted(&[
+            "id",
+            "project_id",
+            "kind",
+            "title",
+            "content",
+            "source",
+            "created_at",
+            "updated_at"
+        ])
+    );
+    // 知识库导入结果（新增/更新/跳过计数 + 失败原因）
+    let import_result = KnowledgeImportResult {
+        inserted: 1,
+        updated: 2,
+        skipped: 0,
+        errors: vec![],
+    };
+    assert_eq!(
+        keys_of(&import_result),
+        sorted(&["inserted", "updated", "skipped", "errors"])
+    );
+    // 导出压缩包内的 JSON 条目格式（不经 IPC，字段名保持 snake_case 便于人读）
+    let exported = ExportedKnowledge {
+        kind: "note".into(),
+        title: "t".into(),
+        content: "c".into(),
+        source: "ai".into(),
+        created_at: "t".into(),
+        updated_at: "t".into(),
+    };
+    assert_eq!(
+        keys_of(&exported),
+        sorted(&["kind", "title", "content", "source", "created_at", "updated_at"])
     );
 
     // AI 预填「添加服务」面板（`mcp-open-service-draft` 事件载荷）
@@ -1017,6 +1067,14 @@ const COVERED_RESPONSE: &[&str] = &[
         "ImportTemplatesResult", "UpdateServiceResult", "OpenToolUsage",
         // AI 规则（设置 > AI 规则）：invoke 返回值 + 历史列表项/历史全文
         "AiRulesView", "AiRulesHistoryItem", "AiRulesHistoryDetail",
+        // 项目知识库：list/upsert 的 invoke 返回值（随项目删除；AI 与界面共用字段）
+        "ProjectKnowledge",
+        // 项目知识库导入结果（insert/update/skip 计数出前端）
+        "KnowledgeImportResult",
+        // 豁免：`ExportedKnowledge` 是**导出压缩包内的 JSON 文件格式**（knowledge.json），
+        // 只在导出/导入命令内部读写磁盘，不经 IPC 出前端；同时 derive Deserialize
+        // （导入时读取），请求侧守卫也看得见它——两处登记
+        "ExportedKnowledge",
         "NodeRuntimeStatus", "NodeVersionInfo", "NodeVersionIndex",
         "NvmCommandResult", "NvmInstallResult",
         // 开机启动的命令结果/状态（IPC 载荷）
@@ -1092,6 +1150,10 @@ fn test_every_deserializable_struct_is_covered() {
         // AI 规则相关的 MCP 工具参数（在 mcp.rs 内反序列化，不经 Tauri IPC；
         // 字段名由工具 schema 定义）
         "UpdateAiRulesArgs", "AppendAiRuleArgs",
+        // 项目知识库的 MCP 工具参数（同样在 mcp.rs 内反序列化，不经 Tauri IPC）
+        "GetProjectKnowledgeArgs", "UpsertProjectKnowledgeArgs", "DeleteProjectKnowledgeArgs",
+        // 豁免：`ExportedKnowledge` 是压缩包内的 JSON 文件格式（见 COVERED_RESPONSE 的说明）
+        "ExportedKnowledge",
     ];
 
     let found = scan_ipc_structs();

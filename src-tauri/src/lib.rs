@@ -487,6 +487,11 @@ pub fn run() {
             commands::ai_rules::list_ai_rules_history,
             commands::ai_rules::get_ai_rules_history_item,
             commands::ai_rules::restore_ai_rules,
+            commands::knowledge::list_project_knowledge,
+            commands::knowledge::upsert_project_knowledge,
+            commands::knowledge::delete_project_knowledge,
+            commands::knowledge::export_project_knowledge,
+            commands::knowledge::import_project_knowledge,
             // AI（MCP）高危操作的界面确认：返回用户是否允许（见 commands/mcp_confirm.rs）
             commands::mcp_confirm::mcp_confirm_response,
             commands::notify::notify_system,
