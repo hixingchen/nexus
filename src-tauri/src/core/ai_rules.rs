@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_markers_and_oversize() {
-        assert!(validate_rules(&format!("{BEGIN_MARKER}")).is_err());
+        assert!(validate_rules(BEGIN_MARKER).is_err());
         assert!(validate_rules(&"a".repeat(MAX_RULES_BYTES + 1)).is_err());
         assert!(validate_rules("正常规则").is_ok());
     }
