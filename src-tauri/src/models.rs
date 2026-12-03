@@ -84,6 +84,11 @@ pub struct Service {
     pub boot_credential_mode: String,
     /// 本地服务的就绪检查 JSON（空串 = 进程存活即就绪；与 boot_check 同形状）
     pub health_check: String,
+    /// 本地就绪检查未通过时是否阻塞「全部启动」的后续服务（默认阻断）。
+    ///
+    /// 关闭后检查仍用于运行态 ready/unready 判定与自动重启探测，只是批量启动
+    /// 不再等它就绪——前后端这类互不依赖的服务可以并行拉起。
+    pub health_required: bool,
     /// 稳定运行后崩溃是否自动重启（默认开）。
     ///
     /// 本地服务由后端监督器执行，开机启动服务由 runner 执行；两者共用这一项。

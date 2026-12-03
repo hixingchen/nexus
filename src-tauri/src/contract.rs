@@ -529,6 +529,7 @@ fn test_response_dtos_are_snake_case() {
         boot_required: false,
         boot_credential_mode: "s4u".into(),
         health_check: String::new(),
+        health_required: true,
         crash_restart: true,
     };
     assert_eq!(
@@ -538,7 +539,7 @@ fn test_response_dtos_are_snake_case() {
             "watch_exclude", "env_vars", "restart_mode", "enabled", "show_file_tree",
             "open_enabled", "open_port", "sort_index", "tool_commands", "build_command",
             "build_timeout_secs", "boot_enabled", "boot_order", "boot_check", "boot_required",
-            "boot_credential_mode", "health_check", "crash_restart",
+            "boot_credential_mode", "health_check", "health_required", "crash_restart",
         ])
     );
 
@@ -714,6 +715,9 @@ fn test_response_dtos_are_snake_case() {
     // 删除结果：删除成功但停止进程失败时必须能把原因带回前端
     let del = DeleteResult { stop_warnings: vec![] };
     assert_eq!(keys_of(&del), sorted(&["stop_warnings"]));
+    // 「全部启动」结果：cancelled 决定调用方是否还要开项目级文件监听
+    let spr = crate::commands::process::StartProjectResult { errors: vec![], cancelled: false };
+    assert_eq!(keys_of(&spr), sorted(&["errors", "cancelled"]));
 
     // 开机启动器状态（设置 > 服务开机启动）
     let boot = BootRunnerStatus {
@@ -1064,7 +1068,7 @@ const COVERED_RESPONSE: &[&str] = &[
         "Project", "ToolCommand", "OpenTool", "ServiceOpenToolBinding",
         "DetectedToolsResult",
         "Service", "ServiceTemplate", "ProjectDetail",
-        "ImportTemplatesResult", "UpdateServiceResult", "OpenToolUsage",
+        "ImportTemplatesResult", "UpdateServiceResult", "StartProjectResult", "OpenToolUsage",
         // AI 规则（设置 > AI 规则）：invoke 返回值 + 历史列表项/历史全文
         "AiRulesView", "AiRulesHistoryItem", "AiRulesHistoryDetail",
         // 项目知识库：list/upsert 的 invoke 返回值（随项目删除；AI 与界面共用字段）

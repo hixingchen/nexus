@@ -20,8 +20,10 @@ interface Props {
   expanding: boolean;
   services: Service[];
   isRunning: boolean;
-  /** 本项目正在启停（按钮禁用并显示 spinner） */
+  /** 本项目有动作在飞（启动按钮禁用并显示 spinner） */
   acting: boolean;
+  /** 本项目正在停止：仅禁用停止按钮；启动进行中时停止仍可点（=取消排队中的启动） */
+  stopping: boolean;
   expandedSvc: Set<string>;
   onSelect: () => void;
   /**
@@ -75,7 +77,7 @@ const NEW_FOLDER_ICON = (
 );
 
 export function ProjectListItem({
-  project, selected, isExpanded, expanding, services, isRunning, acting, expandedSvc,
+  project, selected, isExpanded, expanding, services, isRunning, acting, stopping, expandedSvc,
   onSelect, onToggleExpand, onContextMenu, onStart, onStop, onTogglePin, onToggleSvcExpand,
 }: Props) {
   // useMemo（PERF-38）：本组件没有 memo，而父级的每次 running / svcCache / 搜索输入变化
@@ -222,9 +224,10 @@ export function ProjectListItem({
           {isRunning ? (
             <button
               className="flex-shrink-0 w-[22px] h-[22px] flex items-center justify-center rounded bg-nexus-error/15 text-nexus-error hover:bg-nexus-error/25 active:bg-nexus-error/30 disabled:opacity-30 transition-colors"
-              disabled={acting}
+              // 启动进行中也保持可点：点停止会取消本轮批量启动（不再拉起排队的服务）
+              disabled={stopping}
               onClick={onStop}
-              title="停止"
+              title="停止（进行中的批量启动会一起取消）"
             >
               <svg width="14" height="14" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
             </button>

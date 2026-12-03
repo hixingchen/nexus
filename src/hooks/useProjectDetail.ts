@@ -287,26 +287,27 @@ export function useProjectDetail(projectId: string) {
 
   const handleStartAll = useCallback(async () => {
     if (!detail) return;
-    setLoading(p => ({ ...p, __all__: true }));
+    setLoading(p => ({ ...p, __startAll__: true }));
     // 共享动作层（与项目列表的「启动」是同一实现，见 stores/serviceActions.ts）
     try {
-      const errors = await startProjectServices(detail.project.id);
-      if (errors.length > 0) {
+      const { errors, cancelled } = await startProjectServices(detail.project.id);
+      // 被「全部停止」中断：后面的服务没有启动，停止按钮那边已有结果，不再报启动失败
+      if (!cancelled && errors.length > 0) {
         showNotification({ variant: 'error', title: '部分服务启动失败', description: errors.join(', ') });
       }
       await load(false); // 动作层已 refresh，避免 get_running 连跑两遍
     } catch (e: unknown) {
       reportError('启动服务失败', e);
     }
-    setLoading(p => ({ ...p, __all__: false }));
+    setLoading(p => ({ ...p, __startAll__: false }));
   }, [detail, load]);
 
   const handleStopAll = useCallback(async () => {
     if (!detail) return;
-    // 与「全部启动」对称（UX-15）：停止是**串行收尸**（每个服务最长等数秒），
-    // 期间按钮外观此前毫无变化，用户会以为没点上而连点——连点就是一次又一次串行停止。
-    // 同一份 `loading.__all__` 既禁用按钮也用来显示"停止中…"。
-    setLoading(p => ({ ...p, __all__: true }));
+    // 停止有独立的忙碌态（与启动分开）：「全部启动」在等待就绪期间可能持续数分钟，
+    // 停止按钮必须保持可点——点下去后端会取消本轮批量启动，不再拉起后面排队的服务。
+    // 停止本身是串行收尸（每服务最长数秒），期间显示"停止中…"并禁用，防连点。
+    setLoading(p => ({ ...p, __stopAll__: true }));
     try {
       // 停止逻辑（含项目级监听与日志清理）统一在动作层；服务清单取自单一来源（缓存）
       const errors = await stopProjectServices(detail.project.id, cachedServices);
@@ -317,7 +318,7 @@ export function useProjectDetail(projectId: string) {
     } catch (e: unknown) {
       reportError('停止服务失败', e);
     }
-    setLoading(p => ({ ...p, __all__: false }));
+    setLoading(p => ({ ...p, __stopAll__: false }));
   }, [detail, cachedServices, load]);
 
   const handleDeleteService = useCallback(async () => {

@@ -201,6 +201,10 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
   const [healthCheckValue, setHealthCheckValue] = useState(
     initialDraft?.healthCheckValue ?? originalHealth.value,
   );
+  /** 未就绪时是否阻断「全部启动」的后续服务；缺省 = 阻断（开关上线前的行为） */
+  const [healthRequired, setHealthRequired] = useState(
+    initialDraft?.healthRequired ?? service.health_required ?? true,
+  );
   /** 就绪检查是低频设置：默认折叠，标题行只显示当前检查方式 */
   const [healthExpanded, setHealthExpanded] = useState(false);
 
@@ -274,7 +278,8 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
     || bootCredentialMode !== (service.boot_credential_mode ?? 's4u')
     || bootCheckKind !== originalBoot.kind
     || bootCheckValue !== originalBoot.value
-    || (mode === 'service' && (healthCheckKind !== originalHealth.kind || healthCheckValue !== originalHealth.value))
+    || (mode === 'service' && (healthCheckKind !== originalHealth.kind || healthCheckValue !== originalHealth.value
+      || healthRequired !== (service.health_required ?? true)))
     || (mode === 'template' && tplToolId !== (service.open_tool_id ?? ''))
     || JSON.stringify(toolCommands) !== originalToolCommands;
 
@@ -286,13 +291,13 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
       restartMode, enabled, showFileTree, crashRestart, openEnabled, openPort: openPortNum,
       toolCommands, buildCommand, buildTimeoutSecs: buildTimeoutNum, tplToolId,
       bootEnabled, bootOrder, bootCheckKind, bootCheckValue, bootRequired, bootCredentialMode,
-      healthCheckKind, healthCheckValue,
+      healthCheckKind, healthCheckValue, healthRequired,
     } : null);
   }, [draftKey, formDirty, name, command, cwd, watchPaths, watchInclude, watchExclude, envVars,
       restartMode, enabled, showFileTree, crashRestart, openEnabled, openPortNum, toolCommands,
       buildCommand, buildTimeoutNum, tplToolId,
       bootEnabled, bootOrder, bootCheckKind, bootCheckValue, bootRequired, bootCredentialMode,
-      healthCheckKind, healthCheckValue]);
+      healthCheckKind, healthCheckValue, healthRequired]);
 
   /** 放弃未保存修改：回到已持久化的配置，并清掉草稿 */
   const handleDiscard = () => {
@@ -321,6 +326,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
     setBootCredentialMode(service.boot_credential_mode ?? 's4u');
     setHealthCheckKind(originalHealth.kind);
     setHealthCheckValue(originalHealth.value);
+    setHealthRequired(service.health_required ?? true);
     setTplToolId(service.open_tool_id ?? '');
     setToolCommands(parseToolCommands(service.tool_commands));
     useServiceDraftStore.getState().setDraft(draftKey, null);
@@ -465,7 +471,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
           toolCommands: JSON.stringify(toolCommands),
           buildCommand: buildCommand.trim(), buildTimeoutSecs: buildTimeoutNum,
           bootEnabled, bootOrder, bootCheck: boot.json, bootRequired, bootCredentialMode,
-          healthCheck: health.json, crashRestart,
+          healthCheck: health.json, healthRequired, crashRestart,
         });
         // 保存拿到 id 之后才能绑：新建时选的打开工具在这里补上
         if (pendingToolId) {
@@ -480,7 +486,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
         const res = await serviceApi.update({
           ...basePayload,
           bootEnabled, bootOrder, bootCheck: boot.json, bootRequired, bootCredentialMode,
-          healthCheck: health.json, crashRestart,
+          healthCheck: health.json, healthRequired, crashRestart,
         });
         // 配置已落库，但文件监听没跟上必须说出来（CQ-35）：不说的话界面提示"已保存"，
         // 而用户改文件毫无反应——这正是 file_watcher.rs 把同类结论从 Ok(()) 改成 Err 的原因
@@ -884,6 +890,7 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
               <span className="flex-1 min-w-0 text-[13px] text-nexus-text truncate">服务就绪检查</span>
               <span className="flex-shrink-0 text-[10px] leading-[16px] px-1.5 rounded-full bg-nexus-hover/40 text-nexus-muted">
                 {BOOT_CHECK_KIND_SHORT[healthCheckKind]}
+                {healthCheckKind !== 'none' && !healthRequired ? ' · 不阻断' : ''}
               </span>
             </button>
 
@@ -926,11 +933,20 @@ export function ServiceEditPanel({ service, onSave, mode = 'service', title, pro
                         ? '端口可连接后视为就绪（数据库等依赖服务用这个）'
                         : '日志出现关键字后视为就绪'}
                 </p>
-                <p className="text-[10px] text-nexus-muted/40 leading-relaxed">
-                  本地启动与「全部启动」使用；开机启动的检查在下方「开机启动」卡片单独配置。
-                  配置后项目「全部启动」会等本服务就绪再启动下一个；检查超时只标记「启动超时」，不会结束进程。
-                  修改后需重启服务生效。
-                </p>
+                {healthCheckKind !== 'none' && (
+                  <div
+                    className="flex items-center gap-2.5 px-2 py-1.5 rounded hover:bg-nexus-hover/30 cursor-pointer transition-colors"
+                    onClick={() => setHealthRequired(v => !v)}
+                  >
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[12px] text-nexus-text">未就绪时阻断后续启动</div>
+                      <div className="text-[10px] text-nexus-muted/50 mt-0.5">
+                        关闭后「全部启动」不等它就绪，直接启动下一个；就绪状态与自动重启仍使用该检查
+                      </div>
+                    </div>
+                    <Switch checked={healthRequired} onChange={setHealthRequired} label="未就绪时阻断后续启动" />
+                  </div>
+                )}
               </div>
             )}
           </div>

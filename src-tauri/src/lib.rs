@@ -45,6 +45,8 @@ pub struct AppState {
     /// "全进程唯一的那张表"取数——同一测试二进制里的用例互相干扰，而"stop 按 run_id 终止
     /// 进程树"这条路径每一段都有失败史却没有一段测试。见 `commands::process::ToolCmdTable`。
     pub tool_cmds: crate::commands::process::ToolCmdTable,
+    /// 项目批量启动的取消控制：「全部停止」可中断仍在排队启动的服务。
+    pub project_start: crate::commands::process::ProjectStartControl,
     /// 搜索代数：每次发起内容搜索递增，正在跑的旧搜索据此尽早退出
     /// （Arc 是为了能把它克隆进 spawn_blocking 的闭包）
     pub search_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -383,6 +385,7 @@ pub fn run() {
             file_watcher: FileWatcher::new(),
             paths: crate::commands::paths::PathAllowlist::new(),
             tool_cmds: crate::commands::process::ToolCmdTable::new(),
+            project_start: crate::commands::process::ProjectStartControl::default(),
             ai: std::sync::Mutex::new(None),
             ai_epoch: std::sync::atomic::AtomicU64::new(0),
             mcp_error: std::sync::Mutex::new(None),

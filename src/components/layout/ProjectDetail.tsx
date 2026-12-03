@@ -323,7 +323,7 @@ export function ProjectDetail({ projectId, servicePanelCollapsed, onToggleServic
       env_vars: '', restart_mode: 0, enabled: true, show_file_tree: false,
       sort_index: 0, tool_commands: '[]',
       boot_enabled: false, boot_order: 0, boot_check: '', boot_required: false,
-      boot_credential_mode: 's4u', health_check: '',
+      boot_credential_mode: 's4u', health_check: '', health_required: true,
     }));
   }, [projectId, setEditingService, setEditingTemplate]);
 
@@ -1221,16 +1221,17 @@ function ServiceSection({
           className="flex-1 px-3 py-1.5 text-[12px] bg-nexus-success/15 text-nexus-success rounded-md hover:bg-nexus-success/25 disabled:opacity-40 font-medium"
           // 详情未落地时也必须禁用：此时动作取不到 `detail.project.id`，点了是**空操作**——
           // 按钮看着能点却没反应，比禁用更让人困惑
-          disabled={loading.__all__ || servicesLoading || services.length === 0}
+          disabled={loading.__startAll__ || loading.__stopAll__ || servicesLoading || services.length === 0}
           onClick={handleStartAll}
-        >▶ 全部启动</button>
-        {/* 与「全部启动」共用 `loading.__all__`（UX-15）：停止是串行收尸，可能数秒，
-            期间必须禁用并显示进行中——否则用户会连点，而每次连点都排一轮停止 */}
+        >{loading.__startAll__ ? '启动中…' : '▶ 全部启动'}</button>
+        {/* 停止有独立的忙碌态：启动在等就绪（可能数分钟）期间必须保持可点——
+            点击会取消本轮批量启动，不再拉起后面排队的服务；只有停止自身进行中才禁用 */}
         <button
           className="flex-1 px-3 py-1.5 text-[12px] bg-nexus-error/15 text-nexus-error rounded-md hover:bg-nexus-error/25 disabled:opacity-40 font-medium"
-          disabled={loading.__all__ || servicesLoading || services.length === 0}
+          disabled={loading.__stopAll__ || servicesLoading || services.length === 0}
           onClick={handleStopAll}
-        >{loading.__all__ ? '处理中…' : '■ 全部停止'}</button>
+          title="停止全部（正在进行的批量启动也会一起取消）"
+        >{loading.__stopAll__ ? '停止中…' : '■ 全部停止'}</button>
       </div>
     </div>
   );

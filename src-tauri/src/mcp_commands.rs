@@ -86,7 +86,7 @@ pub fn catalog() -> Value {
             "showFileTree": true, "openEnabled": false, "openPort": 0,
             "bootEnabled": "bool?", "bootOrder": 0, "bootCheck": "string?",
             "bootRequired": "bool?", "bootCredentialMode": "s4u?",
-            "healthCheck": "string?", "crashRestart": true
+            "healthCheck": "string?", "healthRequired": true, "crashRestart": true
         }), false),
         c("update_service", "更新服务配置（全量字段；healthCheck/crashRestart/buildCommand/buildTimeoutSecs 省略时保持原值；restartMode 0=关闭/1=确认重启/2=自动重启/3=仅 AI 修改后重启；openEnabled/openPort 控制浏览器打开；buildCommand 是重启前构建命令：重启时先停服务再构建、成功才启动，启动/开机/崩溃恢复不执行）", json!({
             "id": "string", "name": "string", "command": "string", "cwd": "string",
@@ -96,7 +96,7 @@ pub fn catalog() -> Value {
             "buildCommand": "string?(省略=保持原值；空=不构建)", "buildTimeoutSecs": "number?",
             "bootEnabled": false, "bootOrder": 0, "bootCheck": "",
             "bootRequired": false, "bootCredentialMode": "s4u",
-            "healthCheck": "string", "crashRestart": true
+            "healthCheck": "string", "healthRequired": true, "crashRestart": true
         }), false),
         c("delete_service", "删除服务（先停进程；只删 Nexus 记录，不删文件；不可逆）。优先用语义 delete_service（会弹用户确认）；测试/诊断临时添加的服务在测试完成后清理", json!({ "id": "string", "confirm": true }), true),
         c("reorder_services", "调整服务顺序（即 start_project 的启动顺序和界面顺序）", json!({ "projectId": "string", "orderedIds": ["string"] }), false),
@@ -132,8 +132,8 @@ pub fn catalog() -> Value {
         c("start_service", "启动单个服务（不执行重启前构建命令；需要先构建用 restart_service）。先检查端口占用；1/2 模式启动后挂文件监听（3 模式不挂）。启动后必须 wait_for_ready 并读日志；项目还有其他已启用未运行服务时，如果用户要的是整个项目请改用 start_project。服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "serviceId": "string" }), false),
         c("stop_service", "停止单个服务（含进程树）", json!({ "serviceId": "string" }), false),
         c("restart_service", "重启单个服务（配置了重启前构建命令时：先停 → 构建 → 成功才启动；否则先停再启动。3 模式也适用）", json!({ "serviceId": "string" }), false),
-        c("start_project_services", "启动项目全部已启用服务（不执行各服务的重启前构建命令；需要先构建请逐个 restart_service），按 sort_index 顺序；配了 health_check 会等就绪再起下一个；端口冲突跳过；1/2 模式挂监听，3 模式不挂。未启用的不会启动（语义工具会回 not_enabled）；启动后必须 wait_for_ready 并检查 failed/failed_logs。应有服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "projectId": "string" }), false),
-        c("stop_project_services", "停止项目全部服务（含进程树与监听）", json!({ "projectId": "string" }), false),
+        c("start_project_services", "启动项目全部已启用服务（不执行各服务的重启前构建命令；需要先构建请逐个 restart_service），按 sort_index 顺序；配了 health_check 且 health_required=true（默认）时会等它就绪再起后面的服务，health_required=false 不等（用于无依赖服务并行启动）；端口冲突跳过；1/2 模式挂监听，3 模式不挂。未启用的不会启动（语义工具会回 not_enabled）；启动后必须 wait_for_ready 并检查 failed/failed_logs。应有服务不在列表时先通过 add_service 创建，不要用终端直接跑", json!({ "projectId": "string" }), false),
+        c("stop_project_services", "停止项目全部服务（含进程树与监听）。正在进行的「全部启动」也会被取消：后面排队未启动的服务不再拉起", json!({ "projectId": "string" }), false),
         c("get_running", "当前运行/失败状态（含监听端口与失败日志）", json!({}), false),
         c("get_service_logs", "读取服务日志快照（启动后用它检查连接拒绝/端口/找不到依赖等错误）", json!({ "serviceKey": "string" }), false),
         c("run_tool_command", "执行服务配置里的工具命令（只跑已配置的构建/清理/安装等命令，不用于启动临时服务）。runId 每次唯一（如 uuid）；会阻塞到命令结束并返回输出/退出码；长任务注意 MCP 客户端超时", json!({
@@ -827,15 +827,17 @@ pub async fn invoke(
         }
         "start_project_services" => {
             let pid = s("projectId")?;
-            let errors = crate::commands::process::start_project_services(
+            let result = crate::commands::process::start_project_services(
                 app.clone(), pid.clone(),
             ).await?;
             // 与 UI 的 startProjectServices 同口径：项目启动后启动项目级文件监听。
-            // 启动本身已经成功；监听失败只留痕（语义工具会把它作为 watch_error 返回）。
-            if let Err(e) = crate::commands::watcher::start_watching(app.clone(), pid, None).await {
-                log::warn!("[mcp] 启动项目后挂文件监听失败: {}", e);
+            // 被停止取消时停止动作已关监听，这里不能再开。
+            if !result.cancelled {
+                if let Err(e) = crate::commands::watcher::start_watching(app.clone(), pid, None).await {
+                    log::warn!("[mcp] 启动项目后挂文件监听失败: {}", e);
+                }
             }
-            to_value(errors)
+            to_value(result.errors)
         }
         "stop_project_services" => to_value(
             crate::commands::process::stop_project_services(app.clone(), s("projectId")?).await?,

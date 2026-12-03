@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { projectApi } from '../services/service';
 import { useSvcCacheStore } from '../stores/svcCacheStore';
 import { startProjectWithFeedback, stopProjectWithFeedback } from '../stores/serviceActions';
@@ -28,7 +28,17 @@ export function useProjectActions(onProjectsChanged?: () => void) {
    * B 的忙碌态一并清掉，B 的按钮重新可点，能再次发起启动/停止（CQ-40 在服务动作层的同类问题）。
    */
   const [actingIds, setActingIds] = useState<ReadonlySet<string>>(() => new Set());
+  /**
+   * 停止各自独立的忙碌集合：启动可能因就绪等待持续数分钟，期间「停止」必须可点
+   * （点下去后端会取消本轮批量启动）。停止结束后不能把仍在进行的启动的忙碌态清掉，
+   * 因此 acting 用**引用计数**而不是简单集合（启动、停止可能同时在飞）。
+   */
+  const actingCount = useRef(new Map<string, number>());
+  const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set());
   const begin = useCallback((id: string) => {
+    const n = (actingCount.current.get(id) ?? 0) + 1;
+    actingCount.current.set(id, n);
+    if (n > 1) return; // 已有一个动作在飞：只加计数，不重复更新界面
     setActingIds(prev => {
       const next = new Set(prev);
       next.add(id);
@@ -36,7 +46,29 @@ export function useProjectActions(onProjectsChanged?: () => void) {
     });
   }, []);
   const end = useCallback((id: string) => {
+    const n = (actingCount.current.get(id) ?? 0) - 1;
+    if (n > 0) {
+      actingCount.current.set(id, n);
+      return;
+    }
+    actingCount.current.delete(id);
     setActingIds(prev => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+  const beginStop = useCallback((id: string) => {
+    setStoppingIds(prev => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+  const endStop = useCallback((id: string) => {
+    setStoppingIds(prev => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
@@ -55,14 +87,16 @@ export function useProjectActions(onProjectsChanged?: () => void) {
   }, [begin, end]);
 
   const stop = useCallback(async (id: string, name: string) => {
-    begin(id);
+    beginStop(id);
+    begin(id); // 计入引用数：启动仍在飞时，停止结束不能清掉它的忙碌态
     try {
       // 停止的日志清单取自共享服务缓存（与详情页同一口径：缓存里就是这个项目的服务数组）
       await stopProjectWithFeedback(id, name, useSvcCacheStore.getState().cache[id] ?? []);
     } finally {
       end(id);
+      endStop(id);
     }
-  }, [begin, end]);
+  }, [begin, end, beginStop, endStop]);
 
   const togglePin = useCallback(async (id: string) => {
     try {
@@ -73,5 +107,5 @@ export function useProjectActions(onProjectsChanged?: () => void) {
     }
   }, [onProjectsChanged]);
 
-  return { actingIds, start, stop, togglePin };
+  return { actingIds, stoppingIds, start, stop, togglePin };
 }

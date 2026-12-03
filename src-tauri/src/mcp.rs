@@ -748,6 +748,9 @@ struct UpdateServiceArgs {
     crash_restart: Option<bool>,
     #[serde(default)]
     health_check: Option<String>,
+    /// 就绪检查未通过时是否阻断 start_project 的后续服务；默认阻断
+    #[serde(default)]
+    health_required: Option<bool>,
     #[serde(default)]
     boot_enabled: Option<bool>,
     #[serde(default)]
@@ -1004,7 +1007,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "update_service",
-                "修改当前项目中某个服务的启动配置（命令、工作目录、环境变量、监听路径、启用/展示、监听/重启模式、重启前构建命令、浏览器打开、工具命令、崩溃自动重启、就绪检查、开机启动），直接生效。只修改传入的字段；修改后正在运行的进程不会自动重启，需要调用 restart_service。修改命令/工作目录/环境变量/工具命令/重启前构建命令/开机启动会弹用户确认。",
+                "修改当前项目中某个服务的启动配置（命令、工作目录、环境变量、监听路径、启用/展示、监听/重启模式、重启前构建命令、浏览器打开、工具命令、崩溃自动重启、就绪检查（含是否阻断后续启动）、开机启动），直接生效。只修改传入的字段；修改后正在运行的进程不会自动重启，需要调用 restart_service。修改命令/工作目录/环境变量/工具命令/重启前构建命令/开机启动会弹用户确认。",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -1039,7 +1042,8 @@ impl NexusMcpServer {
                         "build_command": { "type": "string", "description": "重启前构建命令：重启时先停止服务再构建，成功才启动（手动/文件变更/AI 改动）；启动、开机启动、崩溃恢复都不执行；空串=不构建。构建失败时服务保持停止。配置了它时启动命令应写纯启动（不要再包含构建）。编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）应配置；开发服务器（npm run dev 等）不需要。省略则保持不变。修改会弹确认" },
                         "build_timeout_secs": { "type": "integer", "minimum": 0, "description": "构建超时（秒）：0=不限制；默认 600；省略则保持不变" },
                         "crash_restart": { "type": "boolean", "description": "稳定运行后崩溃是否自动重启；默认开；一次性/调试服务可关；省略则保持不变" },
-                        "health_check": { "type": "string", "description": "本地就绪检查 JSON。例：{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":8080,\"timeoutSecs\":60} 或 {\"type\":\"logContains\",\"pattern\":\"Started\",\"timeoutSecs\":120}；配置后 start_project 会等它就绪，自动重启观察窗也用它；空串=进程存活即就绪；省略则保持不变" },
+                        "health_check": { "type": "string", "description": "本地就绪检查 JSON。例：{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":8080,\"timeoutSecs\":60} 或 {\"type\":\"logContains\",\"pattern\":\"Started\",\"timeoutSecs\":120}；配置后运行态按它判定 starting/ready/unready，自动重启观察窗也用它；start_project 在 health_required=true（默认）时会等它就绪再启动**排在它后面**的服务；空串=进程存活即就绪；省略则保持不变" },
+                        "health_required": { "type": "boolean", "description": "只影响「全部启动」的节奏：启动完**本服务**后，是否等它通过 health_check 再启动**排在它后面**的服务；默认 true。判定规则：后面有服务在启动/早期运行会连接或需要它（数据库/Redis/MQ/注册中心/被调用的后端 API）→ 保持 true；后面没有服务依赖它（前端、独立工具、互不调用的服务）→ 设 false，让后面的服务立即继续以节省时间（例：后端排在前面、前端不依赖后端起服务 → 把后端设 false，两者几乎同时拉起）。不要把真依赖设成 false，否则依赖方会在它未就绪时启动；本服务是最后一个时该开关不影响启动节奏。false 不关闭检查本身：ready/unready 状态与自动重启探测照常使用。省略则保持不变" },
                         "boot_enabled": { "type": "boolean", "description": "登录后由开机启动器拉起；只给需要常驻、不依赖 Nexus 打开的服务；省略则保持不变。修改会弹确认" },
                         "boot_order": { "type": "integer", "description": "开机启动顺序（小的先起）；仅 boot_enabled 时有效；省略则保持不变" },
                         "boot_check": { "type": "string", "description": "开机启动就绪检查 JSON，形状同 health_check；空串=无检查；省略则保持不变" },
@@ -1052,7 +1056,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "start_project",
-                "启动当前项目的全部已启用服务（已在运行的服务会跳过；直接执行，无需确认）。按 sort_index 顺序启动；配了 health_check 会等它就绪再启动下一个。启动前逐个检查端口占用，被占用的服务会跳过并在 errors 中写明占用进程。启动**不执行**各服务的「重启前构建命令」；需要先构建请逐个调用 restart_service。启动后自动挂项目级文件监听（仅 1/2 模式，3 模式不挂；watch_error 表示监听启动失败）。启动后必须调用 wait_for_ready 并检查 failed/failed_logs；部分失败时会自动附带失败服务的最近日志。not_enabled 里的服务未启用、不会随项目启动，需要时先 update_service 打开 enabled 或单独 start_service。若项目应有服务不在列表，先通过 Nexus 添加，不要用终端直接跑。",
+                "启动当前项目的全部已启用服务（已在运行的服务会跳过；直接执行，无需确认）。按 sort_index 顺序启动；某服务配了 health_check 且 health_required=true（默认）时，会等它就绪再启动它后面的服务；无依赖关系的服务可把 health_required 设为 false 并行拉起（只对真依赖保留等待）。启动前逐个检查端口占用，被占用的服务会跳过并在 errors 中写明占用进程。启动**不执行**各服务的「重启前构建命令」；需要先构建请逐个调用 restart_service。启动后自动挂项目级文件监听（仅 1/2 模式，3 模式不挂；watch_error 表示监听启动失败）。启动后必须调用 wait_for_ready 并检查 failed/failed_logs；部分失败时会自动附带失败服务的最近日志。not_enabled 里的服务未启用、不会随项目启动，需要时先 update_service 打开 enabled 或单独 start_service。若项目应有服务不在列表，先通过 Nexus 添加，不要用终端直接跑。",
                 schema(json!({
                     "type": "object",
                     "properties": {},
@@ -1061,7 +1065,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "stop_project",
-                "停止当前项目的全部服务（直接执行，无需确认）。",
+                "停止当前项目的全部服务（直接执行，无需确认）。正在进行的「全部启动」也会被取消：后面排队未启动的服务不再拉起。",
                 schema(json!({
                     "type": "object",
                     "properties": {},
@@ -1070,7 +1074,7 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "prepare_add_service",
-                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录，判定规则（通用）：从启动命令引用的相对路径/脚本/模块反推必需目录；父级若有工作区/多模块配置（workspaces、多模块构建文件、go.work）或启动脚本/README 表明应从上层启动或构建，则取上层；最终取能让启动命令、相对路径与构建产物成立的**最小自洽目录**——不能用项目根/上级目录顶替，也不能用缺少运行所需配置的子目录顶替；不确定时先读 README/启动脚本/构建配置或实际启动验证一次，最后才问用户；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/boot_*）可在面板里设置，或创建后用 update_service 配置。用户保存后你仍要 start_service + wait_for_ready + 读日志验证运行；失败且涉及依赖时按依赖流程处理（先查重，外部依赖只报告，缺失且本机可管理的依赖先征得用户同意再添加，配好就绪检查并排在依赖方之前）。",
+                "用 AI 收集到的参数打开 Nexus 的「添加服务」编辑面板并预填。**不会直接创建服务**：用户检查后点「保存」才写库。用户要求启动但服务不存在、且配置需要用户检查/修改时用它；要立即创建并启动用 nexus_invoke 的 add_service。每个预填选项都要按项目实际情况判断，不要一律打开：restart_mode 和 show_file_tree 必填；cwd 也必填且必须是服务实际所在目录，判定规则（通用）：从启动命令引用的相对路径/脚本/模块反推必需目录；父级若有工作区/多模块配置（workspaces、多模块构建文件、go.work）或启动脚本/README 表明应从上层启动或构建，则取上层；最终取能让启动命令、相对路径与构建产物成立的**最小自洽目录**——不能用项目根/上级目录顶替，也不能用缺少运行所需配置的子目录顶替；不确定时先读 README/启动脚本/构建配置或实际启动验证一次，最后才问用户；open_enabled 省略 = 关闭，前端/门户才传 true；编译型/产物型服务把构建传 build_command（开发服务器省略）。其余属性（enabled/tool_commands/crash_restart/health_check/health_required/boot_*）可在面板里设置，或创建后用 update_service 配置。用户保存后你仍要 start_service + wait_for_ready + 读日志验证运行；失败且涉及依赖时按依赖流程处理（先查重，外部依赖只报告，缺失且本机可管理的依赖先征得用户同意再添加，配好就绪检查并排在依赖方之前）。",
                 schema(json!({
                     "type": "object",
                     "properties": {
@@ -1298,6 +1302,8 @@ impl NexusMcpServer {
                     "open_port": s.open_port,
                     "crash_restart": s.crash_restart,
                     "health_check": s.health_check,
+                    // 阻断开关：AI 判断"哪些服务可以并行启动"必须看到它
+                    "health_required": s.health_required,
                     "boot_enabled": s.boot_enabled,
                     "boot_order": s.boot_order,
                     "boot_check": s.boot_check,
@@ -1738,6 +1744,7 @@ impl NexusMcpServer {
             || args.build_timeout_secs.is_some()
             || args.crash_restart.is_some()
             || args.health_check.is_some()
+            || args.health_required.is_some()
             || args.boot_enabled.is_some()
             || args.boot_order.is_some()
             || args.boot_check.is_some()
@@ -1797,6 +1804,7 @@ impl NexusMcpServer {
         }
         let crash_restart = args.crash_restart.unwrap_or(current.crash_restart);
         let health_check = args.health_check.unwrap_or_else(|| current.health_check.clone());
+        let health_required = args.health_required.unwrap_or(current.health_required);
         let tool_commands_changed = args.tool_commands.is_some();
         let tool_commands = args.tool_commands.unwrap_or_else(|| current.tool_commands.clone());
         // 工具命令是持久化的任意命令：合法性在弹确认框前就拦下，别让用户批完才报错
@@ -1904,6 +1912,7 @@ impl NexusMcpServer {
             boot_required,
             boot_credential_mode,
             health_check: Some(health_check),
+            health_required: Some(health_required),
             // 省略时显式带原值：全量更新不能把用户关掉的崩溃自动重启又打开
             crash_restart: Some(crash_restart),
         };
@@ -1941,17 +1950,24 @@ impl NexusMcpServer {
                 project.name
             ));
         }
-        let errors =
+        let result =
             crate::commands::process::start_project_services(self.app.clone(), project.id.clone()).await?;
+        let errors = result.errors;
+        let cancelled = result.cancelled;
         // 与 UI 的 startProjectServices 同口径：项目启动后启动项目级文件监听。
         // 启动本身已发起；监听失败只通过 watch_error 返回，不回滚。
-        let watch_error = match crate::commands::watcher::start_watching(
-            self.app.clone(), project.id.clone(), None,
-        ).await {
-            Ok(()) => None,
-            Err(e) => {
-                log::warn!("[mcp] 启动项目 {} 后挂文件监听失败: {}", project.name, e);
-                Some(e)
+        // 被停止取消时不能开监听：停止已把它关掉，再开会留下"已停止仍在监听"的残留。
+        let watch_error = if cancelled {
+            None
+        } else {
+            match crate::commands::watcher::start_watching(
+                self.app.clone(), project.id.clone(), None,
+            ).await {
+                Ok(()) => None,
+                Err(e) => {
+                    log::warn!("[mcp] 启动项目 {} 后挂文件监听失败: {}", project.name, e);
+                    Some(e)
+                }
             }
         };
         // 失败时自动附带日志，覆盖两种失败形态：
@@ -1979,14 +1995,16 @@ impl NexusMcpServer {
                 .collect();
             self.failure_logs(&targets).await
         };
-        let ok = errors.is_empty() && failed_logs.is_empty();
+        let ok = !cancelled && errors.is_empty() && failed_logs.is_empty();
         log::info!(
             "[mcp] 已发起项目启动 {}（失败 {} 项，附带日志 {} 个服务）",
             project.name,
             errors.len(),
             failed_logs.len()
         );
-        let note = if !ok {
+        let note = if cancelled {
+            "启动被「全部停止」取消：后续服务没有启动，停止动作已关闭项目级文件监听；需要时重新调用 start_project"
+        } else if !ok {
             "启动已发起；失败项见 errors，已自动附带失败服务的最近日志（最多 5 个服务 × 30 行）；请调用 wait_for_ready 确认最终状态"
         } else if not_enabled.is_empty() {
             "启动已发起；请调用 wait_for_ready 等待就绪，并检查 running/failed/failed_logs"
@@ -1995,6 +2013,7 @@ impl NexusMcpServer {
         };
         Ok(json!({
             "ok": ok,
+            "cancelled": cancelled,
             "project": { "id": project.id, "name": project.name },
             "errors": errors,
             "failed_logs": failed_logs,
@@ -2328,8 +2347,15 @@ impl ServerHandler for NexusMcpServer {
                  添加后配 health_check（TCP/日志关键字）并用 sort_index 排在依赖方之前，启动并 wait_for_ready 验证就绪，\
                  再重启/验证主服务。远程依赖只在报告里给地址，不要当作本地服务添加。不要用 shell 起依赖。\
                  汇报时说明：启动了哪些、哪些未启用/跳过/失败/未就绪，以及日志里的关键错误。\
-                 项目启动顺序：给中间件/依赖服务配 health_check（TCP/日志）并用 sort_index 排在前面，\
-                 start_project 会等它们就绪再起后面的服务；没有 health_check 时只按顺序 spawn，不保证依赖已就绪。\
+                 项目启动顺序：用 sort_index 把被依赖的服务排在前面；确实会被后续服务连接/需要的服务配 health_check（TCP/日志）\
+                 并保持 health_required=true（默认），start_project 会等它就绪再起后面的服务。\
+                 health_required 判定（它只决定「启动完本服务后，是否等它再启动排在它后面的服务」）：\
+                 后面有服务在启动/早期运行会连接或需要它（数据库/Redis/MQ/注册中心/被调用的后端 API）→ true；\
+                 后面没有服务依赖它（前端、独立工具、互不调用的服务）→ false，让后面的服务立即继续以节省时间\
+                 （例：后端排在前面而前端不依赖后端起服务 → 后端设 false，两者几乎同时拉起）；\
+                 不要把真依赖设成 false，否则依赖方会在它未就绪时启动；本服务是最后一个时该开关不影响启动节奏。\
+                 false 不关闭检查本身：ready/unready 状态与自动重启探测照常使用；\
+                 没有 health_check 时只按顺序 spawn，不保证依赖已就绪。\
                  代码修改完成后（本轮结束前），如果改动过任何文件，必须调用 \
                  restart_services_after_edit 并传入本轮修改文件的绝对路径；没有改文件就不要调用。\
                  人工改代码不需要你调用它。\
@@ -2354,7 +2380,8 @@ impl ServerHandler for NexusMcpServer {
                  watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
                  env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
                  enabled 控制是否跟随 start_project；\
-                 health_check 给有明确就绪标志（端口/日志关键字）的服务；crash_restart 默认开；\
+                 health_check 给有明确就绪标志（端口/日志关键字）的服务，并按“后面是否有服务依赖它”决定 health_required；\
+                 crash_restart 默认开；\
                  tool_commands 放构建/清理/安装，不放启动命令；boot_* 只给需要登录自启的服务。\
                  项目管理：path 用已存在的工作区根；改路径不会自动改服务 cwd/watch_paths；\
                  duplicate 会复制服务与打开工具绑定，delete 只删 Nexus 记录不删文件。\
@@ -2880,6 +2907,7 @@ mod tests {
             boot_required: false,
             boot_credential_mode: "s4u".into(),
             health_check: "".into(),
+            health_required: true,
             crash_restart: true,
         };
         let logs: Vec<std::sync::Arc<crate::core::logpipe::LogLine>> = (0..5)

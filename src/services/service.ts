@@ -93,6 +93,11 @@ export interface Service {
   /** 本地服务的就绪检查 JSON（空串/缺省 = 进程存活即就绪；与 boot_check 同形状） */
   health_check?: string;
   /**
+   * 未就绪时是否阻断「全部启动」的后续服务（缺省 = true，与开关上线前一致）。
+   * 关闭后检查仍用于运行态 ready/unready 与自动重启探测，只是批量启动不再等待。
+   */
+  health_required?: boolean;
+  /**
    * 稳定运行后崩溃是否自动重启（默认开启；本地启动与开机启动的服务共用）。
    *
    * 旧后端/模板没有这个字段时按 true 处理（与开关上线前的行为一致）。
@@ -277,6 +282,8 @@ export const serviceApi = {
     bootCredentialMode?: BootCredentialMode;
     /** 本地服务就绪检查 JSON（空串/不传 = 进程存活即就绪） */
     healthCheck?: string;
+    /** 未就绪时是否阻断「全部启动」的后续服务；不传 = 阻断 */
+    healthRequired?: boolean;
     /** 崩溃后自动重启；不传 = 默认开启 */
     crashRestart?: boolean;
   }) => invoke<Service>('add_service', {
@@ -303,6 +310,7 @@ export const serviceApi = {
       bootRequired: params.bootRequired,
       bootCredentialMode: params.bootCredentialMode,
       healthCheck: params.healthCheck,
+      healthRequired: params.healthRequired,
       crashRestart: params.crashRestart,
     }
   }),
@@ -340,6 +348,8 @@ export const serviceApi = {
     bootCredentialMode: BootCredentialMode;
     /** 本地服务就绪检查 JSON（空串 = 进程存活即就绪） */
     healthCheck: string;
+    /** 未就绪时是否阻断「全部启动」的后续服务；不传 = 保持原值 */
+    healthRequired?: boolean;
     /** 崩溃后自动重启；不传 = 保持原值 */
     crashRestart?: boolean;
   }) => invoke<{ watch_refreshed: boolean; watch_error: string; boot_manifest_error: string }>('update_service', {
@@ -366,6 +376,7 @@ export const serviceApi = {
       bootRequired: params.bootRequired,
       bootCredentialMode: params.bootCredentialMode,
       healthCheck: params.healthCheck,
+      healthRequired: params.healthRequired,
       crashRestart: params.crashRestart,
     }
   }),
@@ -644,11 +655,11 @@ export const processApi = {
   openPortOccupant: (port: number, pid: number) =>
     invoke<void>('open_port_occupant', { port, pid }),
 
-  /** 一键启动项目所有已启用服务 */
+  /** 一键启动项目所有已启用服务；cancelled = 被「全部停止」中断（后续服务未启动） */
   startProject: (projectId: string) =>
-    invoke<string[]>('start_project_services', { projectId }),
+    invoke<{ errors: string[]; cancelled: boolean }>('start_project_services', { projectId }),
 
-  /** 停止项目所有服务；返回逐个服务的失败清单（空数组 = 全部成功） */
+  /** 停止项目所有服务（同时取消进行中的「全部启动」）；返回逐个服务的失败清单（空 = 全部成功） */
   stopProject: (projectId: string) =>
     invoke<string[]>('stop_project_services', { projectId }),
 

@@ -101,7 +101,7 @@ export function useProjectList() {
 
   // 项目动作（启动/停止/收藏）与窄轨共用一份实现（见 useProjectActions 的说明）。
   // 收藏会改变排序（后端 ORDER BY pinned DESC），所以动作完成后要重新拉列表
-  const { actingIds, start, stop, togglePin } = useProjectActions(load);
+  const { actingIds, stoppingIds, start, stop, togglePin } = useProjectActions(load);
 
   // 右键菜单关闭逻辑在 ProjectList 组件内处理（mousedown + 菜单内部不关闭）
 
@@ -228,7 +228,7 @@ export function useProjectList() {
   return {
     projects, search, setSearch,
     expanded, expandedSvc, svcCache, expandingId,
-    running, actingIds,
+    running, actingIds, stoppingIds,
     showNewModal, setShowNewModal,
     ctxMenu, setCtxMenu,
     deleteTarget, setDeleteTarget,

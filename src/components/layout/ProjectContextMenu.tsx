@@ -74,8 +74,10 @@ interface ProjectContextMenuProps {
   pinned: boolean;
   /** 目标项目当前是否运行：同上，且运行状态本来就由轮询实时变 */
   running: boolean;
-  /** 启停进行中：对应条目禁用（与卡片按钮同一口径，避免第二次启动） */
+  /** 有启动在飞：启动条目禁用（与卡片按钮同一口径，避免第二次启动） */
   busy: boolean;
+  /** 停止自身进行中：仅停止条目禁用；启动进行中时停止仍可点（=取消排队中的启动） */
+  stopBusy?: boolean;
   onClose: () => void;
   onStart: () => void;
   onStop: () => void;
@@ -89,7 +91,7 @@ interface ProjectContextMenuProps {
 }
 
 export function ProjectContextMenu({
-  x, y, pinned, running, busy,
+  x, y, pinned, running, busy, stopBusy = false,
   onClose, onStart, onStop, onTogglePin, onOpenExplorer, onOpenTerminal,
   onDuplicate, onEdit, onDelete,
 }: ProjectContextMenuProps) {
@@ -103,7 +105,7 @@ export function ProjectContextMenu({
       <div className="py-1.5 px-1.5">
         {running ? (
           <ContextMenuItem iconBox tone="error" icon={STOP_ICON} label="停止项目"
-            disabled={busy} onClick={() => run(onStop)} />
+            disabled={stopBusy} onClick={() => run(onStop)} />
         ) : (
           <ContextMenuItem iconBox tone="success" icon={PLAY_ICON} label="启动项目"
             disabled={busy} onClick={() => run(onStart)} />

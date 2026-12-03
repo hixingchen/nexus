@@ -17,15 +17,24 @@ import { reportError, toMessage } from '../utils/error';
  * 不需要订阅/状态；写成纯函数可以同时被 hook、右键菜单、快捷键复用，也不引入新的订阅点。
  */
 
-/** 启动项目：返回逐服务失败清单（空数组 = 全部成功） */
-export async function startProjectServices(projectId: string): Promise<string[]> {
-  const errors = await processApi.startProject(projectId);
+/** 启动项目的结果：逐服务失败清单（空 = 全部成功）+ 是否被停止中断 */
+export interface StartProjectOutcome {
+  errors: string[];
+  cancelled: boolean;
+}
+
+/** 启动项目：返回逐服务失败清单与取消标记 */
+export async function startProjectServices(projectId: string): Promise<StartProjectOutcome> {
+  const result = await processApi.startProject(projectId);
   // 启动项目级文件监听（所有 restart_mode 为 1/2 且启用的服务；3=仅 AI 修改后重启不挂监听）；
   // 监听失败不影响"启动成功"结论，
-  // 但要留痕——自动重启是这套工具的主要卖点，静默失败会表现为"改了代码没反应"
-  watchApi.start(projectId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+  // 但要留痕——自动重启是这套工具的主要卖点，静默失败会表现为"改了代码没反应"。
+  // 被停止取消时必须跳过：停止动作已关掉项目级监听，再开会留下"项目已停止仍在监听"的残留。
+  if (!result.cancelled) {
+    watchApi.start(projectId).catch((e) => reportError('启动文件监听失败', e, { silent: true }));
+  }
   await useRunningStore.getState().refresh();
-  return errors;
+  return result;
 }
 
 /** 停止项目：返回逐服务失败清单；停止后清空本项目所有服务日志（"全部停止"= 主动关闭） */
@@ -52,7 +61,9 @@ export async function startProjectWithFeedback(
   projectName: string,
 ): Promise<void> {
   try {
-    const errors = await startProjectServices(projectId);
+    const { errors, cancelled } = await startProjectServices(projectId);
+    // 用户点「停止」中断了这次启动：停止动作会给出结果，不再报"启动成功/失败"
+    if (cancelled) return;
     if (errors.length > 0) {
       const description = errors.join(', ');
       notify({

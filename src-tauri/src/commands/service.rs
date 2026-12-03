@@ -150,6 +150,9 @@ pub struct UpdateServiceParams {
     /// 这个新字段，缺省成空串会把用户配置静默清掉），空串 = 进程存活即就绪
     #[serde(default)]
     pub health_check: Option<String>,
+    /// 未就绪时是否阻断「全部启动」的后续服务；**不传 = 保持原值**
+    #[serde(default)]
+    pub health_required: Option<bool>,
     /// 崩溃后自动重启；**不传 = 保持原值**（同 health_check：旧前端/MCP 全量更新
     /// 不应把用户的关闭状态重置回开启）
     #[serde(default)]
@@ -206,6 +209,9 @@ pub struct AddServiceParams {
     /// 本地服务的就绪检查 JSON；不传 = 进程存活即就绪
     #[serde(default)]
     pub health_check: Option<String>,
+    /// 未就绪时是否阻断「全部启动」的后续服务；不传 = 阻断（原有行为）
+    #[serde(default)]
+    pub health_required: Option<bool>,
     /// 崩溃后自动重启；不传 = 默认开启（与本次改动之前的行为一致）
     #[serde(default)]
     pub crash_restart: Option<bool>,
@@ -325,6 +331,8 @@ pub(crate) fn insert_service_row(
         let health_check = crate::core::health::normalize(
             params.health_check.as_deref().unwrap_or(""),
         )?;
+        // 不传 = 阻断：这是开关上线之前所有服务的既有行为
+        let health_required = params.health_required.unwrap_or(true);
         // 不传 = 开启：这是本次改动之前所有服务的既有行为
         let crash_restart = params.crash_restart.unwrap_or(true);
         // 重启前构建：不传 = 不构建；超时默认 600 秒（0 = 不限）
@@ -352,6 +360,7 @@ pub(crate) fn insert_service_row(
                 ":boot_check": boot_check, ":boot_required": boot_required,
                 ":boot_credential_mode": boot_credential_mode,
                 ":health_check": health_check,
+                ":health_required": if health_required { 1 } else { 0 },
                 ":crash_restart": if crash_restart { 1 } else { 0 },
             },
         ).map_err(|e| format!("添加服务失败: {}", e))?;
@@ -364,7 +373,7 @@ pub(crate) fn insert_service_row(
             tool_commands: tool_commands.to_string(),
             build_command, build_timeout_secs,
             boot_enabled, boot_order, boot_check, boot_required, boot_credential_mode, health_check,
-            crash_restart,
+            health_required, crash_restart,
         })
     })
 }
@@ -548,18 +557,20 @@ pub(crate) fn write_service_update(
             cwd: String,
             project_id: String,
             health_check: String,
+            health_required: i32,
             crash_restart: i32,
             build_command: String,
             build_timeout_secs: i64,
         }
         let old = conn.query_row(
-            "SELECT cwd, project_id, health_check, crash_restart, \
+            "SELECT cwd, project_id, health_check, health_required, crash_restart, \
                     build_command, build_timeout_secs FROM services WHERE id=?1",
             [&params.id],
             |r| Ok(ExistingService {
                 cwd: r.get("cwd")?,
                 project_id: r.get("project_id")?,
                 health_check: r.get("health_check")?,
+                health_required: r.get("health_required")?,
                 crash_restart: r.get("crash_restart")?,
                 build_command: r.get("build_command")?,
                 build_timeout_secs: r.get("build_timeout_secs")?,
@@ -591,6 +602,8 @@ pub(crate) fn write_service_update(
             Some(raw) => crate::core::health::normalize(raw)?,
             None => old.health_check.clone(),
         };
+        // 不传 = 保持原值（同 health_check / crash_restart 的口径）
+        let health_required = params.health_required.unwrap_or(old.health_required != 0);
         // 不传 = 保持原值：旧前端/MCP 的全量更新不应把用户的关闭状态重置回开启
         let crash_restart = params.crash_restart.unwrap_or(old.crash_restart != 0);
         // 重启前构建：不传 = 保持原值（同 health_check / crash_restart 的口径）
@@ -619,6 +632,7 @@ pub(crate) fn write_service_update(
                 ":boot_check": boot_check, ":boot_required": params.boot_required,
                 ":boot_credential_mode": boot_credential_mode,
                 ":health_check": health_check,
+                ":health_required": if health_required { 1 } else { 0 },
                 ":crash_restart": if crash_restart { 1 } else { 0 },
                 ":id": params.id,
             },
@@ -941,6 +955,8 @@ fn add_service_from_template_impl(
                 ":boot_credential_mode": "s4u",
                 // 模板暂不携带就绪检查；新服务从"进程存活即就绪"开始
                 ":health_check": "",
+                // 没有检查时阻断开关无意义；取默认"阻断"，与新建服务一致
+                ":health_required": 1,
                 // 崩溃自动重启开关随模板复制（模板编辑面板可配置）
                 ":crash_restart": if crash_restart { 1 } else { 0 },
             },
@@ -963,7 +979,8 @@ fn add_service_from_template_impl(
             env_vars, restart_mode, enabled, show_file_tree, open_enabled, open_port,
             sort_index: max_sort + 1, tool_commands, build_command, build_timeout_secs,
             boot_enabled: false, boot_order: 0, boot_check: String::new(), boot_required: false,
-            boot_credential_mode: "s4u".into(), health_check: String::new(), crash_restart,
+            boot_credential_mode: "s4u".into(), health_check: String::new(),
+            health_required: true, crash_restart,
         })
     })
 }
@@ -1236,6 +1253,7 @@ mod tests {
             boot_required: None,
             boot_credential_mode: None,
             health_check: None,
+            health_required: None,
             crash_restart: None,
         }
     }
@@ -1436,6 +1454,7 @@ mod tests {
             boot_enabled: false, boot_order: 0,
             boot_check: String::new(), boot_required: false, boot_credential_mode: "s4u".into(),
             health_check: None,
+            health_required: None,
             crash_restart: None,
         };
         assert!(write_service_update(&db, &params, "C:/p", "[]").is_ok(), "更新自己不该报冲突");
@@ -1454,6 +1473,7 @@ mod tests {
             boot_enabled: false, boot_order: 0,
             boot_check: String::new(), boot_required: false, boot_credential_mode: "s4u".into(),
             health_check: None,
+            health_required: None,
             crash_restart: None,
         };
         let err = write_service_update(&db, &update_b2, "C:/p", "[]")
@@ -1517,6 +1537,7 @@ mod tests {
             boot_required: false,
             boot_credential_mode: "password".into(),
             health_check: None,
+            health_required: None,
             crash_restart: None,
         };
         let project_id = write_service_update(&db, &params, "C:/p/sub", "[]").unwrap();

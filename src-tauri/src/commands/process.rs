@@ -1033,6 +1033,13 @@ async fn restart_service_impl(
     }).await.map_err(|e| format!("重启服务任务失败: {}", e))?
 }
 
+/// 批量启动读取的服务列。抽成常量供测试直接用真实 schema 校验列名——
+/// 列名写错只会在运行时报 "no such column"（用户点「全部启动」才炸）。
+const PROJECT_START_SELECT: &str =
+    "SELECT id, name, command, cwd, env_vars, open_port, boot_enabled, boot_credential_mode, \
+     health_check, health_required, crash_restart \
+     FROM services WHERE project_id=?1 AND enabled=1 ORDER BY sort_index";
+
 struct ProjectStartRow {
     id: String,
     name: String,
@@ -1043,7 +1050,16 @@ struct ProjectStartRow {
     boot_enabled: bool,
     boot_credential_mode: String,
     health_check: String,
+    health_required: bool,
     crash_restart: bool,
+}
+
+/// 批量启动时，本服务启动后是否要等它就绪再启动下一个。
+///
+/// 两个条件缺一不可：配置了就绪检查（None 没有可等的目标），且未关闭阻断开关。
+/// 关闭阻断只影响「全部启动」的先后节奏；运行态判定与自动重启探测仍使用同一份检查。
+fn waits_for_readiness(check: &crate::core::health::HealthCheck, health_required: bool) -> bool {
+    health_required && !matches!(check, crate::core::health::HealthCheck::None)
 }
 
 /// 就绪检查等待：只对**配置了检查**的服务生效（None 立即返回，不改变原有启动语义）。
@@ -1052,6 +1068,8 @@ struct ProjectStartRow {
 /// 让"卡在哪一项"能在启动结果里直接看到。
 fn wait_for_health(
     state: &AppState,
+    project_id: &str,
+    run: u64,
     service_id: &str,
     check: &crate::core::health::HealthCheck,
 ) -> Result<(), String> {
@@ -1059,7 +1077,16 @@ fn wait_for_health(
     let Some(timeout) = crate::core::health::timeout(check) else { return Ok(()) };
     let started = std::time::Instant::now();
     loop {
+        // 用户已点停止：结束本轮等待（进程由 stop_project_services 负责结束），
+        // 外层循环随后也会因取消而退出——不把"被停止"记成启动失败
+        if !state.project_start.can_continue(project_id, run) {
+            return Ok(());
+        }
         if !state.process_mgr.is_running(service_id) {
+            // 停止与进程退出存在毫秒级交错：再确认一次不是"用户停止导致"的退出
+            if !state.project_start.can_continue(project_id, run) {
+                return Ok(());
+            }
             return Err("进程在就绪前退出".into());
         }
         let ready = match check {
@@ -1089,6 +1116,82 @@ fn wait_for_health(
     }
 }
 
+/// 项目批量启动的取消控制。
+///
+/// 背景：「全部启动」按序等待就绪可能持续数分钟（jp-console 这类上限 240 秒）。
+/// 没有它时，一旦开始就无法中断——界面只能把「全部停止」禁用掉；即使调用停止，
+/// 正在跑的启动循环也会把后面的服务继续拉起。
+///
+/// 语义：
+/// - `begin`：每次批量启动领一个代次；同项目的旧代次从此视为已取消（防并发启动叠加）。
+/// - `cancel`：标记**当前**代次取消（停止项目时先调它，再停进程）。
+/// - `if_active`：把「本代次仍有效」的判定与 spawn 放在同一把锁里，
+///   保证"停止之后不会再起新服务"没有竞态窗口。
+/// - `finish`：只在当前记录仍属本代次时清理（不能误删被新启动取代后的记录）。
+#[derive(Default)]
+pub struct ProjectStartControl {
+    next_run: std::sync::atomic::AtomicU64,
+    active: std::sync::Mutex<std::collections::HashMap<String, StartRun>>,
+}
+
+struct StartRun {
+    run: u64,
+    cancelled: bool,
+}
+
+impl ProjectStartControl {
+    pub fn begin(&self, project_id: &str) -> u64 {
+        let run = self.next_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.lock_guard().insert(project_id.to_string(), StartRun { run, cancelled: false });
+        run
+    }
+
+    pub fn cancel(&self, project_id: &str) {
+        if let Some(state) = self.lock_guard().get_mut(project_id) {
+            state.cancelled = true;
+        }
+    }
+
+    pub fn can_continue(&self, project_id: &str, run: u64) -> bool {
+        matches!(
+            self.lock_guard().get(project_id),
+            Some(s) if s.run == run && !s.cancelled
+        )
+    }
+
+    /// 仅当本代次仍有效时执行 `f`；判定与执行在同一把锁内（见结构体说明）。
+    pub fn if_active<T>(&self, project_id: &str, run: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let map = self.lock_guard();
+        match map.get(project_id) {
+            Some(s) if s.run == run && !s.cancelled => Some(f()),
+            _ => None,
+        }
+    }
+
+    pub fn finish(&self, project_id: &str, run: u64) {
+        let mut map = self.lock_guard();
+        if matches!(map.get(project_id), Some(s) if s.run == run) {
+            map.remove(project_id);
+        }
+    }
+
+    fn lock_guard(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, StartRun>> {
+        // 锁中毒时继续用内部数据：取消标记是尽力而为的控制面，不该因一次 panic 失效
+        self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 「全部启动」的结果：逐服务失败清单 + 是否被「全部停止」取消。
+///
+/// `cancelled` 必须回给调用方（UI/MCP）：被取消时后续服务没有启动，停止动作
+/// 已经关掉了项目级文件监听——调用方若还按"启动成功"去开监听，会留下
+/// "项目已停止但仍在监听、改文件可能触发重启"的残留。
+#[derive(serde::Serialize)]
+pub struct StartProjectResult {
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+}
+
 /// 一键启动项目全部已启用服务。
 ///
 /// 异步 + spawn_blocking：本命令会**串行** spawn 每个服务，并且先调 `running()`
@@ -1096,15 +1199,16 @@ fn wait_for_health(
 /// 内联在 IPC 请求路径上，会与所有其他 invoke（含 3 秒轮询 get_running）排队，
 /// 前端点"全部启动"后整体失去响应。同族的 stop_project_services 早就隔离了。
 #[tauri::command]
-pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: String) -> Result<Vec<String>, String> {
+pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: String) -> Result<StartProjectResult, String> {
     if project_id.trim().is_empty() { return Err("项目ID不能为空".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
+        // 领本轮代次：并发的重复批量启动会取代上一轮（旧轮在每次 spawn 前自动退出）。
+        // 停止项目会取消当前代次，本轮就此不再拉起后面的服务。
+        let run = state.project_start.begin(&project_id);
         let services = state.db.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, command, cwd, env_vars, open_port, boot_enabled, boot_credential_mode, health_check, crash_restart \
-                 FROM services WHERE project_id=?1 AND enabled=1 ORDER BY sort_index"
-            ).map_err(|e| format!("查询项目服务列表失败: {}", e))?;
+            let mut stmt = conn.prepare(PROJECT_START_SELECT)
+                .map_err(|e| format!("查询项目服务列表失败: {}", e))?;
             let rows = stmt.query_map([&project_id], |row| {
                 Ok(ProjectStartRow {
                     id: row.get("id")?,
@@ -1116,6 +1220,7 @@ pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: St
                     boot_enabled: row.get::<_, i32>("boot_enabled")? != 0,
                     boot_credential_mode: row.get("boot_credential_mode")?,
                     health_check: row.get("health_check")?,
+                    health_required: row.get::<_, i32>("health_required")? != 0,
                     crash_restart: row.get::<_, i32>("crash_restart")? != 0,
                 })
             }).map_err(|e| format!("读取项目服务数据失败: {}", e))?;
@@ -1133,9 +1238,12 @@ pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: St
         let ports_by_pid = crate::core::ports::listening_ports_by_pid();
         let proc_snapshot = crate::core::winproc::snapshot_processes();
         for svc in &services {
+            // 停止已落地：后面的服务一个都不再拉起（含开机启动路由/端口预检的副作用）
+            if !state.project_start.can_continue(&project_id, run) { break; }
             let ProjectStartRow {
                 id, name, command: cmd, cwd, env_vars, open_port, boot_enabled,
-                boot_credential_mode: boot_mode, health_check: health_raw, crash_restart,
+                boot_credential_mode: boot_mode, health_check: health_raw, health_required,
+                crash_restart,
             } = svc;
             // 正在构建的服务跳过：构建完成后 build_and_start 会自行启动它；
             // 此刻启动等于让服务跑在未完成的产物上（与 start_service 同一个判据）
@@ -1189,22 +1297,38 @@ pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: St
                 Err(e) => { errors.push(format!("{}: {}", name, e)); continue; }
             };
             let health = parse_health(health_raw);
-            match state.process_mgr.start(crate::core::process::ServiceSpawn {
-                project_id: &project_id, service_id: id, name, command: cmd, cwd,
-                env_vars: &envs, log_sink: log_sink(&app_handle), health_check: health.clone(),
-                crash_restart: *crash_restart,
+            // 判定与 spawn 同锁：停止若发生在这一刻前后，要么它看到这个进程并杀掉，
+            // 要么这里看到取消标记而不 spawn——不会留下"停止之后才起来"的服务
+            let started = match state.project_start.if_active(&project_id, run, || {
+                state.process_mgr.start(crate::core::process::ServiceSpawn {
+                    project_id: &project_id, service_id: id, name, command: cmd, cwd,
+                    env_vars: &envs, log_sink: log_sink(&app_handle), health_check: health.clone(),
+                    crash_restart: *crash_restart,
+                })
             }) {
+                Some(r) => r,
+                None => break,
+            };
+            match started {
                 Ok(()) => {
-                    // 配置了就绪检查才等待；这是“依赖等待”的落点：前一个服务没就绪，
-                    // 后面的服务不启动。超时/早退只记入本次启动结果，不杀进程。
-                    if let Err(e) = wait_for_health(&state, id, &health) {
-                        errors.push(format!("{}: {}", name, e));
+                    // 配置了就绪检查且未关闭阻断才等待；这是“依赖等待”的落点：
+                    // 前一个服务没就绪，后面的服务不启动。超时/早退只记入本次启动结果，不杀进程。
+                    // health_required=false（前后端并行）：直接启动下一个，检查仍在后台
+                    // 计算 ready/unready 供界面与自动重启探测使用。
+                    if waits_for_readiness(&health, *health_required) {
+                        if let Err(e) = wait_for_health(&state, &project_id, run, id, &health) {
+                            errors.push(format!("{}: {}", name, e));
+                        }
                     }
                 }
                 Err(e) => errors.push(format!("{}: {}", name, e)),
             }
         }
-        Ok(errors)
+        // 结束前取取消状态：取消可能发生在最后一个服务的等待期间（循环已正常走完），
+        // 此时同样不能再让调用方去开文件监听
+        let cancelled = !state.project_start.can_continue(&project_id, run);
+        state.project_start.finish(&project_id, run);
+        Ok(StartProjectResult { errors, cancelled })
     }).await.map_err(|e| format!("启动项目服务任务失败: {}", e))?
 }
 
@@ -1214,6 +1338,9 @@ pub async fn stop_project_services(app: tauri::AppHandle, project_id: String) ->
     if project_id.trim().is_empty() { return Err("项目ID不能为空".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        // **先取消**正在进行的批量启动，再停进程：启动循环每次 spawn 前都会检查取消标记，
+        // 并发的 spawn 与 cancel 在同一把锁内判定——停止返回后不会再有新服务被拉起。
+        state.project_start.cancel(&project_id);
         // 进程 key 为 service_id，需查出项目下所有服务 id 逐个停止
         let ids: Vec<String> = state.db.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT id FROM services WHERE project_id=?1")
@@ -2212,6 +2339,68 @@ fn stop_tool_command_inner(table: &ToolCmdTable, run_id: &str) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 批量启动的列清单要能在真实 schema 上执行；旧行/未配置时默认阻断。
+    #[test]
+    fn test_project_start_select_reads_health_required_default() {
+        let conn = rusqlite::Connection::open_in_memory().expect("内存库");
+        crate::database::init_schema(&conn).expect("建表");
+        conn.execute(
+            "INSERT INTO projects (id, name, path) VALUES ('p', 'P', 'C:/p')", [],
+        ).expect("插入项目");
+        conn.execute(
+            "INSERT INTO services (id, project_id, name) VALUES ('s', 'p', 'svc')", [],
+        ).expect("插入服务");
+        let mut stmt = conn.prepare(PROJECT_START_SELECT).expect("列清单必须与 schema 一致");
+        let (required, check): (i32, String) = stmt.query_row(["p"], |row| {
+            Ok((row.get("health_required")?, row.get("health_check")?))
+        }).expect("读取批量启动行");
+        assert_eq!(required, 1, "旧行/未配置 → 默认阻断");
+        assert_eq!(check, "", "未配置就绪检查");
+    }
+
+    /// 取消控制：停止能中断当前轮；新一轮取代旧一轮；结束只清理自己的代次。
+    #[test]
+    fn test_project_start_control_cancel_and_supersede() {
+        let ctrl = ProjectStartControl::default();
+        let run1 = ctrl.begin("p1");
+        assert!(ctrl.can_continue("p1", run1));
+        assert_eq!(ctrl.if_active("p1", run1, || 7), Some(7), "有效代次应执行");
+
+        ctrl.cancel("p1");
+        assert!(!ctrl.can_continue("p1", run1), "取消后不再继续");
+        assert_eq!(ctrl.if_active("p1", run1, || 7), None, "取消后不得 spawn");
+
+        // 新一轮取代旧一轮：旧轮即使没被显式 cancel 也必须退出
+        let run2 = ctrl.begin("p1");
+        assert!(ctrl.can_continue("p1", run2));
+        assert!(!ctrl.can_continue("p1", run1), "旧代次被取代");
+        assert_eq!(ctrl.if_active("p1", run1, || 7), None);
+
+        // 旧轮收尾不能删掉新轮的记录
+        ctrl.finish("p1", run1);
+        assert!(ctrl.can_continue("p1", run2), "旧轮 finish 不得误清新轮");
+        ctrl.finish("p1", run2);
+        assert!(!ctrl.can_continue("p1", run2), "本代次结束后不再有效");
+
+        // 不同项目互不影响
+        let a = ctrl.begin("pa");
+        let b = ctrl.begin("pb");
+        ctrl.cancel("pa");
+        assert!(ctrl.can_continue("pb", b));
+        assert!(!ctrl.can_continue("pa", a));
+    }
+
+    /// 阻断判据：没有检查时无可等待；只有"有检查且未关闭阻断"才等。
+    #[test]
+    fn test_waits_for_readiness() {
+        use crate::core::health::HealthCheck;
+        let tcp = HealthCheck::Tcp { host: "127.0.0.1".into(), port: 3306, timeout_secs: 60 };
+        assert!(waits_for_readiness(&tcp, true), "有检查 + 阻断开 → 等");
+        assert!(!waits_for_readiness(&tcp, false), "关闭阻断 → 不等，检查仍用于运行态");
+        assert!(!waits_for_readiness(&HealthCheck::None, true), "没有检查 → 无可等待");
+        assert!(!waits_for_readiness(&HealthCheck::None, false));
+    }
 
     /// 系统通知只覆盖**最终失败**：本地开着崩溃自动重启时由放弃事件通知，
     /// 开机启动服务的失败表本身就是最终态。

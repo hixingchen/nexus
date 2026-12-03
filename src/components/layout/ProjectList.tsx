@@ -37,7 +37,7 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
   const {
     projects, search, setSearch,
     expanded, expandedSvc, svcCache, expandingId,
-    actingIds,
+    actingIds, stoppingIds,
     showNewModal, setShowNewModal,
     ctxMenu, setCtxMenu,
     deleteTarget, setDeleteTarget,
@@ -117,6 +117,7 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
               services={svcCache[p.id] || []}
               isRunning={isProjectRunning(p.id)}
               acting={actingIds.has(p.id)}
+              stopping={stoppingIds.has(p.id)}
               expandedSvc={expandedSvc}
               onSelect={() => { onSelect(p.id); onProjectName?.(p.name); onProjectPath?.(p.path); }}
               onToggleExpand={e => toggleExpand(e, p.id)}
@@ -139,6 +140,7 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
           pinned={ctxProject?.pinned ?? false}
           running={ctxRunning}
           busy={actingIds.has(ctxMenu.id)}
+          stopBusy={stoppingIds.has(ctxMenu.id)}
           onClose={() => setCtxMenu(null)}
           onStart={() => void start(ctxMenu.id, ctxMenu.name)}
           onStop={() => void stop(ctxMenu.id, ctxMenu.name)}

@@ -204,6 +204,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             boot_credential_mode TEXT NOT NULL DEFAULT 's4u',
             -- 本地服务的就绪检查（JSON，空串 = 进程存活即就绪）；与 boot_check 同形状
             health_check TEXT NOT NULL DEFAULT '',
+            -- 就绪检查未通过时是否阻塞「全部启动」的后续服务（默认阻断）
+            health_required INTEGER NOT NULL DEFAULT 1,
             -- 稳定运行后崩溃是否自动重启（默认开）；本地服务与开机启动器共用
             crash_restart INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -364,6 +366,7 @@ const MIGRATION_COLUMNS: &[(&str, &str, &str)] = &[
     ("services", "boot_required", "INTEGER NOT NULL DEFAULT 0"),
     ("services", "boot_credential_mode", "TEXT NOT NULL DEFAULT 's4u'"),
     ("services", "health_check", "TEXT NOT NULL DEFAULT ''"),
+    ("services", "health_required", "INTEGER NOT NULL DEFAULT 1"),
     ("services", "crash_restart", "INTEGER NOT NULL DEFAULT 1"),
     ("open_tools", "executable", "TEXT NOT NULL DEFAULT ''"),
     ("open_tools", "args", "TEXT NOT NULL DEFAULT ''"),
@@ -400,14 +403,14 @@ pub const SERVICE_COLUMNS: &str =
     "id, project_id, name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, \
      restart_mode, enabled, show_file_tree, open_enabled, open_port, sort_index, tool_commands, \
      build_command, build_timeout_secs, boot_enabled, boot_order, boot_check, boot_required, \
-     boot_credential_mode, health_check, crash_restart";
+     boot_credential_mode, health_check, health_required, crash_restart";
 
 /// `UPDATE services` 允许改动的列（`id`/`project_id`/`sort_index` 不由更新命令改）。
 pub const SERVICE_UPDATABLE_COLUMNS: &str =
     "name, command, cwd, watch_paths, watch_include, watch_exclude, env_vars, restart_mode, \
      enabled, show_file_tree, open_enabled, open_port, tool_commands, build_command, \
      build_timeout_secs, boot_enabled, boot_order, boot_check, boot_required, \
-     boot_credential_mode, health_check, crash_restart";
+     boot_credential_mode, health_check, health_required, crash_restart";
 
 /// `service_templates` 的列清单——**唯一来源**（ARCH-20）。
 ///
@@ -465,6 +468,7 @@ pub fn query_services_by_project(conn: &Connection, project_id: &str) -> Result<
             boot_required: row.get::<_, i32>("boot_required")? != 0,
             boot_credential_mode: row.get("boot_credential_mode")?,
             health_check: row.get("health_check")?,
+            health_required: row.get::<_, i32>("health_required")? != 0,
             crash_restart: row.get::<_, i32>("crash_restart")? != 0,
         })
     }).map_err(|e| format!("读取服务数据失败: {}", e))?;
@@ -683,7 +687,7 @@ mod tests {
             ).unwrap();
             assert_eq!(has, 1, "projects.{col} 应被补齐");
         }
-        for col in ["watch_paths", "env_vars", "restart_mode", "enabled", "show_file_tree", "sort_index", "tool_commands", "build_command", "build_timeout_secs", "health_check"] {
+        for col in ["watch_paths", "env_vars", "restart_mode", "enabled", "show_file_tree", "sort_index", "tool_commands", "build_command", "build_timeout_secs", "health_check", "health_required"] {
             let has: i32 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('services') WHERE name=?1", [col], |r| r.get(0),
             ).unwrap();
@@ -728,6 +732,8 @@ mod tests {
         // 重启前构建：旧行没有配置 → 空命令 + 默认 600 秒
         assert_eq!(s.build_command, "");
         assert_eq!(s.build_timeout_secs, crate::models::DEFAULT_BUILD_TIMEOUT_SECS);
+        // 就绪检查阻断：旧行/未配置 → 默认阻断（与开关上线前的行为一致）
+        assert!(s.health_required);
     }
 
     /// 共享列清单必须覆盖 `services` 的**全部**列，且 UPDATE 清单必须是它的子集。

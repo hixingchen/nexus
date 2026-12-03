@@ -49,6 +49,8 @@ export interface ServiceFormDraft {
   /** 本地服务的就绪检查（模板模式不使用） */
   healthCheckKind: BootCheckKind;
   healthCheckValue: string;
+  /** 未就绪时是否阻断「全部启动」的后续服务（模板模式不使用） */
+  healthRequired: boolean;
   /** 崩溃后自动重启（模板模式不使用；模板不携带这个开关） */
   crashRestart: boolean;
 }
