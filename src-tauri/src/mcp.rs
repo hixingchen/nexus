@@ -158,7 +158,12 @@ async fn ai_knowledge_handler(
     };
     let knowledge = {
         let state = app.state::<AppState>();
-        crate::core::knowledge::context_digest(&state.db, &project.id, 30).unwrap_or_else(|e| {
+        crate::core::knowledge::context_digest(
+            &state.db,
+            &project.id,
+            crate::core::knowledge::DIGEST_BRIEF_ITEMS,
+        )
+        .unwrap_or_else(|e| {
             log::warn!("[mcp] 生成项目知识摘要失败: {}", e);
             String::new()
         })
@@ -3020,11 +3025,15 @@ impl ServerHandler for NexusMcpServer {
                  本轮发生失败/返工/被纠正、且判断该失败以后还会再出现时，用 append_ai_rule \
                  追加一行「遇到 X 就做 Y」（trigger 写触发场景）；不确定就只修当前问题。\
                  规则修改对新启动的会话生效；不要直接编辑 ~/.dsh/AGENTS.md（管理块会被覆盖）；不要把密钥写进规则。\
-                 项目知识库（项目级，随项目删除；每轮上下文已自动注入其目录摘要）：\
+                 项目知识库（项目级，随项目删除；上下文已自动注入全部条目标题，最近 12 条带一句结论）：\
                  开始处理项目任务前先 get_project_knowledge 读一次；写入前先查重（同一 kind+title 会更新而不是重复新增）。\
                  只记录基于本项目实际观察/验证的事实（依赖关系、启动顺序、踩坑、项目约定）；不写猜测，\
                  不重复可查的配置（命令/端口以 Nexus 数据库为准），不写密钥/凭据。\
                  发现条目过时/错误用 upsert_project_knowledge 纠正；确需删除时用 delete_project_knowledge（confirm: true）。\
+                 上限 100 条：写入返回「项目知识已达上限」时不要放弃、也不要随机删除——先 get_project_knowledge 读全量，\
+                 按四类清理后重试：① 命令/端口/字段这类代码与配置里能直接查到的；② 已完成任务的过程性记录；\
+                 ③ 被新结论取代的（合并进新条目）；④ 其实跨项目成立的（迁到 AI 规则）。\
+                 删除不可逆：先把候选清单告诉用户，优先合并/改写而不是删除，不要动 source=user 的条目。\
                  写入位置判定（AI 规则与项目知识库不要混用）：\
                  ① 换个项目/会话仍然成立的**做法或偏好**（遇到 X 就做 Y、用户习惯、通用教训）→ AI 规则（append_ai_rule）；\
                  ② 只对这个项目成立的**事实**（服务依赖、启动顺序、项目约定、本项目踩过的坑）→ 项目知识库；\

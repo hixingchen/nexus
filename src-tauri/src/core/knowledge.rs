@@ -7,7 +7,8 @@
 //!   知识是会话里现场积累的，复制出来的项目重新积累）。
 //! - **不重复可查的配置**：服务命令/端口这些能直接查库或看配置的，不应写进知识；
 //!   知识存的是推导结论与验证方法（见 MCP 工具描述的使用约定）。
-//! - 注入只给**目录**（标题 + 一句结论），详情由 AI 通过 `get_project_knowledge` 按需拉取。
+//! - 注入给**目录**：覆盖全部条目的标题（最近若干条再带一句结论），详情由 AI 通过
+//!   `get_project_knowledge` 按需拉取。条数不设上限——标题很便宜，漏掉条目才是真损失。
 
 use std::io::{Cursor, Read, Write};
 
@@ -23,6 +24,15 @@ pub const MAX_CONTENT_CHARS: usize = 2000;
 pub const MAX_TITLE_CHARS: usize = 120;
 /// 注入摘要时每条内容截断的长度（字符）：摘要只给"一句话结论"
 pub const DIGEST_CONTENT_CHARS: usize = 120;
+/// 目录里**带摘要**的条目数：摘要是大头（约 140 字符/条），标题只要 ~26 字符。
+/// 之前把「条数」和「带不带摘要」绑成一个上限，导致超过该数的条目永远进不了上下文；
+/// 现在拆开：条数覆盖全量，摘要只给最近这些。
+pub const DIGEST_BRIEF_ITEMS: usize = 12;
+/// 一份目录的字符硬上限（注入是会话成本）。超预算时先丢摘要、再截列表，
+/// 并在末尾显式写出"另有 N 条未列出"——静默截断会让模型以为看全了。
+pub const DIGEST_MAX_CHARS: usize = 6000;
+/// 退化渲染（丢了摘要仍超预算）时标题的截断长度
+pub const DIGEST_TITLE_CHARS: usize = 80;
 
 /// 允许的类别（固定集合，避免碎片化；AI 写入时选最接近的一个）
 pub const KINDS: [&str; 5] = ["dependency", "startup", "pitfall", "convention", "note"];
@@ -516,38 +526,115 @@ pub fn import_zip(
 
 /// 生成注入用的**目录摘要**（会话提示里每轮动态注入的内容）。
 ///
-/// 只给标题 + 一句结论 + 更新时间，详情让 AI 按需调工具；空库返回空串
-/// （空串不贡献上下文，见 dsh 的 PromptContext 语义）。
+/// 覆盖**全部条目**（项目本身有 `MAX_ENTRIES_PER_PROJECT` 封顶）：前 `brief_items` 条
+/// 带一句结论，其余只列标题。空库返回空串（空串不贡献上下文，见 dsh 的 PromptContext 语义）。
+///
+/// 三级降级，保证单份目录不超过 `DIGEST_MAX_CHARS`：
+/// ① 前 N 条带摘要；② 超预算则全部只列标题（标题截到 `DIGEST_TITLE_CHARS`）；
+/// ③ 仍超则按预算逐条放，末尾显式写"另有 N 条未列出"。
 pub fn context_digest(
     db: &Database,
     project_id: &str,
-    max_items: usize,
+    brief_items: usize,
 ) -> Result<String, String> {
-    let entries = db.with_conn(|conn| query_entries(conn, project_id, None, max_items))?;
+    let entries = db.with_conn(|conn| {
+        query_entries(conn, project_id, None, MAX_ENTRIES_PER_PROJECT)
+    })?;
     if entries.is_empty() {
         return Ok(String::new());
     }
-    let mut out = String::from(
-        "## 项目知识库（Nexus 自动注入）\n\
-         以下为本项目历史会话积累的事实目录。相关时用 get_project_knowledge 读取详情；\
-         若与实际观察冲突，以实际为准。\n",
-    );
-    for entry in &entries {
-        let brief: String = entry
-            .content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(DIGEST_CONTENT_CHARS)
-            .collect();
-        let updated = entry.updated_at.get(0..10).unwrap_or(&entry.updated_at);
-        out.push_str(&format!(
-            "- [{}] {}：{}（更新于 {}）\n",
-            entry.kind, entry.title, brief, updated
+    let header = "## 项目知识库（Nexus 自动注入）\n\
+                  以下为本项目历史会话积累的事实目录。相关时用 get_project_knowledge 读取详情；\
+                  若与实际观察冲突，以实际为准。\n";
+
+    // ① 前 N 条带摘要，其余只列标题
+    let brief_limit = brief_items.min(entries.len());
+    let with_briefs: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| digest_line(e, i < brief_limit, MAX_TITLE_CHARS))
+        .collect();
+    if digest_fits(header, &with_briefs) {
+        return Ok(join_digest(header, &with_briefs));
+    }
+
+    // ② 超预算：丢掉全部摘要（摘要是大头），标题截短后重试
+    let titles_only: Vec<String> = entries
+        .iter()
+        .map(|e| digest_line(e, false, DIGEST_TITLE_CHARS))
+        .collect();
+    if digest_fits(header, &titles_only) {
+        return Ok(join_digest(header, &titles_only));
+    }
+
+    // ③ 仍超：按字符预算逐条放，末尾显式说明剩下多少条（不静默截断）
+    let budget = DIGEST_MAX_CHARS
+        .saturating_sub(header.chars().count())
+        .saturating_sub(DIGEST_FOOTER_RESERVE);
+    let mut text = String::new();
+    let mut listed = 0usize;
+    for line in &titles_only {
+        let extra = line.chars().count() + usize::from(!text.is_empty());
+        if text.chars().count() + extra > budget {
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+        listed += 1;
+    }
+    let rest = entries.len().saturating_sub(listed);
+    if rest > 0 {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "- …另有 {rest} 条未列出（用 get_project_knowledge 查询）"
         ));
     }
-    Ok(out)
+    Ok(format!("{header}{text}\n"))
+}
+
+/// 截断列表时给尾部说明预留的字符数
+const DIGEST_FOOTER_RESERVE: usize = 60;
+
+fn digest_fits(header: &str, lines: &[String]) -> bool {
+    let body: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+    header.chars().count() + body <= DIGEST_MAX_CHARS
+}
+
+fn join_digest(header: &str, lines: &[String]) -> String {
+    let mut out = String::from(header);
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// 一行目录：`- [kind] 标题：首行摘要（更新于 YYYY-MM-DD）`；`with_brief=false` 时省掉摘要。
+///
+/// 日期只到**天**，所以同一天内的正文修订不会改变目录文本——dsh 按内容比较快照，
+/// 这样更新条目不会凭空多一份注入。
+fn digest_line(entry: &ProjectKnowledge, with_brief: bool, title_max: usize) -> String {
+    let updated = entry.updated_at.get(0..10).unwrap_or(&entry.updated_at);
+    let mut title: String = entry.title.chars().take(title_max).collect();
+    if title.chars().count() < entry.title.chars().count() {
+        title.push('…');
+    }
+    if !with_brief {
+        return format!("- [{}] {}（更新于 {}）", entry.kind, title, updated);
+    }
+    let brief: String = entry
+        .content
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(DIGEST_CONTENT_CHARS)
+        .collect();
+    format!("- [{}] {}：{}（更新于 {}）", entry.kind, title, brief, updated)
 }
 
 #[cfg(test)]
@@ -662,11 +749,56 @@ mod tests {
     #[test]
     fn digest_is_empty_for_empty_project_and_lists_entries_otherwise() {
         let db = test_db();
-        assert_eq!(context_digest(&db, "p1", 30).unwrap(), "", "空库不注入");
+        assert_eq!(context_digest(&db, "p1", DIGEST_BRIEF_ITEMS).unwrap(), "", "空库不注入");
         upsert(&db, "p1", "startup", "先起 MySQL", "再起 API 服务", "ai").unwrap();
-        let text = context_digest(&db, "p1", 30).unwrap();
+        let text = context_digest(&db, "p1", DIGEST_BRIEF_ITEMS).unwrap();
         assert!(text.contains("[startup] 先起 MySQL"));
         assert!(text.contains("再起 API 服务"));
+    }
+
+    /// 目录必须覆盖**全部**条目（条数不再设上限），只有摘要条数受 `brief_items` 限制。
+    #[test]
+    fn digest_lists_every_entry_and_limits_briefs() {
+        let db = test_db();
+        for i in 0..40 {
+            upsert(
+                &db,
+                "p1",
+                "note",
+                &format!("条目{i:02}"),
+                &format!("结论{i}"),
+                "ai",
+            )
+            .expect("写入");
+        }
+        let text = context_digest(&db, "p1", 5).unwrap();
+        for i in 0..40 {
+            assert!(text.contains(&format!("条目{i:02}")), "第 {i} 条不在目录里:\n{text}");
+        }
+        let brief_lines = text.lines().filter(|l| l.contains('：')).count();
+        assert_eq!(brief_lines, 5, "只有前 5 条带摘要:\n{text}");
+        assert!(text.chars().count() < DIGEST_MAX_CHARS);
+    }
+
+    /// 满额（100 条）且标题都很长时，目录必须仍受字符预算约束，并显式说明未列出的条数。
+    #[test]
+    fn digest_stays_within_budget_at_full_capacity() {
+        let db = test_db();
+        for i in 0..MAX_ENTRIES_PER_PROJECT {
+            let title = format!("{i:03}{}", "长".repeat(MAX_TITLE_CHARS - 3));
+            upsert(&db, "p1", "note", &title, "内容", "ai").expect("写入");
+        }
+        let text = context_digest(&db, "p1", DIGEST_BRIEF_ITEMS).unwrap();
+        assert!(
+            text.chars().count() <= DIGEST_MAX_CHARS,
+            "目录超预算: {} 字符",
+            text.chars().count()
+        );
+        assert!(
+            text.contains("另有") && text.contains("未列出"),
+            "截断时必须显式说明，不能静默:\n{}",
+            &text[text.len().saturating_sub(200)..]
+        );
     }
 
     #[test]
