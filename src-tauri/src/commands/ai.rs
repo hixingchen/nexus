@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_shell::ShellExt;
 
 use crate::AppState;
 use crate::core::ai::{AiSession, AiTimeouts};
@@ -759,6 +760,45 @@ pub async fn ai_runtime_import(
     .map_err(|e| format!("导入 AI 运行时任务失败: {}", e))?
 }
 
+/// AI 面板主文档允许停留的地址：about:blank 与环回 http(s)。
+///
+/// 其余 http(s) 由 `open_external_link` 交给系统浏览器（导航与新窗口两处 handler
+/// 共用本判据）。`url` crate 的 `host_str()` 对 IPv6 返回带方括号的 `[::1]`，
+/// 不带方括号的写法一并接受（防御未来改库行为）。
+fn panel_own_url(url: &tauri::Url) -> bool {
+    if url.scheme() == "about" {
+        return true;
+    }
+    matches!(url.scheme(), "http" | "https")
+        && matches!(
+            url.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
+        )
+}
+
+/// 把外站链接交给系统默认浏览器。
+///
+/// 为什么由 Nexus 一侧决定：dsh 的两条打开路径在嵌入场景都不可用——侧边栏内置
+/// 浏览器是 sandbox iframe（GitHub 等站点用 `X-Frame-Options: deny` 拒绝被嵌，
+/// 点开只有空白），新标签页的 `window.open` 被 wry 默认静默拒绝（没有处理器时
+/// `args.SetHandled(true)`，连日志都没有）。打开系统浏览器是嵌入 WebView 处理外链的通行做法。
+///
+/// `plugin-shell` 的 Rust `open` 已被标记弃用（建议迁 `tauri-plugin-opener`）。这里
+/// 继续用现有插件：应用已经注册它、前端的链接打开也走同一套 scope；为一次调用引入
+/// 第二个 opener 插件（新依赖 + 新权限面）不划算。等整体迁移时一起换。
+#[allow(deprecated)]
+fn open_external_link(app: &AppHandle, url: &tauri::Url) {
+    if !matches!(url.scheme(), "http" | "https") {
+        log::warn!("[ai] 已拒绝打开非 http(s) 链接: {}", url);
+        return;
+    }
+    match app.shell().open(url.to_string(), None) {
+        // 留成功日志：排查"点了没反应"时，这行是"到底有没有走到系统浏览器"的直接观测。
+        Ok(()) => log::info!("[ai] 外部链接已交给系统浏览器: {}", url),
+        Err(e) => log::warn!("[ai] 打开外部链接失败（{}）: {}", url, e),
+    }
+}
+
 /// 创建 AI 面板的内嵌子 WebView（带文档创建时注入的焦点记忆/恢复脚本）。
 ///
 /// 与 JS 侧 `new Webview(...)`（plugin:webview|create_webview，unstable）等价，
@@ -830,6 +870,9 @@ pub async fn create_ai_panel_webview(
         resume_session,
     );
 
+    // 两个 handler 各持一份 AppHandle：外壳打开链接需要它，而 builder 是移入链式调用
+    let nav_app = app.clone();
+    let link_app = app.clone();
     let builder = tauri::webview::WebviewBuilder::new(label, url)
         // HTML5 drag and drop（与 JS 创建时 dragDropEnabled: false 同义）
         .disable_drag_drop_handler()
@@ -840,20 +883,31 @@ pub async fn create_ai_panel_webview(
         // 导航守卫：面板只允许停留在环回 http(s) 上。
         // 只校验创建前的 URL 是不够的——加载后页面里的链接、重定向与 JS 导航可以把面板
         // 带到任意 URL：应用框架内的界面伪装，或指向本机其它环回端口（含 Nexus 自己的 GUI）。
-        // 保留 about:blank（部分引擎初始化时会先导航到它，拦掉会让面板白屏）。
-        .on_navigation(|url| {
-            if url.scheme() == "about" {
+        // 外站 http(s) 例外处理：交给系统浏览器、面板留在原地（dsh 的链接点击已被注入
+        // 脚本先一步接管，这里兜住重定向/脚本导航这类不经过点击的路径）。
+        .on_navigation(move |url| {
+            if panel_own_url(url) {
                 return true;
             }
-            let host_ok = matches!(url.host_str(), Some("localhost") | Some("127.0.0.1") | Some("::1"));
-            let scheme_ok = matches!(url.scheme(), "http" | "https");
-            if !(host_ok && scheme_ok) {
-                log::warn!("[ai] 面板导航已拦截（非环回 http/https）: {}", url);
+            if matches!(url.scheme(), "http" | "https") {
+                open_external_link(&nav_app, url);
+            } else {
+                log::warn!("[ai] 面板导航已拦截（非 http(s)）: {}", url);
             }
-            host_ok && scheme_ok
+            false
+        })
+        // 外站链接的新窗口请求（window.open / target=_blank）：交给系统浏览器，
+        // 不创建新的 Tauri WebView——那会绕开本页的导航守卫与几何管理。
+        // 未注册本处理器时 wry 会直接静默拒绝，这正是"点链接没反应"的另一半原因。
+        .on_new_window(move |url, _features| {
+            open_external_link(&link_app, &url);
+            tauri::webview::NewWindowResponse::Deny
         })
         // 文档创建时注入焦点记忆/恢复脚本 + 首次"上次会话"预置（每次导航重新执行，幂等）
         .initialization_script(&init_script)
+        // 外链接管：捕获阶段先于 dsh 自己的 React onClick，把外站链接交给
+        // on_new_window（→ 系统浏览器）。见脚本内说明。
+        .initialization_script(include_str!("../scripts/ai_open_external_links.js"))
         // 屏蔽 dsh 页面自带的右键菜单：主界面的全局禁止（src/main.tsx）作用于主文档，
         // 覆盖不到本子 WebView。用 for_all_frames：iframe 内的右键弹的是该帧自己的
         // 菜单，父文档的 contextmenu 监听收不到（Windows 上 wry 本就注入所有帧，
@@ -1105,6 +1159,23 @@ mod tests {
         assert!(err.contains("访问被拒绝"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AI 面板只允许停留环回与 about:blank；外站 http(s) 走系统浏览器（见 handler）。
+    #[test]
+    fn test_panel_navigation_policy() {
+        let url = |s: &str| s.parse::<tauri::Url>().expect("URL 解析");
+        assert!(panel_own_url(&url("about:blank")));
+        assert!(panel_own_url(&url("http://localhost:39662/?token=x")));
+        assert!(panel_own_url(&url("http://127.0.0.1:3000/")));
+        assert!(
+            panel_own_url(&url("http://[::1]:1420/")),
+            "IPv6 环回同样放行（host_str 带方括号）"
+        );
+        assert!(!panel_own_url(&url("https://github.com/")));
+        assert!(!panel_own_url(&url("http://localhost.evil.com/")));
+        assert!(!panel_own_url(&url("file:///C:/Windows/")));
+        assert!(!panel_own_url(&url("https://127.0.0.1.evil.com/")));
     }
 
     #[test]

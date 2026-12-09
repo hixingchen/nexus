@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { processApi, type AutoRestartNotice, type FileChangeEvent } from '../../services/service';
+import {
+  processApi,
+  type AiEditSelfCheckNotice,
+  type AutoRestartNotice,
+  type FileChangeEvent,
+} from '../../services/service';
 import { notifySystem } from '../../services/system';
 import { reportError } from '../../utils/error';
 import { notify } from '../../utils/notify';
@@ -85,6 +90,7 @@ export function RestartConfirm() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let unlistenAutoRestart: (() => void) | null = null;
+    let unlistenSelfCheck: (() => void) | null = null;
     listen<FileChangeEvent>('file-changed', (event) => {
       if (disposed) return;
       const { changes } = event.payload;
@@ -156,10 +162,30 @@ export function RestartConfirm() {
       reportError('订阅 service-auto-restart 失败', e, { silent: true });
     });
 
+    // AI 改动后重启的就绪自检（后端等完 ready/failed 才发）：
+    // 成功给一条短提示（确认"改完真的起来了"），失败/未确认给长提示。
+    // 窗口不在前台时的系统通知由后端在同一处发出，这里只负责应用内 toast。
+    listen<AiEditSelfCheckNotice>('ai-edit-selfcheck', (event) => {
+      if (disposed) return;
+      const p = event.payload;
+      notify({
+        variant: p.level,
+        title: p.title,
+        description: p.detail,
+        duration: p.level === 'success' ? 4000 : 12000,
+      });
+    }).then(fn => {
+      if (disposed) { fn(); return; }
+      unlistenSelfCheck = fn;
+    }).catch((e) => {
+      reportError('订阅 ai-edit-selfcheck 失败', e, { silent: true });
+    });
+
     return () => {
       disposed = true;
       unlisten?.();
       unlistenAutoRestart?.();
+      unlistenSelfCheck?.();
     };
   }, []);
 

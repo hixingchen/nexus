@@ -602,6 +602,21 @@ export interface AutoRestartNotice {
   error: string;
 }
 
+/**
+ * 「AI 改动后重启」的就绪自检结果（后端 `ai-edit-selfcheck`）。
+ *
+ * 回合结束钩子发起重启后，后端会继续等服务落定（ready/unready/failed），
+ * 再把结论推给界面；同一份结论也会写进下一轮 AI 上下文。
+ */
+export interface AiEditSelfCheckNotice {
+  /** 全部服务都已就绪才为 true；unready/超时按"未确认"处理 */
+  ok: boolean;
+  level: 'success' | 'warning' | 'error';
+  title: string;
+  /** 一句话结论（不包含错误摘录全文：摘录只在日志面板与下一轮上下文里） */
+  detail: string;
+}
+
 /** 运行状态总览：运行中 + 意外失败 */
 interface ProcessStatus {
   running: RunningService[];

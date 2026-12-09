@@ -58,6 +58,28 @@ const AUTO_LOG_MAX_LINES: usize = 30;
 const AUTO_LOG_MAX_BYTES: usize = 8 * 1024;
 const AUTO_LOG_MAX_LINE_CHARS: usize = 2_000;
 
+/// 项目现场摘要（随知识目录注入每一轮模型上下文）的条数与端口上限。
+///
+/// 摘要是**每轮成本**：超出上限的部分必须明确写出（静默截断会让模型以为看全了）。
+const RUNTIME_SCENE_MAX_SERVICES: usize = 30;
+const RUNTIME_SCENE_MAX_PORTS: usize = 5;
+/// 现场状态查询的最长等待。dsh 插件侧整次请求 1.5 秒超时，这里必须留出余量：
+/// 超时只丢现场摘要（知识目录照常返回），不能把整个注入拖垮。
+const RUNTIME_SCENE_TIMEOUT_MS: u64 = 800;
+
+/// 回合收尾自检：重启后等待服务落定（ready/unready/failed）的上限与轮询间隔。
+///
+/// 重启函数本身已经同步等完构建、发起启动；这里等的是"刚启动的进程有没有立刻死掉、
+/// 就绪检查有没有通过"。放在后台任务里跑，不拖慢回合结束钩子的 202 响应。
+const SELF_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SELF_CHECK_POLL_MS: u64 = 500;
+/// 自检摘要里单个失败服务的错误摘录上限：注入是每轮成本，比工具自动附带的 30 行更紧。
+const SELF_CHECK_LOG_MAX_LINES: usize = 12;
+const SELF_CHECK_LOG_MAX_BYTES: usize = 3 * 1024;
+const SELF_CHECK_LOG_MAX_LINE_CHARS: usize = 1_000;
+/// 摘要里最多展开几个失败服务的错误摘录（其余只写结论，避免上下文被日志淹没）。
+const SELF_CHECK_MAX_EXCERPTS: usize = 2;
+
 /// 打开「添加服务」编辑面板的预填草稿（`mcp-open-service-draft` 事件）。
 ///
 /// 只打开面板、不写数据库：服务命令等于任意代码执行，必须由用户在表单里
@@ -98,6 +120,13 @@ struct BoundProject {
     path: String,
 }
 
+/// 会话级「上一轮 AI 改动后自检」结果：`/ai/edited` 后台写入，`/ai/knowledge` 下一轮读取。
+///
+/// 每个 AI 会话一份（会话换了工作目录会重建服务，旧结果自然丢弃），不放进 AppState，
+/// 避免不同项目的会话互相覆盖。存的是**渲染好的文本**：dsh 按内容深度比较快照，
+/// 同一份结果必须逐字节稳定。
+type SelfCheckSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 /// dsh 插件在回合结束时上报的改动文件。
 #[derive(Deserialize)]
 struct AiEditedPayload {
@@ -112,27 +141,595 @@ struct AiEditedPayload {
 ///
 /// 与 MCP 工具 `restart_services_after_edit` 走同一个重启函数——插件只是把
 /// "模型忘了调工具"的那一轮补上，匹配/重启/跳过规则不分叉。
-/// 会话知识目录注入：dsh 插件在每次组装模型提示时拉取当前项目的知识摘要。
+/// 会话上下文注入：dsh 插件在每次组装模型提示时拉取「项目现场摘要 + 知识目录」。
 ///
-/// 空 body = 该项目还没有知识（空串不贡献上下文）；读库失败也返回空体——
-/// 注入是非关键路径，不能影响对话。
+/// 现场摘要让 AI 不必先调 `get_running` 才知道现状；知识目录让用户不必记得先查知识库。
+/// 任一部分读取失败只丢那一部分——注入是非关键路径，不能影响对话。
+/// 空 body = 该项目既没有服务也没有知识（空串不贡献上下文）。
 async fn ai_knowledge_handler(
-    axum::extract::State((app, project)): axum::extract::State<(tauri::AppHandle, Option<BoundProject>)>,
+    axum::extract::State((app, project, self_check)): axum::extract::State<(
+        tauri::AppHandle,
+        Option<BoundProject>,
+        SelfCheckSlot,
+    )>,
 ) -> axum::response::Response {
     let Some(project) = project else {
         return axum::response::Response::new(axum::body::Body::empty());
     };
-    let state = app.state::<AppState>();
-    let text = crate::core::knowledge::context_digest(&state.db, &project.id, 30)
-        .unwrap_or_else(|e| {
+    let knowledge = {
+        let state = app.state::<AppState>();
+        crate::core::knowledge::context_digest(&state.db, &project.id, 30).unwrap_or_else(|e| {
             log::warn!("[mcp] 生成项目知识摘要失败: {}", e);
             String::new()
-        });
+        })
+    };
+    let scene = runtime_scene(&app, &project).await;
+    // 上一轮 AI 改动后的自检结果（一次性快照，直到下一轮改动的结果覆盖它）
+    let last_edit = self_check
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_default();
+    let text = [scene, last_edit, knowledge]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     axum::response::Response::new(axum::body::Body::from(text))
 }
 
+/// 现场摘要的一行（顺序 = 服务列表顺序，即 `sort_index`）。
+struct RuntimeSceneEntry<'a> {
+    name: &'a str,
+    enabled: bool,
+    state: RuntimeSceneState<'a>,
+}
+
+enum RuntimeSceneState<'a> {
+    Running {
+        phase: &'a str,
+        ports: &'a [u16],
+    },
+    Failed {
+        exit_code: Option<i32>,
+        /// 已转成本地时间；空串 = 时间戳解析失败（正文省略该段）
+        clock: String,
+        port_conflict: Option<&'a crate::core::ports::PortConflict>,
+    },
+    Stopped,
+}
+
+/// 注入用的项目现场摘要。
+///
+/// 稳定性要求（直接决定 token）：文本只能在**服务状态真正变化**时变化。
+/// dsh 会拿每次组装出的上下文与已提交快照做深度比较，文本一变就多提交一份
+/// system-reminder。因此这里只用状态自带的信息（失败时刻来自失败事件本身），
+/// **绝不放"生成时刻"这类每轮都会变的值**。
+fn format_runtime_scene(entries: &[RuntimeSceneEntry<'_>]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let shown = entries.len().min(RUNTIME_SCENE_MAX_SERVICES);
+    let mut out = String::from("## 项目现场（Nexus 自动注入）\n");
+    for entry in &entries[..shown] {
+        out.push_str("- ");
+        out.push_str(entry.name);
+        out.push_str(": ");
+        match &entry.state {
+            RuntimeSceneState::Running { phase, ports } => {
+                out.push_str(match *phase {
+                    "starting" => "启动中",
+                    "unready" => "运行中（就绪检查未通过）",
+                    "ready" => "运行中（ready）",
+                    _ => "运行中",
+                });
+                if !ports.is_empty() {
+                    out.push_str("，端口 ");
+                    let shown_ports: Vec<String> = ports
+                        .iter()
+                        .take(RUNTIME_SCENE_MAX_PORTS)
+                        .map(|p| p.to_string())
+                        .collect();
+                    out.push_str(&shown_ports.join("/"));
+                    if ports.len() > RUNTIME_SCENE_MAX_PORTS {
+                        out.push_str(" 等");
+                    }
+                }
+            }
+            RuntimeSceneState::Failed {
+                exit_code,
+                clock,
+                port_conflict,
+            } => {
+                match exit_code {
+                    Some(code) => out.push_str(&format!("失败（退出码 {code}）")),
+                    None => out.push_str("失败（启动失败，进程没有起来）"),
+                }
+                if !clock.is_empty() {
+                    out.push_str(&format!("，发生于 {clock}"));
+                }
+                if let Some(conflict) = port_conflict {
+                    out.push('，');
+                    out.push_str(&port_conflict_summary(conflict));
+                }
+            }
+            RuntimeSceneState::Stopped => {
+                out.push_str(if entry.enabled {
+                    "已停止"
+                } else {
+                    "已停止（未启用）"
+                });
+            }
+        }
+        out.push('\n');
+    }
+    if entries.len() > shown {
+        out.push_str(&format!("- 另有 {} 个服务未列出\n", entries.len() - shown));
+    }
+    out.push_str(
+        "以上为缓存快照，可能过期；精确现状请用 get_running，失败详情用 get_service_logs。",
+    );
+    out
+}
+
+/// 端口冲突的一句话摘要（与界面失败卡片同一口径：哪个端口被谁占着）。
+fn port_conflict_summary(conflict: &crate::core::ports::PortConflict) -> String {
+    let who = conflict
+        .occupants
+        .iter()
+        .map(|o| format!("{} (PID {})", o.name, o.pid))
+        .collect::<Vec<_>>()
+        .join("、");
+    if who.is_empty() {
+        format!("端口 {} 被占用", conflict.port)
+    } else {
+        format!("端口 {} 被 {} 占用", conflict.port, who)
+    }
+}
+
+/// 失败时刻的本地时间（与界面展示同口径）；解析失败给空串，正文自然省略。
+fn failure_clock(ts: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 生成当前项目的现场摘要；任何一步失败都返回空串（调用方退回只注入知识目录）。
+async fn runtime_scene(app: &tauri::AppHandle, project: &BoundProject) -> String {
+    let services = {
+        let state = app.state::<AppState>();
+        match state
+            .db
+            .with_conn(|conn| crate::database::query_services_by_project(conn, &project.id))
+        {
+            Ok(services) => services,
+            Err(e) => {
+                log::warn!("[mcp] 生成项目现场摘要失败（查询服务）: {}", e);
+                return String::new();
+            }
+        }
+    };
+    if services.is_empty() {
+        return String::new();
+    }
+    // 复用 `get_running`：与界面轮询、`get_running` 工具同一口径（含就绪探测与开机服务合并）。
+    // 有超时保护：插件整次请求 1.5 秒超时，这里不能成为拖慢注入的那一段。
+    let status = match tokio::time::timeout(
+        std::time::Duration::from_millis(RUNTIME_SCENE_TIMEOUT_MS),
+        crate::commands::process::get_running(app.clone()),
+    )
+    .await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            log::warn!("[mcp] 生成项目现场摘要失败（运行状态）: {}", e);
+            return String::new();
+        }
+        Err(_) => {
+            log::warn!(
+                "[mcp] 生成项目现场摘要超时（>{}ms），本轮只注入知识目录",
+                RUNTIME_SCENE_TIMEOUT_MS
+            );
+            return String::new();
+        }
+    };
+    format_runtime_scene(&scene_entries(&services, &status))
+}
+
+/// 服务配置 + 运行状态 → 摘要行（纯函数，便于单测）。
+///
+/// 同一服务同时出现在 running 与 failed 时以 running 为准：失败列表可能保留
+/// 上一次的失败记录，而当前进程确实活着。
+fn scene_entries<'a>(
+    services: &'a [crate::models::Service],
+    status: &'a crate::commands::process::ProcessStatus,
+) -> Vec<RuntimeSceneEntry<'a>> {
+    let running: HashMap<&str, &crate::commands::process::RunningService> = status
+        .running
+        .iter()
+        .map(|r| (r.service_id.as_str(), r))
+        .collect();
+    let failed: HashMap<&str, &crate::core::process::FailedService> = status
+        .failed
+        .iter()
+        .map(|f| (f.service_id.as_str(), f))
+        .collect();
+    services
+        .iter()
+        .map(|service| {
+            let state = if let Some(running) = running.get(service.id.as_str()) {
+                RuntimeSceneState::Running {
+                    phase: running.phase.as_str(),
+                    ports: &running.listening_ports,
+                }
+            } else if let Some(failed) = failed.get(service.id.as_str()) {
+                RuntimeSceneState::Failed {
+                    exit_code: failed.exit_code,
+                    clock: failure_clock(&failed.timestamp),
+                    port_conflict: failed.port_conflict.as_ref(),
+                }
+            } else {
+                RuntimeSceneState::Stopped
+            };
+            RuntimeSceneEntry {
+                name: &service.name,
+                enabled: service.enabled,
+                state,
+            }
+        })
+        .collect()
+}
+
+/// 回合收尾自检的单个服务结果。
+enum SelfCheckOutcome {
+    Ready { ports: Vec<u16> },
+    /// 进程在运行，但就绪检查未通过（见服务配置的 health_check）
+    Unready,
+    Failed { reason: String, excerpt: Vec<String> },
+    /// 自检窗口内没等到结论（仍在启动，或状态读取失败）
+    Timeout,
+}
+
+/// 一次「AI 改动后重启」的自检结果。
+struct SelfCheckReport {
+    /// 自检完成时刻（本地时间）。这是一次性快照，允许带时间戳；现场摘要则相反，
+    /// 只在状态真正变化时才变（见 `format_runtime_scene`）。
+    checked_at: String,
+    /// (service_id, service_name, outcome)，顺序 = 重启顺序
+    outcomes: Vec<(String, String, SelfCheckOutcome)>,
+    /// 命中但因未运行/构建中被跳过的服务数
+    skipped: usize,
+}
+
+/// 生成下一轮注入用的自检摘要；没有任何重启结果时返回空串（不贡献上下文）。
+fn format_self_check(report: &SelfCheckReport) -> String {
+    if report.outcomes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## 上一轮 AI 改动后的自检（Nexus 自动注入）\n");
+    out.push_str(&format!(
+        "- 自检于 {}（一次性快照；当前状态以上方《项目现场》或 get_running 为准）\n",
+        report.checked_at
+    ));
+    for (_, name, outcome) in &report.outcomes {
+        match outcome {
+            SelfCheckOutcome::Ready { ports } => {
+                out.push_str(&format!("- 重启 {name}：已就绪"));
+                if !ports.is_empty() {
+                    let shown: Vec<String> = ports
+                        .iter()
+                        .take(RUNTIME_SCENE_MAX_PORTS)
+                        .map(u16::to_string)
+                        .collect();
+                    out.push_str(&format!("，端口 {}", shown.join("/")));
+                    if ports.len() > RUNTIME_SCENE_MAX_PORTS {
+                        out.push_str(" 等");
+                    }
+                }
+                out.push('\n');
+            }
+            SelfCheckOutcome::Unready => {
+                out.push_str(&format!("- 重启 {name}：进程在运行，但就绪检查未通过\n"));
+            }
+            SelfCheckOutcome::Failed { reason, excerpt } => {
+                out.push_str(&format!("- 重启 {name}：启动失败。{}\n", reason));
+                if !excerpt.is_empty() {
+                    out.push_str("  错误摘录：\n");
+                    for line in excerpt {
+                        out.push_str("    ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+            SelfCheckOutcome::Timeout => {
+                out.push_str(&format!(
+                    "- 重启 {name}：自检超时，仍未确认就绪（可能仍在构建/启动）\n"
+                ));
+            }
+        }
+    }
+    if report.skipped > 0 {
+        out.push_str(&format!(
+            "- 另有 {} 个命中的服务未重启（未运行或仍在构建中）\n",
+            report.skipped
+        ));
+    }
+    out
+}
+
+/// 自检结果 → 界面提示的一句话结论（level, title, detail）。
+fn self_check_notice(report: &SelfCheckReport) -> (&'static str, String, String) {
+    let failed: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|(_, _, outcome)| matches!(outcome, SelfCheckOutcome::Failed { .. }))
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    let uncertain: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|(_, _, outcome)| {
+            matches!(
+                outcome,
+                SelfCheckOutcome::Unready | SelfCheckOutcome::Timeout
+            )
+        })
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    let restarted: Vec<&str> = report
+        .outcomes
+        .iter()
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        return (
+            "error",
+            format!("AI 改动后重启失败：{}", failed.join("、")),
+            "错误摘录已写入下一轮 AI 上下文；完整输出见该服务的日志面板。".to_string(),
+        );
+    }
+    if !uncertain.is_empty() {
+        return (
+            "warning",
+            format!("AI 改动后重启未确认就绪：{}", uncertain.join("、")),
+            "进程在运行，但就绪检查未通过或自检超时；结果已写入下一轮 AI 上下文。".to_string(),
+        );
+    }
+    (
+        "success",
+        format!("AI 改动后已重启：{}", restarted.join("、")),
+        "服务已按改动重启并就绪；结果已写入下一轮 AI 上下文。".to_string(),
+    )
+}
+
+/// 自检完成后通知界面与后台。
+fn emit_self_check(app: &tauri::AppHandle, report: &SelfCheckReport) {
+    let (level, title, detail) = self_check_notice(report);
+    let payload = json!({
+        "ok": level == "success",
+        "level": level,
+        "title": title,
+        "detail": detail,
+    });
+    if let Err(e) = app.emit("ai-edit-selfcheck", payload) {
+        log::warn!("[mcp] 发送 AI 自检事件失败: {}", e);
+    }
+    // 失败时窗口可能不在前台：与崩溃通知同一条通道（点击回到主窗口）。
+    // 成功/未确认保持安静——应用内 toast 已经给出提示，每轮都弹系统通知会打扰。
+    if level == "error" {
+        if let Err(e) = crate::commands::notify::notify_if_background(app, "error", &title, &detail)
+        {
+            log::warn!("[mcp] 发送 AI 自检系统通知失败: {}", e);
+        }
+    }
+}
+
+/// 失败记录是否发生在本轮重启之后。
+///
+/// 失败表可能保留上一次的旧记录（服务已重新跑起来但失败记录还在），不能把旧结论
+/// 当成这次重启的结果。解析失败按"是本次"处理：宁可报出来，不静默漏掉。
+fn failure_after(
+    failure: &crate::core::process::FailedService,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&failure.timestamp)
+        .map(|ts| ts.with_timezone(&chrono::Utc) + chrono::Duration::seconds(5) >= started_at)
+        .unwrap_or(true)
+}
+
+/// 从状态快照得出单个服务的结论。`timed_out` = 自检窗口已到，`starting` 不再等。
+fn settled_outcome(
+    running: Option<&crate::commands::process::RunningService>,
+    failed: Option<&crate::core::process::FailedService>,
+    timed_out: bool,
+) -> SelfCheckOutcome {
+    if let Some(running) = running {
+        if running.phase == "starting" {
+            return SelfCheckOutcome::Timeout;
+        }
+        return match running.phase.as_str() {
+            "unready" => SelfCheckOutcome::Unready,
+            _ => SelfCheckOutcome::Ready {
+                ports: running.listening_ports.clone(),
+            },
+        };
+    }
+    if let Some(failed) = failed {
+        let mut reason = match failed.exit_code {
+            Some(code) => format!("退出码 {code}"),
+            None => "进程没有起来".to_string(),
+        };
+        if let Some(conflict) = &failed.port_conflict {
+            reason.push('；');
+            reason.push_str(&port_conflict_summary(conflict));
+        }
+        return SelfCheckOutcome::Failed {
+            reason,
+            excerpt: Vec::new(),
+        };
+    }
+    // 只有超时分支会走到这里（settle 分支已保证有结论）
+    debug_assert!(timed_out);
+    SelfCheckOutcome::Timeout
+}
+
+/// 等刚重启的服务落定（ready/unready/failed）；返回每个服务的结论。
+///
+/// 与 `wait_for_ready` 同语义：秒退的服务可能既不在 running 也不在 failed，
+/// 所以至少观察 2 秒再下结论；`get_running` 与界面轮询同一口径（含开机服务合并）。
+async fn wait_restarted_services(
+    app: &tauri::AppHandle,
+    project_id: &str,
+    services: &[(String, String)],
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, String, SelfCheckOutcome)> {
+    let begin = std::time::Instant::now();
+    let settle_at = begin + std::time::Duration::from_secs(2);
+    let deadline = begin + SELF_CHECK_TIMEOUT;
+    loop {
+        let status = match crate::commands::process::get_running(app.clone()).await {
+            Ok(status) => status,
+            Err(e) => {
+                log::warn!("[mcp] 自检读取运行状态失败: {}", e);
+                return services
+                    .iter()
+                    .map(|(id, name)| (id.clone(), name.clone(), SelfCheckOutcome::Timeout))
+                    .collect();
+            }
+        };
+        let running: HashMap<&str, &crate::commands::process::RunningService> = status
+            .running
+            .iter()
+            .filter(|r| r.project_id == project_id)
+            .map(|r| (r.service_id.as_str(), r))
+            .collect();
+        // 只认本次重启之后的新失败记录
+        let failed: HashMap<&str, &crate::core::process::FailedService> = status
+            .failed
+            .iter()
+            .filter(|f| failure_after(f, started_at))
+            .map(|f| (f.service_id.as_str(), f))
+            .collect();
+        let pending = services.iter().any(|(id, _)| match running.get(id.as_str()) {
+            Some(running) => running.phase == "starting",
+            None => !failed.contains_key(id.as_str()),
+        });
+        let now = std::time::Instant::now();
+        let timed_out = now >= deadline;
+        if (!pending && now >= settle_at) || timed_out {
+            return services
+                .iter()
+                .map(|(id, name)| {
+                    let outcome = settled_outcome(
+                        running.get(id.as_str()).copied(),
+                        failed.get(id.as_str()).copied(),
+                        timed_out,
+                    );
+                    (id.clone(), name.clone(), outcome)
+                })
+                .collect();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(SELF_CHECK_POLL_MS)).await;
+    }
+}
+
+/// 失败服务的错误摘录（自检摘要用，比工具自动附带的上限更紧）。
+async fn failure_excerpt(app: &tauri::AppHandle, service_id: &str) -> Vec<String> {
+    match crate::commands::process::get_service_logs(app.clone(), service_id.to_string()).await {
+        Ok(logs) => {
+            recent_log_excerpt(
+                &logs,
+                SELF_CHECK_LOG_MAX_LINES,
+                SELF_CHECK_LOG_MAX_BYTES,
+                SELF_CHECK_LOG_MAX_LINE_CHARS,
+            )
+            .0
+        }
+        Err(e) => {
+            log::warn!("[mcp] 读取失败服务 {} 的日志失败: {}", service_id, e);
+            Vec::new()
+        }
+    }
+}
+
+/// 把重启结果整理成自检报告：等重启服务落定，再补齐失败服务的错误摘录。
+async fn build_self_check_report(
+    app: &tauri::AppHandle,
+    project: &BoundProject,
+    restart: &Value,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> SelfCheckReport {
+    let list = |key: &str| {
+        restart
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let restarted: Vec<(String, String)> = list("restarted")
+        .iter()
+        .filter_map(|item| {
+            Some((
+                item.get("id")?.as_str()?.to_string(),
+                item.get("name")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let mut outcomes = if restarted.is_empty() {
+        Vec::new()
+    } else {
+        wait_restarted_services(app, &project.id, &restarted, started_at).await
+    };
+    // 重启调用本身失败（构建失败、停止失败等）：原因直接取返回的错误
+    for item in list("failed") {
+        let (Some(id), Some(name)) = (
+            item.get("id").and_then(Value::as_str),
+            item.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let reason = item
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("重启失败（原因未返回）")
+            .to_string();
+        outcomes.push((
+            id.to_string(),
+            name.to_string(),
+            SelfCheckOutcome::Failed {
+                reason,
+                excerpt: Vec::new(),
+            },
+        ));
+    }
+    // 失败服务的错误摘录：最多展开 SELF_CHECK_MAX_EXCERPTS 个（每轮成本有上限）
+    let mut excerpt_budget = SELF_CHECK_MAX_EXCERPTS;
+    for (id, _, outcome) in outcomes.iter_mut() {
+        if let SelfCheckOutcome::Failed { excerpt, .. } = outcome {
+            if excerpt_budget > 0 {
+                *excerpt = failure_excerpt(app, id).await;
+                excerpt_budget -= 1;
+            }
+        }
+    }
+    SelfCheckReport {
+        checked_at: chrono::Local::now().format("%m-%d %H:%M:%S").to_string(),
+        outcomes,
+        skipped: list("skipped").len(),
+    }
+}
+
 async fn ai_edited_handler(
-    axum::extract::State((app, project)): axum::extract::State<(tauri::AppHandle, Option<BoundProject>)>,
+    axum::extract::State((app, project, self_check)): axum::extract::State<(
+        tauri::AppHandle,
+        Option<BoundProject>,
+        SelfCheckSlot,
+    )>,
     axum::Json(payload): axum::Json<AiEditedPayload>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -154,6 +751,7 @@ async fn ai_edited_handler(
     let files = payload.changed_files;
     let source_for_task = source.clone();
     tauri::async_runtime::spawn(async move {
+        let started_at = chrono::Utc::now();
         match restart_services_for_changed_files(&app, &project, &files, &source_for_task).await {
             Ok(value) => {
                 log::info!(
@@ -162,6 +760,26 @@ async fn ai_edited_handler(
                     value.get("skipped").and_then(Value::as_array).map_or(0, |a| a.len()),
                     value.get("failed").and_then(Value::as_array).map_or(0, |a| a.len()),
                 );
+                // 重启只是"发起"：再等服务落定，把"重启了"变成"验证过"。
+                // 结果同时写进下一轮注入摘要与界面提示。
+                let report = build_self_check_report(&app, &project, &value, started_at).await;
+                let summary = format_self_check(&report);
+                if !summary.is_empty() {
+                    log::info!(
+                        "[mcp] 回合结束自检: services={} failed={} skipped={}",
+                        report.outcomes.len(),
+                        report
+                            .outcomes
+                            .iter()
+                            .filter(|(_, _, o)| matches!(o, SelfCheckOutcome::Failed { .. }))
+                            .count(),
+                        report.skipped,
+                    );
+                    if let Ok(mut slot) = self_check.lock() {
+                        *slot = Some(summary);
+                    }
+                    emit_self_check(&app, &report);
+                }
             }
             Err(e) => log::warn!("[mcp] 回合结束自动重启失败: {}", e),
         }
@@ -262,13 +880,14 @@ pub(crate) fn start_session(
                 Default::default(),
                 config,
             );
-        let ai_state = (server_app.clone(), server_project.clone());
+        // 自检结果槽位随服务存活：会话结束（或换目录重建）即丢弃
+        let ai_state = (server_app.clone(), server_project.clone(), SelfCheckSlot::default());
         let router = axum::Router::new()
             .nest_service("/mcp", service)
             // dsh 插件在 `agent/turn-stopping` 时调用：AI 改完代码、回合关闭前，
             // 由 Nexus 按改动文件重启 mode=3 服务。同一 Bearer token，只对本会话生效。
             .route("/ai/edited", axum::routing::post(ai_edited_handler))
-            // dsh 知识注入插件在每次组装提示时调用：返回当前绑定项目的知识目录摘要
+            // dsh 注入插件在每次组装提示时调用：项目现场摘要 + 上一轮自检 + 知识目录
             .route("/ai/knowledge", axum::routing::post(ai_knowledge_handler))
             .with_state(ai_state)
             // Bearer 校验：端口在回环上，本机其它进程理论上可访问；token 每次会话随机，
@@ -1518,11 +2137,14 @@ impl NexusMcpServer {
         }
     }
 
-    /// 单个失败服务的最近日志（自动附带用，带小上限）。
+    /// 单个失败服务的日志摘录（自动附带用，带小上限）。
+    ///
+    /// 优先错误行 ± 上下文；日志里认不出错误行时退回最近 30 行——根因常比尾部更靠前，
+    /// 只取尾部正是「模型看完还说不知道为啥挂」的来源。
     async fn failure_log_tail(&self, service: &crate::models::Service) -> Value {
         match crate::commands::process::get_service_logs(self.app.clone(), service.id.clone()).await {
             Ok(logs) => {
-                let (lines, truncated) = recent_log_lines(
+                let (lines, truncated, mode) = recent_log_excerpt(
                     &logs,
                     AUTO_LOG_MAX_LINES,
                     AUTO_LOG_MAX_BYTES,
@@ -1533,6 +2155,7 @@ impl NexusMcpServer {
                     "service_name": service.name,
                     "lines": lines,
                     "truncated": truncated,
+                    "mode": mode,
                 })
             }
             Err(e) => json!({
@@ -2606,15 +3229,8 @@ fn recent_log_lines(
     let mut bytes = 0usize;
     let mut line_clipped = false;
     for line in logs[window_start..].iter().rev() {
-        let text = strip_ansi(&line.text);
-        let text = if text.chars().count() > max_line_chars {
-            line_clipped = true;
-            let clipped: String = text.chars().take(max_line_chars).collect();
-            format!("{}…[本行已截断]", clipped)
-        } else {
-            text
-        };
-        let rendered = format!("[{}] {} {}", line.timestamp, line.stream, text);
+        let (rendered, clipped) = render_log_line(line, max_line_chars);
+        line_clipped |= clipped;
         if bytes + rendered.len() > max_bytes && !kept_rev.is_empty() {
             break;
         }
@@ -2624,6 +3240,172 @@ fn recent_log_lines(
     kept_rev.reverse();
     let truncated = window_start > 0 || kept_rev.len() < total - window_start || line_clipped;
     (kept_rev, truncated)
+}
+
+/// 渲染一行日志（去 ANSI + 按字符截断 + 统一前缀），并报告是否发生了单行截断。
+fn render_log_line(
+    line: &crate::core::logpipe::LogLine,
+    max_line_chars: usize,
+) -> (String, bool) {
+    let text = strip_ansi(&line.text);
+    let (text, clipped) = if text.chars().count() > max_line_chars {
+        let clipped: String = text.chars().take(max_line_chars).collect();
+        (format!("{}…[本行已截断]", clipped), true)
+    } else {
+        (text, false)
+    };
+    (format!("[{}] {} {}", line.timestamp, line.stream, text), clipped)
+}
+
+/// 错误摘录里每条错误行前/后各带几行上下文。
+const AUTO_LOG_CONTEXT_LINES: usize = 2;
+
+/// 该行是否"像错误"（启发式，只用于失败日志摘录）。
+///
+/// 与前端日志面板（`src/utils/logFilter.ts`）同一口径：只认日志级别词、常见异常头与
+/// Nexus 自己写的失败标记。宁可漏判（退回尾部），也不把正文里的普通单词误判成错误——
+/// 摘录的代价是漏掉上下文，误判的代价是让模型盯着一行无关日志。
+fn is_error_log_line(line: &crate::core::logpipe::LogLine) -> bool {
+    let text = strip_ansi(&line.text);
+    // Nexus 自己的生命周期标记（`system` 流）：失败服务的日志靠它们解释原因
+    if line.stream == "system" {
+        return ["启动失败", "进程已退出", "退出码", "命令失败", "跟随失败", "无法唤醒", "构建失败", "端口"]
+            .iter()
+            .any(|marker| text.contains(marker));
+    }
+    const WORDS: &[&str] = &["error", "failed", "failure", "fatal", "panic", "critical", "severe"];
+    const SUBSTRINGS: &[&str] = &[
+        "exception",
+        "traceback",
+        "caused by",
+        "address already in use",
+        "eaddrinuse",
+        "outofmemory",
+        "stack trace",
+        "connection refused",
+        "unhandled",
+        "segmentation fault",
+    ];
+    const ZH: &[&str] = &["错误", "异常", "失败", "拒绝", "无法", "超时"];
+    WORDS.iter().any(|word| contains_ascii_word_ci(&text, word))
+        || SUBSTRINGS.iter().any(|sub| contains_ascii_ci(&text, sub))
+        || ZH.iter().any(|word| text.contains(word))
+}
+
+/// ASCII 大小写不敏感的子串匹配（非 ASCII 字节原样比较）。
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_ascii_lowercase().contains(needle)
+}
+
+/// ASCII 大小写不敏感的"整词"匹配：前后不能紧挨字母/数字/下划线。
+/// 避免把 `errors=0`、`terror` 这类正文词当成 ERROR 级别。
+fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let boundary = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        let before_ok = lower[..start].chars().next_back().is_none_or(boundary);
+        let after_ok = lower[end..].chars().next().is_none_or(boundary);
+        if before_ok && after_ok {
+            return true;
+        }
+        // 从下一个字符继续找（不能停在匹配起点，否则重叠匹配会漏）
+        from = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+        if from >= lower.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// 失败日志摘录：**优先**错误行 ± 上下文，没有错误行时退回最近 `max_lines` 行。
+///
+/// 为什么不是只取尾部：长日志里根因通常早于失败的尾部（真正的异常第一现场，
+/// 后面是级联报错与退出码）。窗口之间/前后的省略都用 `…` 行明确标出，不静默丢行。
+///
+/// 返回 `(lines, truncated, mode)`：`mode` 是 `"excerpt"` 或 `"tail"`，让模型知道
+/// 这份日志是摘录还是完整尾部（两者都用 `truncated` 表达"有内容没显示"）。
+fn recent_log_excerpt(
+    logs: &[std::sync::Arc<crate::core::logpipe::LogLine>],
+    max_lines: usize,
+    max_bytes: usize,
+    max_line_chars: usize,
+) -> (Vec<String>, bool, &'static str) {
+    let total = logs.len();
+    if total == 0 {
+        return (Vec::new(), false, "tail");
+    }
+    let hits: Vec<usize> = logs
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| is_error_log_line(line))
+        .map(|(i, _)| i)
+        .collect();
+    if hits.is_empty() {
+        let (lines, truncated) = recent_log_lines(logs, max_lines, max_bytes, max_line_chars);
+        return (lines, truncated, "tail");
+    }
+
+    // 合并重叠/相邻窗口，避免多个相邻错误把同一段上下文重复输出
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for &hit in &hits {
+        let start = hit.saturating_sub(AUTO_LOG_CONTEXT_LINES);
+        let end = (hit + AUTO_LOG_CONTEXT_LINES).min(total - 1);
+        match windows.last_mut() {
+            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+            _ => windows.push((start, end)),
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut omitted = false;
+    let mut line_clipped = false;
+    let mut next_expected = 0usize;
+    'windows: for (start, end) in windows {
+        if start > next_expected {
+            let count = start - next_expected;
+            let marker = if out.is_empty() {
+                format!("…（前 {} 行未摘录）", count)
+            } else {
+                format!("…（省略 {} 行）", count)
+            };
+            // 省略标记本身也占一行/一段字节：预算连它都放不下时直接收尾
+            if out.len() >= max_lines || (bytes + marker.len() + 1 > max_bytes && !out.is_empty()) {
+                omitted = true;
+                break;
+            }
+            bytes += marker.len() + 1;
+            out.push(marker);
+            omitted = true;
+        }
+        for (index, line) in logs.iter().enumerate().take(end + 1).skip(start) {
+            if out.len() >= max_lines {
+                omitted = true;
+                break 'windows;
+            }
+            let (rendered, clipped) = render_log_line(line, max_line_chars);
+            if bytes + rendered.len() > max_bytes && !out.is_empty() {
+                omitted = true;
+                break 'windows;
+            }
+            bytes += rendered.len() + 1;
+            out.push(rendered);
+            line_clipped |= clipped;
+            next_expected = index + 1;
+        }
+    }
+    if next_expected < total {
+        let count = total - next_expected;
+        let marker = format!("…（其后 {} 行未摘录）", count);
+        if out.len() < max_lines && bytes + marker.len() < max_bytes {
+            out.push(marker);
+        }
+        omitted = true;
+    }
+    (out, omitted || line_clipped, "excerpt")
 }
 
 /// 去掉 ANSI 转义序列（CSI 与常见双字符序列；OSC 也按终止符跳过）。
@@ -2850,6 +3632,245 @@ mod tests {
         assert!(camel.source.is_none());
     }
 
+    /// 现场摘要：顺序跟随服务列表（sort_index），三种状态各自成句，并提示以工具为准。
+    #[test]
+    fn runtime_scene_lists_states_in_service_order() {
+        let entries = vec![
+            RuntimeSceneEntry {
+                name: "web",
+                enabled: true,
+                state: RuntimeSceneState::Running {
+                    phase: "ready",
+                    ports: &[3000],
+                },
+            },
+            RuntimeSceneEntry {
+                name: "api",
+                enabled: true,
+                state: RuntimeSceneState::Failed {
+                    exit_code: Some(1),
+                    clock: "12-08 14:31:02".into(),
+                    port_conflict: None,
+                },
+            },
+            RuntimeSceneEntry {
+                name: "mysql",
+                enabled: true,
+                state: RuntimeSceneState::Stopped,
+            },
+            RuntimeSceneEntry {
+                name: "legacy",
+                enabled: false,
+                state: RuntimeSceneState::Stopped,
+            },
+        ];
+        let text = format_runtime_scene(&entries);
+        assert!(text.contains("- web: 运行中（ready），端口 3000"), "{text}");
+        assert!(
+            text.contains("- api: 失败（退出码 1），发生于 12-08 14:31:02"),
+            "{text}"
+        );
+        assert!(text.contains("- mysql: 已停止"), "{text}");
+        assert!(text.contains("- legacy: 已停止（未启用）"), "{text}");
+        let web = text.find("- web").expect("web 行");
+        let api = text.find("- api").expect("api 行");
+        assert!(web < api, "行序必须跟随服务列表: {text}");
+        assert!(text.contains("get_running"), "要提示以工具查询为准: {text}");
+    }
+
+    #[test]
+    fn runtime_scene_marks_starting_and_unready() {
+        let empty: [u16; 0] = [];
+        let entries = vec![
+            RuntimeSceneEntry {
+                name: "a",
+                enabled: true,
+                state: RuntimeSceneState::Running {
+                    phase: "starting",
+                    ports: &empty,
+                },
+            },
+            RuntimeSceneEntry {
+                name: "b",
+                enabled: true,
+                state: RuntimeSceneState::Running {
+                    phase: "unready",
+                    ports: &empty,
+                },
+            },
+        ];
+        let text = format_runtime_scene(&entries);
+        assert!(text.contains("- a: 启动中"), "{text}");
+        assert!(text.contains("- b: 运行中（就绪检查未通过）"), "{text}");
+        assert!(!text.contains("端口"), "没有端口就不该出现端口段: {text}");
+    }
+
+    /// 上限不是静默截断：超出部分必须写成"另有 N 个服务未列出"。
+    #[test]
+    fn runtime_scene_caps_services_and_says_so() {
+        let entries: Vec<RuntimeSceneEntry<'_>> = (0..RUNTIME_SCENE_MAX_SERVICES + 2)
+            .map(|_| RuntimeSceneEntry {
+                name: "s",
+                enabled: true,
+                state: RuntimeSceneState::Stopped,
+            })
+            .collect();
+        let text = format_runtime_scene(&entries);
+        assert!(text.contains("另有 2 个服务未列出"), "{text}");
+    }
+
+    /// 端口冲突按界面同一口径写进摘要（端口 + 占用进程），AI 不必再从日志里翻。
+    #[test]
+    fn runtime_scene_reports_port_conflict() {
+        let conflict = crate::core::ports::PortConflict {
+            port: 3306,
+            occupants: vec![crate::core::ports::PortOccupant {
+                pid: 4321,
+                name: "mysqld".into(),
+                path: None,
+                is_self: false,
+            }],
+        };
+        let entries = vec![RuntimeSceneEntry {
+            name: "db",
+            enabled: true,
+            state: RuntimeSceneState::Failed {
+                exit_code: None,
+                clock: String::new(),
+                port_conflict: Some(&conflict),
+            },
+        }];
+        let text = format_runtime_scene(&entries);
+        assert!(text.contains("失败（启动失败，进程没有起来）"), "{text}");
+        assert!(text.contains("端口 3306 被 mysqld (PID 4321) 占用"), "{text}");
+    }
+
+    #[test]
+    fn runtime_scene_is_empty_without_services() {
+        assert_eq!(format_runtime_scene(&[]), "", "无服务时不贡献上下文");
+    }
+
+    /// 注入去重依赖"内容不变就不重发"：同一份状态重复渲染必须逐字节一致。
+    #[test]
+    fn runtime_scene_is_deterministic() {
+        let entries = vec![RuntimeSceneEntry {
+            name: "web",
+            enabled: true,
+            state: RuntimeSceneState::Running {
+                phase: "ready",
+                ports: &[3000, 3001],
+            },
+        }];
+        assert_eq!(format_runtime_scene(&entries), format_runtime_scene(&entries));
+    }
+
+    #[test]
+    fn failure_clock_tolerates_invalid_timestamp() {
+        assert_eq!(failure_clock(""), "");
+        assert_eq!(failure_clock("not-a-time"), "");
+        assert!(
+            !failure_clock("2026-12-08T06:31:02+00:00").is_empty(),
+            "合法 RFC3339 应转成本地时间"
+        );
+    }
+
+    fn scene_test_service(id: &str, name: &str, enabled: bool) -> crate::models::Service {
+        crate::models::Service {
+            id: id.into(),
+            project_id: "p1".into(),
+            name: name.into(),
+            command: String::new(),
+            cwd: String::new(),
+            watch_paths: "[]".into(),
+            watch_include: "*".into(),
+            watch_exclude: String::new(),
+            env_vars: String::new(),
+            restart_mode: 0,
+            enabled,
+            show_file_tree: false,
+            open_enabled: false,
+            open_port: 0,
+            sort_index: 0,
+            tool_commands: "[]".into(),
+            build_command: String::new(),
+            build_timeout_secs: crate::models::DEFAULT_BUILD_TIMEOUT_SECS,
+            boot_enabled: false,
+            boot_order: 0,
+            boot_check: String::new(),
+            boot_required: false,
+            boot_credential_mode: "s4u".into(),
+            health_check: String::new(),
+            health_required: true,
+            crash_restart: true,
+        }
+    }
+
+    /// 状态映射：运行 > 失败 > 停止；失败记录残留不影响正在运行的服务。
+    #[test]
+    fn scene_entries_map_states_with_running_precedence() {
+        let services = [
+            scene_test_service("web", "web", true),
+            scene_test_service("api", "api", true),
+            scene_test_service("cache", "cache", false),
+        ];
+        let status = crate::commands::process::ProcessStatus {
+            running: vec![
+                crate::commands::process::RunningService {
+                    service_id: "web".into(),
+                    project_id: "p1".into(),
+                    followed_log: None,
+                    source: "local".into(),
+                    phase: "ready".into(),
+                    health_note: None,
+                    listening_ports: vec![3000],
+                },
+                // 同一服务也在 failed 列表（上一次失败记录）：以运行态为准
+                crate::commands::process::RunningService {
+                    service_id: "api".into(),
+                    project_id: "p1".into(),
+                    followed_log: None,
+                    source: "boot".into(),
+                    phase: "starting".into(),
+                    health_note: None,
+                    listening_ports: vec![],
+                },
+            ],
+            failed: vec![
+                crate::core::process::FailedService {
+                    service_id: "api".into(),
+                    service_name: "api".into(),
+                    exit_code: Some(1),
+                    timestamp: "2026-12-08T06:31:02+00:00".into(),
+                    source: "local".into(),
+                    port_conflict: None,
+                    uptime_ms: None,
+                    crash_restart: true,
+                },
+                crate::core::process::FailedService {
+                    service_id: "cache".into(),
+                    service_name: "cache".into(),
+                    exit_code: None,
+                    timestamp: "2026-12-08T06:30:00+00:00".into(),
+                    source: "local".into(),
+                    port_conflict: None,
+                    uptime_ms: None,
+                    crash_restart: true,
+                },
+            ],
+        };
+        let text = format_runtime_scene(&scene_entries(&services, &status));
+        assert!(text.contains("- web: 运行中（ready），端口 3000"), "{text}");
+        assert!(
+            text.contains("- api: 启动中"),
+            "运行态优先于残留失败记录: {text}"
+        );
+        assert!(
+            text.contains("- cache: 失败（启动失败，进程没有起来）"),
+            "{text}"
+        );
+        assert!(text.contains("，发生于 "), "失败行应带失败时刻: {text}");
+    }
+
     /// `restart_services_after_edit` 的匹配必须与文件监听同语义（前缀 + include/exclude）。
     #[test]
     fn affected_files_follows_watch_rules() {
@@ -2986,6 +4007,278 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("本行已截断"));
         assert!(truncated);
+    }
+
+    fn log_line(
+        seq: usize,
+        stream: &str,
+        text: &str,
+    ) -> std::sync::Arc<crate::core::logpipe::LogLine> {
+        std::sync::Arc::new(crate::core::logpipe::LogLine {
+            seq: seq as u64,
+            timestamp: std::sync::Arc::from("t"),
+            stream: stream.into(),
+            text: text.into(),
+        })
+    }
+
+    /// 错误摘录：错误行 ± 上下文优先，窗口外的行用省略标记明确写出。
+    #[test]
+    fn recent_log_excerpt_prefers_error_lines_with_context() {
+        let texts = [
+            ("stdout", "Booting service"),
+            ("stdout", "Loading config"),
+            ("stderr", "Error: connection refused to 127.0.0.1:3306"),
+            ("stdout", "retrying in 1s"),
+            ("stdout", "retrying in 2s"),
+            ("stdout", "noise A"),
+            ("stdout", "noise B"),
+            ("stdout", "noise C"),
+            ("stdout", "noise D"),
+            ("stdout", "noise E"),
+        ];
+        let logs: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, (stream, text))| log_line(i, stream, text))
+            .collect();
+        let (lines, truncated, mode) = recent_log_excerpt(&logs, 30, 100_000, 500);
+        assert_eq!(mode, "excerpt");
+        assert!(truncated, "摘录省略了正文行，必须如实标记");
+        assert!(
+            lines.iter().any(|l| l.contains("connection refused")),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("Booting service"),
+            "错误前 2 行应作为上下文: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("noise C")),
+            "窗口外的正文不应出现: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("其后")),
+            "尾部省略必须写出来: {lines:?}"
+        );
+    }
+
+    /// 认不出错误行时退回最近 N 行，与旧行为一致（mode = tail）。
+    #[test]
+    fn recent_log_excerpt_falls_back_to_tail_without_error_lines() {
+        let logs: Vec<_> = (0..10)
+            .map(|i| log_line(i, "stdout", &format!("line-{i}")))
+            .collect();
+        let (lines, truncated, mode) = recent_log_excerpt(&logs, 3, 10_000, 100);
+        assert_eq!(mode, "tail");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].contains("line-9"));
+        assert!(truncated);
+    }
+
+    /// 异常类名（没有词边界的 Exception 后缀）与 Nexus 的 system 失败标记都要认出来；
+    /// 正文里的 `errors=0` 不算错误行（整词匹配）。
+    #[test]
+    fn recent_log_excerpt_detects_exception_and_system_markers() {
+        assert!(is_error_log_line(&log_line(
+            0,
+            "stderr",
+            "java.lang.NullPointerException: boom"
+        )));
+        assert!(is_error_log_line(&log_line(
+            0,
+            "system",
+            "进程已退出（退出码 1）"
+        )));
+        assert!(is_error_log_line(&log_line(
+            0,
+            "stderr",
+            "Caused by: redis.clients.jedis.exceptions.JedisConnectionException"
+        )));
+        assert!(!is_error_log_line(&log_line(
+            0,
+            "stdout",
+            "requests=10 errors=0"
+        )));
+        assert!(!is_error_log_line(&log_line(0, "stdout", "all systems normal")));
+    }
+
+    /// 错误行过密/过长时按行预算截断，truncated 必须为 true（不静默）。
+    #[test]
+    fn recent_log_excerpt_respects_line_budget() {
+        let logs: Vec<_> = (0..40)
+            .map(|i| log_line(i, "stderr", &format!("Error number {i}")))
+            .collect();
+        let (lines, truncated, mode) = recent_log_excerpt(&logs, 10, 100_000, 500);
+        assert_eq!(mode, "excerpt");
+        assert!(lines.len() <= 10, "{lines:?}");
+        assert!(truncated);
+    }
+
+    /// 相隔较远的错误窗口之间要写出省略行数与位置。
+    #[test]
+    fn recent_log_excerpt_marks_gaps_between_windows() {
+        let mut texts: Vec<String> = (0..30).map(|i| format!("line-{i}")).collect();
+        texts[2] = "Error: first failure".into();
+        texts[20] = "Error: second failure".into();
+        let logs: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| log_line(i, "stdout", text))
+            .collect();
+        let (lines, _, mode) = recent_log_excerpt(&logs, 30, 100_000, 500);
+        assert_eq!(mode, "excerpt");
+        assert!(
+            lines.iter().any(|l| l.contains("省略")),
+            "两个窗口之间必须标出省略: {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("first failure")));
+        assert!(lines.iter().any(|l| l.contains("second failure")));
+    }
+
+    fn failed_service(id: &str, timestamp: &str) -> crate::core::process::FailedService {
+        crate::core::process::FailedService {
+            service_id: id.into(),
+            service_name: id.into(),
+            exit_code: Some(1),
+            timestamp: timestamp.into(),
+            source: "local".into(),
+            port_conflict: None,
+            uptime_ms: None,
+            crash_restart: true,
+        }
+    }
+
+    /// 失败表里的旧记录不能算到本轮重启头上。
+    #[test]
+    fn failure_after_rejects_stale_records() {
+        let started = chrono::Utc::now();
+        let old = (started - chrono::Duration::minutes(5)).to_rfc3339();
+        let new = (started + chrono::Duration::seconds(1)).to_rfc3339();
+        assert!(!failure_after(&failed_service("s", &old), started));
+        assert!(failure_after(&failed_service("s", &new), started));
+        assert!(
+            failure_after(&failed_service("s", "not-a-time"), started),
+            "解析不了的记录宁可报出来"
+        );
+    }
+
+    fn running_service(
+        phase: &str,
+        ports: Vec<u16>,
+    ) -> crate::commands::process::RunningService {
+        crate::commands::process::RunningService {
+            service_id: "s".into(),
+            project_id: "p".into(),
+            followed_log: None,
+            source: "local".into(),
+            phase: phase.into(),
+            health_note: None,
+            listening_ports: ports,
+        }
+    }
+
+    /// 状态 → 自检结论：starting 超时、ready 带端口、unready 单独成态。
+    #[test]
+    fn settled_outcome_maps_states() {
+        assert!(matches!(
+            settled_outcome(Some(&running_service("starting", vec![])), None, true),
+            SelfCheckOutcome::Timeout
+        ));
+        assert!(matches!(
+            settled_outcome(Some(&running_service("ready", vec![3000])), None, false),
+            SelfCheckOutcome::Ready { ports } if ports == vec![3000]
+        ));
+        assert!(matches!(
+            settled_outcome(Some(&running_service("unready", vec![])), None, false),
+            SelfCheckOutcome::Unready
+        ));
+        let failure = failed_service("s", "2026-12-09T00:00:00+00:00");
+        match settled_outcome(None, Some(&failure), false) {
+            SelfCheckOutcome::Failed { reason, .. } => assert!(reason.contains("退出码 1")),
+            _ => panic!("失败记录应映射为 Failed"),
+        }
+    }
+
+    /// 自检摘要：逐个服务写结论，失败附错误摘录，跳过的服务数也要写出来。
+    #[test]
+    fn self_check_summary_lists_outcomes_and_excerpts() {
+        let report = SelfCheckReport {
+            checked_at: "12-09 10:32:05".into(),
+            outcomes: vec![
+                (
+                    "web".into(),
+                    "web".into(),
+                    SelfCheckOutcome::Ready { ports: vec![3000] },
+                ),
+                (
+                    "api".into(),
+                    "api".into(),
+                    SelfCheckOutcome::Failed {
+                        reason: "退出码 1；端口 3306 被 mysqld (PID 4321) 占用".into(),
+                        excerpt: vec!["[t] stderr Error: boom".into()],
+                    },
+                ),
+                ("old".into(), "old".into(), SelfCheckOutcome::Timeout),
+            ],
+            skipped: 2,
+        };
+        let text = format_self_check(&report);
+        assert!(text.contains("上一轮 AI 改动后的自检"), "{text}");
+        assert!(text.contains("12-09 10:32:05"), "{text}");
+        assert!(text.contains("重启 web：已就绪，端口 3000"), "{text}");
+        assert!(text.contains("重启 api：启动失败。退出码 1"), "{text}");
+        assert!(text.contains("错误摘录"), "{text}");
+        assert!(text.contains("重启 old：自检超时"), "{text}");
+        assert!(text.contains("另有 2 个"), "{text}");
+    }
+
+    #[test]
+    fn self_check_summary_is_empty_without_restarts() {
+        let report = SelfCheckReport {
+            checked_at: "x".into(),
+            outcomes: Vec::new(),
+            skipped: 3,
+        };
+        assert_eq!(format_self_check(&report), "");
+    }
+
+    /// 界面提示按最坏结果定级：失败 > 未确认 > 成功。
+    #[test]
+    fn self_check_notice_reports_worst_level() {
+        let mut report = SelfCheckReport {
+            checked_at: "x".into(),
+            outcomes: vec![(
+                "web".into(),
+                "web".into(),
+                SelfCheckOutcome::Ready { ports: vec![] },
+            )],
+            skipped: 0,
+        };
+        let (level, title, _) = self_check_notice(&report);
+        assert_eq!(level, "success");
+        assert!(title.contains("web"));
+
+        report.outcomes.push((
+            "api".into(),
+            "api".into(),
+            SelfCheckOutcome::Unready,
+        ));
+        let (level, title, _) = self_check_notice(&report);
+        assert_eq!(level, "warning");
+        assert!(title.contains("api"));
+
+        report.outcomes.push((
+            "db".into(),
+            "db".into(),
+            SelfCheckOutcome::Failed {
+                reason: "退出码 1".into(),
+                excerpt: Vec::new(),
+            },
+        ));
+        let (level, title, _) = self_check_notice(&report);
+        assert_eq!(level, "error");
+        assert!(title.contains("db"));
     }
 
     /// Bearer 校验只认**完全匹配**的 token：前缀/长度不同/缺头都必须失败

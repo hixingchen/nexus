@@ -246,8 +246,9 @@ fn navigation_allowed(url: &tauri::Url) -> bool {
         url.host_str(),
         // 打包态自身来源（Windows）；`*.localhost` 里只有这一个是我们自己
         Some("tauri.localhost")
-        // 环回：dev 的 Vite 与 AI 面板的 dsh；`localhost.evil.com` 这类 host 不等，照拦
-        | Some("localhost") | Some("127.0.0.1") | Some("::1")
+        // 环回：dev 的 Vite 与 AI 面板的 dsh；`localhost.evil.com` 这类 host 不等，照拦。
+        // IPv6 在 `url` 的 host_str() 里带方括号（`[::1]`），两种写法都接受。
+        | Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
     )
 }
 
@@ -672,6 +673,10 @@ mod navigation_guard_tests {
         // dev 的 Vite 服务与 AI 面板的 dsh 会话都跑在环回上
         assert!(navigation_allowed(&url("http://localhost:1420/")));
         assert!(navigation_allowed(&url("http://127.0.0.1:49152/?token=x")));
+        assert!(
+            navigation_allowed(&url("http://[::1]:1420/")),
+            "IPv6 环回同样要放行（host_str 带方括号）"
+        );
         // 外部站点：一律拦（链接走 plugin-shell 交给系统浏览器，不经界面内导航）
         assert!(!navigation_allowed(&url("https://example.com/")));
         assert!(!navigation_allowed(&url("http://localhost.evil.com/")));
