@@ -200,14 +200,22 @@ struct ToolCmdOutput {
     seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// 一行读取线程：逐行入待发缓冲，并返回本流收集到的 (序号, 行) 供结束合并。
+/// 工具命令输出的一路流：reader 逐行读进这个槽，命令结束后按 seq 与另一路合并。
+///
+/// 为什么是共享槽而不是 `JoinHandle` 的返回值：reader 的循环要等 **EOF** 才退出，
+/// 有后代进程继承了写端时它永远等不到——而那时行其实早就读完了。旧实现把结果放在
+/// 返回值里，超时后这批行直接丢掉，还顺手把整个命令判成失败（假失败）。
+type CollectedLines = Arc<std::sync::Mutex<VecDeque<(u64, String)>>>;
+
+/// 一行读取线程：逐行入待发缓冲 + 进共享收集槽，供结束合并。
 ///
 /// 只保留最新 `TOOL_CMD_OUTPUT_MAX_LINES` 行（全量收集在超长输出时撑爆 IPC payload）。
 fn spawn_stream_reader(
     out: &ToolCmdOutput,
     stream: &'static str,
     pipe: Box<dyn std::io::Read + Send>,
-) -> std::io::Result<std::thread::JoinHandle<VecDeque<(u64, String)>>> {
+    collected_out: CollectedLines,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let seq = Arc::clone(&out.seq);
     let pending = Arc::clone(&out.pending);
     let alive = Arc::clone(&out.readers_alive);
@@ -216,7 +224,6 @@ fn spawn_stream_reader(
         .name(format!("nexus-toolcmd-{stream}"))
         .spawn(move || {
             let reader = std::io::BufReader::new(pipe);
-            let mut collected: VecDeque<(u64, String)> = VecDeque::with_capacity(TOOL_CMD_OUTPUT_MAX_LINES);
             // 已驻留字节数：增量维护，别每行重算（服务日志缓冲那边同样处理）
             let mut collected_bytes = 0usize;
             let mut pending_trimmed = false;
@@ -246,22 +253,28 @@ fn spawn_stream_reader(
                 drop(p);
                 // 与 ServiceLog 的 reader 同口径：**释放缓冲锁之后**再唤醒（锁序见 LogSignal）
                 signal.notify();
-                if collected.len() >= TOOL_CMD_OUTPUT_MAX_LINES {
-                    if let Some((_, old)) = collected.pop_front() {
+                // 收集槽只供"命令结束后合并输出"：裁剪口径与待发队列一致（留最新）
+                {
+                    let mut collected = match collected_out.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    if collected.len() >= TOOL_CMD_OUTPUT_MAX_LINES {
+                        if let Some((_, old)) = collected.pop_front() {
+                            collected_bytes -= old.len();
+                        }
+                    }
+                    collected_bytes += line.len();
+                    collected.push_back((n, line));
+                    // 字节上限（PERF-31）：从头部丢到不超上限，保留最新——与服务日志缓冲同一套
+                    while collected_bytes > TOOL_CMD_OUTPUT_MAX_BYTES {
+                        let Some((_, old)) = collected.pop_front() else { break };
                         collected_bytes -= old.len();
                     }
-                }
-                collected_bytes += line.len();
-                collected.push_back((n, line));
-                // 字节上限（PERF-31）：从头部丢到不超上限，保留最新——与服务日志缓冲同一套
-                while collected_bytes > TOOL_CMD_OUTPUT_MAX_BYTES {
-                    let Some((_, old)) = collected.pop_front() else { break };
-                    collected_bytes -= old.len();
                 }
             }
             // 递减必须在所有 push 之后（发射线程的收尾判据依赖这个顺序）
             alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            collected
         })
 }
 
@@ -679,11 +692,23 @@ fn run_build_process(
         signal: Arc::new(crate::core::process::LogSignal::new()),
         seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
-    let stdout_handle = match spawn_stream_reader(&out, "stdout", Box::new(stdout)) {
+    let stdout_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let stderr_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let stdout_handle = match spawn_stream_reader(
+        &out,
+        "stdout",
+        Box::new(stdout),
+        Arc::clone(&stdout_collected),
+    ) {
         Ok(h) => h,
         Err(e) => return kill_then(&mut child, format!("创建构建 stdout 读取线程失败: {}", e)),
     };
-    let stderr_handle = match spawn_stream_reader(&out, "stderr", Box::new(stderr)) {
+    let stderr_handle = match spawn_stream_reader(
+        &out,
+        "stderr",
+        Box::new(stderr),
+        Arc::clone(&stderr_collected),
+    ) {
         Ok(h) => h,
         Err(e) => return kill_then(&mut child, format!("创建构建 stderr 读取线程失败: {}", e)),
     };
@@ -743,12 +768,18 @@ fn run_build_process(
             );
         }
     }
-    let mut all: Vec<(u64, String)> = join_reader_with_timeout(stdout_handle, "构建 stdout")?
-        .into_iter()
-        .chain(join_reader_with_timeout(stderr_handle, "构建 stderr")?)
-        .collect();
-    all.sort_by_key(|(n, _)| *n);
-    let output = all.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    // 超时只代表"还有后代持有管道、reader 等不到 EOF"，**不是构建失败**：退出码这里已经拿到。
+    // 已读到的行照常返回，末尾注明可能不完整（旧实现直接 Err，把成功的构建报成失败）。
+    let mut timed_out_streams: Vec<&str> = Vec::new();
+    if !wait_reader(stdout_handle, "构建 stdout", READER_JOIN_TIMEOUT) {
+        timed_out_streams.push("stdout");
+    }
+    if !wait_reader(stderr_handle, "构建 stderr", READER_JOIN_TIMEOUT) {
+        timed_out_streams.push("stderr");
+    }
+    let mut all: Vec<(u64, String)> = take_collected(&stdout_collected);
+    all.extend(take_collected(&stderr_collected));
+    let output = merge_stream_output(all, &timed_out_streams);
     Ok(BuildProcessResult {
         success: status.success(),
         timed_out,
@@ -2219,11 +2250,23 @@ fn run_tool_child(
         signal: Arc::new(crate::core::process::LogSignal::new()),
         seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
-    let stdout_handle = match spawn_stream_reader(&out, "stdout", Box::new(stdout)) {
+    let stdout_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let stderr_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let stdout_handle = match spawn_stream_reader(
+        &out,
+        "stdout",
+        Box::new(stdout),
+        Arc::clone(&stdout_collected),
+    ) {
         Ok(h) => h,
         Err(e) => return kill_then(&mut child, format!("创建 stdout 读取线程失败: {}", e)),
     };
-    let stderr_handle = match spawn_stream_reader(&out, "stderr", Box::new(stderr)) {
+    let stderr_handle = match spawn_stream_reader(
+        &out,
+        "stderr",
+        Box::new(stderr),
+        Arc::clone(&stderr_collected),
+    ) {
         Ok(h) => h,
         Err(e) => return kill_then(&mut child, format!("创建 stderr 读取线程失败: {}", e)),
     };
@@ -2268,35 +2311,75 @@ fn run_tool_child(
             );
         }
     }
-    // 不能无条件 join：若清理后仍有别的进程持有管道，reader 仍可能阻塞。
-    // 限时等待，超时就放弃这次输出并如实报错，线程自行退出/被丢弃。
-    let mut all: Vec<_> = join_reader_with_timeout(stdout_handle, "stdout")?
-        .into_iter()
-        .chain(join_reader_with_timeout(stderr_handle, "stderr")?)
-        .collect();
-    all.sort_by_key(|(n, _)| *n);
-    let output = all.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    // 退出码已经拿到了：reader 超时只说明"有后代仍持有管道"，**不能**把命令判成失败。
+    // 已读到的行在共享槽里（reader 是读完才卡在等 EOF 上的），照常返回并注明可能不完整。
+    let mut timed_out_streams: Vec<&str> = Vec::new();
+    if !wait_reader(stdout_handle, "stdout", READER_JOIN_TIMEOUT) {
+        timed_out_streams.push("stdout");
+    }
+    if !wait_reader(stderr_handle, "stderr", READER_JOIN_TIMEOUT) {
+        timed_out_streams.push("stderr");
+    }
+    let mut all: Vec<(u64, String)> = take_collected(&stdout_collected);
+    all.extend(take_collected(&stderr_collected));
+    let output = merge_stream_output(all, &timed_out_streams);
     Ok((status, output))
 }
 
-/// 有界等待 reader 线程结束（最多 2 秒）。
+/// reader 线程收尾的等待上限（超时只记警告，不算命令失败）
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 有界等待 reader 线程结束；返回 `false` = 超时（调用方只标注"输出可能不完整"）。
 ///
 /// `JoinHandle::join` 没有超时；子进程把管道继承给后台进程时 reader 永远等不到 EOF。
-/// 超时后放弃等待（Drop 句柄即 detach），至少不把阻塞池线程一起拖死；输出可能不完整，
-/// 由调用方以明确错误告知用户。
-fn join_reader_with_timeout<T: Send + 'static>(
-    handle: std::thread::JoinHandle<T>,
-    what: &str,
-) -> Result<T, String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+/// 超时后放弃等待（Drop 句柄即 detach），至少不把阻塞池线程一起拖死。
+///
+/// 这里**绝不能**返回 `Err` 让调用方用 `?` 传播——命令的退出码在那之前就拿到了，
+/// 把它当命令失败会产生"退出码 0 却报失败"的假失败（2026-12-09 实测：cargo/maven
+/// 类命令退出后仍有后代占着管道，工具命令与构建都被误报失败）。
+fn wait_reader(handle: std::thread::JoinHandle<()>, what: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
     while !handle.is_finished() {
         if std::time::Instant::now() >= deadline {
-            log::warn!("[nexus] {} 读取线程未在 2s 内退出（子进程可能仍持有管道），放弃等待", what);
-            return Err(format!("{} 读取线程超时（子进程可能未释放管道）", what));
+            log::warn!(
+                "[nexus] {} 读取线程未在 {:?} 内退出（有后代进程仍持有管道），输出可能不完整",
+                what, timeout
+            );
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    handle.join().map_err(|_| format!("{} 读取线程异常", what))
+    if let Err(e) = handle.join() {
+        log::warn!("[nexus] {} 读取线程异常退出: {:?}", what, e);
+    }
+    true
+}
+
+/// 取走一路流已读到的行（reader 超时也照样取得到：见 `CollectedLines` 的说明）。
+fn take_collected(buf: &CollectedLines) -> Vec<(u64, String)> {
+    let mut guard = match buf.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    guard.drain(..).collect()
+}
+
+/// 结束合并：按全局序号还原本流交错顺序；有流超时时在末尾明确标注输出可能不完整。
+///
+/// 标注而不是报错——命令本身已经成功，用户需要知道的是"这几行可能不齐"，不是"命令失败"。
+fn merge_stream_output(mut parts: Vec<(u64, String)>, timed_out_streams: &[&str]) -> String {
+    parts.sort_by_key(|(n, _)| *n);
+    let mut output = parts.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    if !timed_out_streams.is_empty() {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&format!(
+            "…[输出可能不完整：{} 读取线程超时（有后代进程仍持有管道）]",
+            timed_out_streams.join(" / ")
+        ));
+    }
+    output
 }
 
 /// 停止正在执行的工具命令（按 run_id 终止其进程树）。
@@ -2949,5 +3032,119 @@ mod tests {
         assert!(tail.contains("line-199"), "要保留最新的行");
         assert!(!tail.contains("line-0\n"), "旧行应被截掉");
         assert!(tail.lines().count() <= 41, "最多 40 行 + 省略提示: {}", tail.lines().count());
+    }
+
+    // ── 长命令"假失败"（2026-12-09 实测）────────────────────────────
+    //
+    // 现象：命令退出码 0，但 reader 线程卡在等 EOF（有后代进程继承了写端），
+    // 旧实现让 join 超时以 `Err` 传播 → 整个命令被报成失败、整段输出丢失。
+
+    /// 合并语义：按全局序号还原交错顺序；超时的流在末尾**标注**而不是报错。
+    #[test]
+    fn merge_stream_output_sorts_and_marks_timeout_without_failing() {
+        let parts = vec![(3, "c".to_string()), (1, "a".to_string()), (2, "b".to_string())];
+        assert_eq!(merge_stream_output(parts, &[]), "a\nb\nc", "正常路径不得改变既有输出");
+
+        let out = merge_stream_output(vec![(1, "a".to_string())], &["stdout"]);
+        assert!(out.starts_with("a\n…[输出可能不完整"), "必须在正文后标注: {:?}", out);
+        assert!(out.contains("stdout"), "标注要说明是哪一路流: {:?}", out);
+
+        // 一路行都没读到（reader 还没吐出任何行就超时）：只给标注，不能以空行开头
+        let only_note = merge_stream_output(Vec::new(), &["stdout", "stderr"]);
+        assert!(!only_note.starts_with('\n'), "没有正文时不得以空行开头: {:?}", only_note);
+        assert!(only_note.contains("stdout / stderr"), "两路都要列出: {:?}", only_note);
+    }
+
+    /// reader 卡在等 EOF 时，**已经读到的行必须仍然拿得到**（这是旧实现丢输出的根因）。
+    ///
+    /// 用一个"读完数据就阻塞、直到测试放行才返回 EOF"的假管道复现真实形态：
+    /// 行早已读完，线程只是退不出去。
+    #[test]
+    fn reader_timeout_keeps_collected_lines() {
+        struct BlockingEof {
+            data: Option<Vec<u8>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for BlockingEof {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(mut rest) = self.data.take() {
+                    let n = rest.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rest[..n]);
+                    rest.drain(..n);
+                    if !rest.is_empty() {
+                        self.data = Some(rest);
+                    }
+                    return Ok(n);
+                }
+                // 数据读完了，但写端没关：正是"后代进程仍持有管道"的形态
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let out = ToolCmdOutput {
+            pending: Arc::new(std::sync::Mutex::new(Vec::new())),
+            readers_alive: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            signal: Arc::new(crate::core::process::LogSignal::new()),
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let handle = spawn_stream_reader(
+            &out,
+            "stdout",
+            Box::new(BlockingEof { data: Some(b"hello\n".to_vec()), release: release_rx }),
+            Arc::clone(&collected),
+        )
+        .expect("起读取线程");
+
+        // 行必须在 EOF 之前就进收集槽（旧实现要等 join 返回值，永远等不到）
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let n = collected.lock().unwrap().len();
+            if n > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "行应当在 EOF 之前进入收集槽");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            !wait_reader(handle, "测试 stdout", Duration::from_millis(100)),
+            "写端未关闭时必须判为超时"
+        );
+        let lines = take_collected(&collected);
+        assert_eq!(lines.len(), 1, "超时不能丢掉已读到的行: {:?}", lines);
+        assert_eq!(lines[0].1, "hello");
+
+        let _ = release_tx.send(());
+    }
+
+    /// 端到端：命令自己退出了、但后代仍占着管道 → **必须返回成功**（退出码 0 就是 0）。
+    ///
+    /// `start /b ping` 让 ping 继承 stdout/stderr 后 cmd 立刻退出，reader 等不到 EOF。
+    /// 旧实现在这里返回 `Err("stdout 读取线程超时…")`，把成功的命令报成失败。
+    /// 是否能清理掉后代取决于进程树快照，因此这里只断言"绝不误报失败"。
+    #[cfg(windows)]
+    #[test]
+    fn command_leaving_pipe_holder_is_not_reported_as_failure() {
+        let table = ToolCmdTable::new();
+        let res = tauri::async_runtime::block_on(execute_tool_command(
+            table,
+            None,
+            noop_sink(),
+            "start /b ping -n 8 127.0.0.1 & exit /b 0".to_string(),
+            String::new(),
+            Some(Duration::from_secs(30)),
+            "run-pipe-leak".to_string(),
+        ))
+        .expect("退出码 0 的命令不能因 reader 超时被报成失败");
+
+        assert!(res.success, "退出码 0 必须是成功: {:?}", res);
+        assert_eq!(res.exit_code, Some(0));
+        // 若命中超时路径，输出里要带可读标注；未命中（后代被清掉）时也不该出现别的噪声
+        if res.output.contains("输出可能不完整") {
+            assert!(res.output.contains("读取线程超时"), "标注要说明原因: {:?}", res.output);
+        }
     }
 }
