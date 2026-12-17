@@ -79,6 +79,24 @@ html, body, #root {
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes dialogIn { from { opacity: 0; transform: scale(0.95) translateY(4px); } to { opacity: 1; transform: scale(1) translateY(0); } }
 
+/* 项目卡片的「运行中 / AI 开着」呼吸指示（ProjectListItem）：
+   只动小圆点的透明度与机器人按钮的光晕，不闪整张卡片——一屏 20 个项目时仍要看得舒服。
+   红/绿/蓝的语义：绿 = 服务在跑；青蓝 = AI 会话开着；红 = 错误。 */
+@keyframes nexus-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.nexus-breathe { animation: nexus-breathe 1.8s ease-in-out infinite; }
+@keyframes nexus-ai-glow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(116, 173, 232, 0); }
+  50% { box-shadow: 0 0 0 3px rgba(116, 173, 232, 0.12), 0 0 8px rgba(116, 173, 232, 0.35); }
+}
+.nexus-ai-glow { animation: nexus-ai-glow 2.2s ease-in-out infinite; }
+/* 系统开了「减少动态效果」：不呼吸，只保留静态的状态色（状态仍然一眼可辨） */
+@media (prefers-reduced-motion: reduce) {
+  .nexus-breathe, .nexus-ai-glow { animation: none; }
+}
+
 /* Markdown 预览内查找（CSS Custom Highlight API）：全部命中 + 当前命中。
    只画不改 DOM——预览内容是 dangerouslySetInnerHTML 渲染的，包 <mark> 会与内容更新、
    图片异步替换互相干扰；Highlight API 的 Range 直接指向文本节点。 */

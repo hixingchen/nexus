@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef } from 'react';
+import { Fragment, useEffect, useMemo, useRef } from 'react';
 import { ProjectListItem } from './ProjectListItem';
 import { CreateProjectModal, EditProjectModal, DeleteProjectModal, DuplicateProjectModal } from './ProjectModals';
 import { useProjectList } from '../../hooks/useProjectList';
@@ -7,6 +7,10 @@ import { openInExplorer, openTerminal } from '../../services/system';
 import { PanelToggleIcon } from '../ui/PanelToggleIcon';
 import { ProjectContextMenu } from './ProjectContextMenu';
 import { needsFavoriteDivider } from '../../utils/projectList';
+import { useRunningStore } from '../../stores/runningStore';
+import { useAiStore } from '../../stores/aiStore';
+import { buildAiSessionEntries } from '../../utils/aiSessionEntries';
+import { mapAiStatusByProjectId, summarizeProjectRunning } from '../../utils/projectCardStatus';
 
 interface Props {
   selectedId: string | null;
@@ -47,6 +51,45 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
     start, stop, togglePin,
     toggleSvcExpand, toggleExpand, expandProject,
   } = useProjectList();
+
+  // ── 项目卡片的状态标识（运行中 / AI 开着）────────────────────────────────
+  // 「运行中」读共享 runningStore（后端 get_running 已把**开机启动器**拉起的服务并入，
+  // source='boot'）→ 开机自启的项目自动带运行态；不另起本地状态、也不能只筛 local。
+  // 「AI 开着」复用「切换 AI 会话」下拉的同一份 buildAiSessionEntries → 两处状态一致。
+  const runningList = useRunningStore((s) => s.running);
+  const aiRuntimes = useAiStore((s) => s.runtimes);
+  const aiEnabled = useAiStore((s) => s.enabled);
+  const aiLiveCwds = useAiStore((s) => s.liveCwds);
+  const runningByProject = useMemo(() => summarizeProjectRunning(runningList), [runningList]);
+  const aiStatusByProject = useMemo(
+    () => mapAiStatusByProjectId(buildAiSessionEntries({
+      currentCwd: null, // 卡片只看「开没开」；isCurrent 不参与映射
+      runtimes: aiRuntimes,
+      enabled: aiEnabled,
+      liveCwds: aiLiveCwds,
+      projects,
+    })),
+    [aiRuntimes, aiEnabled, aiLiveCwds, projects],
+  );
+
+  /**
+   * 点卡片上的 AI 机器人：打开 / 切到该项目的 AI 面板。
+   * - 别的项目：markAiOpen（记启用 + 面板待开）→ 选中它；随后的 switchProject 自动开面板 +
+   *   ensureRunning（在跑复用 / 已停拉起）——与切换器下拉、左侧点项目同一条路。
+   * - 当前项目：直接 setPanelOpen(true)（已开时是 no-op）。不能只靠 onSelect：选中的还是它，
+   *   AiPanel 的 [cwd] effect 不会重跑，面板不会自己打开。
+   */
+  const openAiFromCard = (p: { id: string; name: string; path: string }) => {
+    const ai = useAiStore.getState();
+    if (p.id === selectedId) {
+      ai.setPanelOpen(true);
+      return;
+    }
+    ai.markAiOpen(p.path);
+    onSelect(p.id);
+    onProjectName?.(p.name);
+    onProjectPath?.(p.path);
+  };
 
   // 窄轨双击 → 面板展开 → 这里把那个项目也展开（"我就是要看到它"）。
   // 先回执再执行：回执清除父组件的请求，避免下一次渲染重复触发
@@ -102,7 +145,9 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
         {filtered.length === 0 && (
           <EmptyState search={search} onNew={() => setShowNewModal(true)} />
         )}
-        {filtered.map((p, i) => (
+        {filtered.map((p, i) => {
+          const run = runningByProject.get(p.id);
+          return (
           <Fragment key={p.id}>
             {/* 收藏与其余之间的分隔线。上下的间距由"上一项的 mb-1.5"与"本线自己的 mb-1.5"
                 各出一半，所以视觉上是等距的 */}
@@ -116,6 +161,10 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
               expanding={expandingId === p.id}
               services={svcCache[p.id] || []}
               isRunning={isProjectRunning(p.id)}
+              runningCount={run?.count ?? 0}
+              runningFromBoot={run?.fromBoot ?? false}
+              aiStatus={aiStatusByProject.get(p.id)}
+              onOpenAi={(e) => { e.stopPropagation(); openAiFromCard(p); }}
               acting={actingIds.has(p.id)}
               stopping={stoppingIds.has(p.id)}
               expandedSvc={expandedSvc}
@@ -129,7 +178,8 @@ export function ProjectList({ selectedId, focusProjectSeq = 0, onSelect, onProje
               onToggleSvcExpand={serviceId => toggleSvcExpand(NO_DOM_EVENT, p.id, serviceId)}
             />
           </Fragment>
-        ))}
+          );
+        })}
       </div>
 
       {/* 右键菜单：菜单本体与窄轨共用（ProjectContextMenu），这里只接行动作与三个弹窗 */}

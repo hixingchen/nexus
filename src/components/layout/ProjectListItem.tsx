@@ -11,6 +11,8 @@ import { focusProjectStep } from '../../utils/keyboard';
 import { reportError } from '../../utils/error';
 import { showNotification } from '../ui/Toast';
 import { ContextMenu, ContextMenuItem } from '../ui/ContextMenu';
+import { RobotIcon } from '../ai/RobotIcon';
+import type { AiSessionStatus } from '../../utils/aiSessionEntries';
 
 interface Props {
   project: Project;
@@ -20,6 +22,14 @@ interface Props {
   expanding: boolean;
   services: Service[];
   isRunning: boolean;
+  /** 运行中的服务数（0 = 不在运行；含开机启动器拉起的）→「运行中」徽标与左缘绿条 */
+  runningCount?: number;
+  /** 运行中的服务里是否含开机启动器拉起的（source='boot'）→ 徽标带电源小标 */
+  runningFromBoot?: boolean;
+  /** AI 状态（与「切换 AI 会话」下拉同源）：undefined = 没开 AI；running / starting / error / stopped */
+  aiStatus?: AiSessionStatus;
+  /** 点卡片上的 AI 机器人：打开 / 切到该项目的 AI 面板（ProjectList 负责 markAiOpen + 选中） */
+  onOpenAi?: (e: React.MouseEvent) => void;
   /** 本项目有动作在飞（启动按钮禁用并显示 spinner） */
   acting: boolean;
   /** 本项目正在停止：仅禁用停止按钮；启动进行中时停止仍可点（=取消排队中的启动） */
@@ -76,8 +86,28 @@ const NEW_FOLDER_ICON = (
   </svg>
 );
 
+/**
+ * 项目卡片上 AI 机器人按钮的观感（与 aiSessionEntries 的 AiSessionStatus 对齐）。
+ * 颜色语义：青蓝 = AI（accent）；绿留给「服务运行中」，红留给错误。
+ * 「已停止」（启用过但会话没在跑）只灰显——仍可点，点了重新拉起（同切换器下拉）。
+ */
+const AI_CARD_BTN: Record<AiSessionStatus, string> = {
+  running: 'text-nexus-accent bg-nexus-accent/15 nexus-ai-glow hover:bg-nexus-accent/25',
+  starting: 'text-nexus-accent bg-nexus-accent/10 animate-pulse hover:bg-nexus-accent/20',
+  error: 'text-nexus-error bg-nexus-error/15 hover:bg-nexus-error/25',
+  stopped: 'text-nexus-muted/70 hover:bg-nexus-hover/60 hover:text-nexus-text',
+};
+
+const AI_CARD_TITLE: Record<AiSessionStatus, string> = {
+  running: 'AI 会话中 · 点击切到该项目并打开面板',
+  starting: 'AI 启动中… · 点击切到该项目',
+  error: 'AI 启动失败 · 点击打开面板重试',
+  stopped: 'AI 已停止（启用过）· 点击重新拉起',
+};
+
 export function ProjectListItem({
   project, selected, isExpanded, expanding, services, isRunning, acting, stopping, expandedSvc,
+  runningCount = 0, runningFromBoot = false, aiStatus, onOpenAi,
   onSelect, onToggleExpand, onContextMenu, onStart, onStop, onTogglePin, onToggleSvcExpand,
 }: Props) {
   // useMemo（PERF-38）：本组件没有 memo，而父级的每次 running / svcCache / 搜索输入变化
@@ -173,7 +203,7 @@ export function ProjectListItem({
     {/* data-project-id：ProjectList 用它把"选中项滚进视野"（见那边的 effect） */}
     <div className="mb-1.5" data-project-id={project.id}>
       <div
-        className={`mx-2 rounded-md px-3 py-2.5 cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-nexus-accent ${
+        className={`relative overflow-hidden mx-2 rounded-md px-3 py-2.5 cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-nexus-accent ${
           selected
             ? 'bg-nexus-accent/10 border border-nexus-accent/30'
             : 'bg-nexus-bg/30 border border-nexus-border hover:bg-nexus-hover hover:border-nexus-muted'
@@ -188,7 +218,15 @@ export function ProjectListItem({
         onKeyDown={handleCardKeyDown}
         onContextMenu={onContextMenu}
       >
-        <div className="flex items-start gap-2">
+        {/* 运行中：左缘 3px 绿条 + 极淡绿渐变底（静态，不闪整张卡）；真正呼吸的是标题里的绿点。
+            数据来自 runningStore.running（已含开机启动器拉起的 source='boot' 服务）。 */}
+        {runningCount > 0 && (
+          <>
+            <span aria-hidden className="pointer-events-none absolute inset-y-0 left-0 w-[3px] bg-nexus-success/80" />
+            <span aria-hidden className="pointer-events-none absolute inset-0 bg-gradient-to-r from-nexus-success/[0.08] via-transparent to-transparent" />
+          </>
+        )}
+        <div className="relative flex items-start gap-2">
           {/* 图标槽：展开加载中时**原地**换成 spinner，不额外插一个元素。
               为什么必须同槽（实测闪烁的根因）：此前 spinner 是另一个 span，插在文件夹
               图标前面、外加 -ml-1 + gap，展开那几十毫秒里把标题/路径整体右推 18px、数据
@@ -205,7 +243,28 @@ export function ProjectListItem({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <span className="text-[13px] text-nexus-text font-medium truncate block">{project.name}</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[13px] text-nexus-text font-medium truncate">{project.name}</span>
+              {runningCount > 0 && (
+                <span
+                  className="flex-shrink-0 inline-flex items-center gap-1 rounded-full bg-nexus-success/10 pl-1.5 pr-1.5 text-[10px] leading-[16px] text-nexus-success/90"
+                  title={
+                    runningFromBoot
+                      ? `${runningCount} 个服务运行中（含开机自启拉起的服务）`
+                      : `${runningCount} 个服务运行中`
+                  }
+                >
+                  <span aria-hidden className="w-1.5 h-1.5 rounded-full bg-nexus-success nexus-breathe" />
+                  {runningFromBoot && (
+                    <svg width="8" height="8" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden>
+                      <path d="M6 1.5v4" />
+                      <path d="M3.4 3.1a4.3 4.3 0 1 0 5.2 0" />
+                    </svg>
+                  )}
+                  <span className="whitespace-nowrap">{runningCount > 1 ? `运行中 ${runningCount}` : '运行中'}</span>
+                </span>
+              )}
+            </div>
             {project.path && (
               <span className="text-[11px] text-nexus-muted truncate block mt-0.5 font-mono">
                 {project.path}
@@ -221,6 +280,20 @@ export function ProjectListItem({
               运行态给底色、图标用满色（与 ServiceTreeEntry 的「■ 停止」同一套语义色）：
               此前运行态是 70% 透明度的**裸图标**、没有任何按钮底色，压在卡片上就是一个暗红方块
               ——看着像按下去没弹起来的坑，而不是"点一下能停"的控件。 */}
+          {/* AI 开着（与「切换 AI 会话」下拉同源的 buildAiSessionEntries 口径）：
+              在跑 → 青蓝高亮 + 呼吸光晕；启动中 → 脉冲；失败 → 红；启用过但已停 → 灰。
+              可点：当前项目直接开面板，别的项目 = markAiOpen + 选中它（ProjectList 传进来）。 */}
+          {aiStatus && (
+            <button
+              type="button"
+              className={`flex-shrink-0 w-[22px] h-[22px] flex items-center justify-center rounded transition-colors ${AI_CARD_BTN[aiStatus]}`}
+              title={AI_CARD_TITLE[aiStatus]}
+              aria-label={AI_CARD_TITLE[aiStatus]}
+              onClick={onOpenAi}
+            >
+              <RobotIcon size={14} />
+            </button>
+          )}
           {isRunning ? (
             <button
               className="flex-shrink-0 w-[22px] h-[22px] flex items-center justify-center rounded bg-nexus-error/15 text-nexus-error hover:bg-nexus-error/25 active:bg-nexus-error/30 disabled:opacity-30 transition-colors"
