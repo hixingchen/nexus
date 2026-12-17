@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { useAiStore } from '../aiStore.ts';
+import { shouldSelfHealAiSession, useAiStore } from '../aiStore.ts';
 import { aiService } from '../../services/aiService.ts';
 
 /**
@@ -280,4 +280,45 @@ test('markAiOpen：只改启用/显隐记忆，不改当前项目', async () => 
   assert.equal(st().enabled[A], true);
   assert.equal(st().currentCwd, null);
   // 随后 switchProject 才会真正切过去并打开面板（见上一条用例）
+});
+
+test('shouldSelfHealAiSession：只信当前 store 快照 + currentCwd 对齐；快速切卡片不会误启另一个会话', () => {
+  reset();
+  const A = 'C:/heal/proj-a';
+  const B = 'C:/heal/proj-b';
+  const withState = (over: Partial<ReturnType<typeof useAiStore.getState>>) => ({
+    ...useAiStore.getState(),
+    ...over,
+  });
+  // 真·崩溃：面板开着、当前是 A、没在跑/启动/无 url/无 error → 该自愈
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: false, running: false, sessionCwd: null, url: null, lastError: null,
+  }), A), true);
+  // 快速切到 B 后：store 已是 B 且普通切换收起面板 → 不能给 B 自愈（旧 bug 的触发形态）
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: B, panelOpen: false, starting: false, running: false, sessionCwd: null, url: null, lastError: null,
+  }), B), false, '切到 B 后 panelOpen=false → 不该 ensureRunning(B)');
+  // 即使仍拿着上一帧的 panelOpen=true，currentCwd 已 B ≠ cwd A → 也拒绝
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: B, panelOpen: true, starting: false, running: false, sessionCwd: null, url: null, lastError: null,
+  }), A), false, '过期 cwd / 当前项目已是 B → 不能给 A 自愈');
+  // 启动中 / 在跑 / 有 url / 有 error / 面板关着 → 都不自愈
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: true, running: false, sessionCwd: null, url: null, lastError: null,
+  }), A), false, 'starting → 等 start 返回，不自愈');
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: false, running: true, sessionCwd: A, url: null, lastError: null,
+  }), A), false, 'running → 不需要自愈');
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: false, running: false, sessionCwd: null, url: 'http://x', lastError: null,
+  }), A), false, '有 url → 不需要自愈');
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: false, running: false, sessionCwd: null, url: null, lastError: { code: 'X', message: 'boom' } as never,
+  }), A), false, '有 error → 不自动重试');
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: false, starting: false, running: false, sessionCwd: null, url: null, lastError: null,
+  }), A), false, '面板关着 → 不自愈');
+  assert.equal(shouldSelfHealAiSession(withState({
+    currentCwd: A, panelOpen: true, starting: false, running: false, sessionCwd: null, url: null, lastError: null,
+  }), null), false, 'cwd 为空 → 不自愈');
 });

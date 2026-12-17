@@ -984,12 +984,15 @@ pub async fn create_ai_panel_webview(
     let width = if width.is_finite() { width.max(1.0) } else { 1.0 };
     let height = if height.is_finite() { height.max(1.0) } else { 1.0 };
 
-    // 首次在新 origin 上打开：预置 dsh 的"当前会话"记忆。
+    // 每次打开面板：把 dsh 的"当前会话"记忆预置成**本项目**最近一次真正聊过的会话。
     //
     // 稳定端口（core::ai::stable_port_for_project）保证同一项目每次同一个 origin，
-    // 但**升级后的第一次启动**这个 origin 还是空的——dsh 会新建空白会话，而用户想看
-    // 的是已有的上次会话。写 localStorage 必须赶在 dsh 页面脚本之前，所以放进
-    // initialization_script；只在键不存在时写，之后仍由 dsh 自己维护。
+    // 但 origin 里的旧值不可信：可能是清空后的 `{}`，也可能是串到别的 workspace 的
+    // 会话 id（多个 host 共用 session/workspace 列表，restoreSelection 打开旧会话时
+    // 不校验归属；没有可用旧值时 dsh 用全局 recentWorkspace 兜底，被后启动的项目抢走）。
+    // 旧实现"只在键不存在时写"因此修不了"打开 allright-crm 面板却进 rebucca 会话/目录"。
+    // 写 localStorage 必须赶在 dsh 页面脚本之前，所以放进 initialization_script，并且
+    // 每次无条件覆盖为本项目最新的非空白会话。
     // 「新建会话」模式不需要扫描会话目录（也就不用为一次打开付扫盘成本）
     let latest_session = match project_cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(cwd) if resume_session => {

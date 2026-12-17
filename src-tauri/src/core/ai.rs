@@ -139,6 +139,126 @@ fn ensure_workspace_registered_at(storage: &Path, dir: &str, title: Option<&str>
     Ok(())
 }
 
+/// 把「会话 header 的 cwd 属于某个 workspace、但该 workspace 的 sessionIds 里没有它」的
+/// 会话补挂回对应 workspace（修 dsh 多 host 共用一个 `~/.dsh` 时的分组丢失）。
+///
+/// 根因：每个 dsh web host 启动时把 `storages/workspace.json` 读进内存（dsh-storage-json
+/// 的 in-memory state is authoritative），之后每次 attach/改标题/pin 都**整份写回**。
+/// 多项目会话池让两个 host 同时运行 → 先后 attach 的两个新会话，后写的 host 用自己启动
+/// 时的旧快照覆盖先写的 → 前一个会话从所有 workspace 的 sessionIds 里消失 → GUI 归到
+/// 「未分组」（实测 2026-12-17 11:13 两个面板同时启动后，allright-crm 的会话
+/// session-80b3bdd6 掉进未分组，而它的事件/header 都正常）。
+///
+/// 每次 `ai_start` 在 spawn 前（同进程 `AI_STORAGE_LOCK` 内）按磁盘上的会话 header 做
+/// 只追加修复：**不改既有归属/顺序、不删任何记录**；归档的会话跳过（否则会把已归档的
+/// 会话重新变成普通分组项）。没有孤儿时**不写文件**——避免无谓地与运行中的 host 抢写。
+/// 返回补挂的会话数（供日志与测试）。
+fn reconcile_workspace_membership_at(storage: &Path) -> Result<usize, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let file = storage.join("storages").join("workspace.json");
+    let Ok(raw) = std::fs::read_to_string(&file) else { return Ok(0) };
+    let mut doc: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("workspace.json 解析失败: {}", e))?;
+
+    // 归属真源：所有 workspace 的 sessionIds 并集；path → workspace id 供 cwd 匹配。
+    let mut owned: HashSet<String> = HashSet::new();
+    let mut by_path: HashMap<String, String> = HashMap::new();
+    {
+        let Some(workspaces) = doc.pointer("/tables/workspaces").and_then(|w| w.as_object()) else {
+            return Ok(0);
+        };
+        for (wid, ws) in workspaces {
+            if let Some(path) = ws.get("path").and_then(|p| p.as_str()) {
+                by_path.entry(norm_path(path)).or_insert_with(|| wid.clone());
+            }
+            if let Some(ids) = ws.get("sessionIds").and_then(|a| a.as_array()) {
+                for id in ids {
+                    if let Some(id) = id.as_str() {
+                        owned.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let archived: HashSet<String> = doc
+        .pointer("/global/archivedSessionIds")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    // 只读「不在任何 workspace 名下、未归档」的会话 header（64KB 前缀）。
+    let mut orphans: Vec<(std::time::SystemTime, String, String)> = Vec::new();
+    let sessions_root = storage.join("sessions");
+    let Ok(groups) = std::fs::read_dir(&sessions_root) else { return Ok(0) };
+    for group in groups.flatten() {
+        let Ok(entries) = std::fs::read_dir(group.path()) else { continue };
+        for entry in entries.flatten() {
+            let sid = entry.file_name().to_string_lossy().into_owned();
+            if !sid.starts_with("session-") || owned.contains(&sid) || archived.contains(&sid) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(entry.path()) else { continue };
+            let mut session_file: Option<PathBuf> = None;
+            for f in files.flatten() {
+                let name = f.file_name();
+                if name.to_str().is_some_and(is_session_file_name) {
+                    session_file = Some(f.path());
+                    break;
+                }
+            }
+            let Some(session_file) = session_file else { continue };
+            let Some(header) = probe_session_header(&session_file) else { continue };
+            // 子代理/派生的会话不进 workspace 分组列表（正常会话 delegationDepth=0）。
+            if header.get("delegationDepth").and_then(|d| d.as_i64()).unwrap_or(0) > 0
+                || header.get("parentSessionId").is_some()
+            {
+                continue;
+            }
+            let Some(cwd) = header.get("cwd").and_then(|c| c.as_str()) else { continue };
+            let Some(wid) = by_path.get(&norm_path(cwd)) else { continue };
+            let mtime = std::fs::metadata(&session_file)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            orphans.push((mtime, sid, wid.clone()));
+        }
+    }
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+
+    // dsh 的 attachSession 是 prepend（[新, ...旧]）；按 mtime 新→旧排在前面。
+    orphans.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut add: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, sid, wid) in orphans {
+        add.entry(wid).or_default().push(sid);
+    }
+    let now = iso_now();
+    let Some(workspaces) = doc.pointer_mut("/tables/workspaces").and_then(|w| w.as_object_mut()) else {
+        return Ok(0);
+    };
+    let mut attached = 0usize;
+    let mut details: Vec<String> = Vec::new();
+    for (wid, ids) in add {
+        let Some(ws) = workspaces.get_mut(&wid) else { continue };
+        let existing = ws.get("sessionIds").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let mut merged: Vec<serde_json::Value> =
+            ids.iter().cloned().map(serde_json::Value::String).collect();
+        merged.extend(existing);
+        ws["sessionIds"] = serde_json::Value::Array(merged);
+        ws["updatedAt"] = serde_json::Value::String(now.clone());
+        attached += ids.len();
+        let title = ws.get("title").and_then(|t| t.as_str()).unwrap_or(&wid);
+        details.push(format!("{} ← {}", title, ids.join(",")));
+    }
+    if attached == 0 {
+        return Ok(0);
+    }
+    atomic_write(&file, &serde_json::to_string_pretty(&doc).map_err(|e| format!("序列化失败: {}", e))?)?;
+    log::info!("[ai] workspace 补挂未分组会话 {} 个: {}", attached, details.join(" | "));
+    Ok(attached)
+}
+
 /// 同目录随机临时文件名：固定 `.tmp` 会让并发写互相截断。
 fn temp_sibling(file: &Path) -> PathBuf {
     let name = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
@@ -369,7 +489,8 @@ fn find_project_sessions(storage: &Path, dir_norm: &str) -> Vec<PathBuf> {
 /// 能恢复；升级后的第一次启动，这个 origin 还没有任何 localStorage 记忆，dsh 只能
 /// 新建空白会话——而用户想看的恰恰是升级前已有的会话。这里找出最新一条，由子
 /// WebView 的 initialization_script 在页面脚本运行前写进 `dsh.sessions.current`
-/// （脚本只在该键不存在时写，之后仍由 dsh 自己维护）。
+/// （每次打开都覆盖为本项目最新的非空白会话，防止旧值串到别的 workspace / 全局 recent
+/// 在双面板启动时抢走工作区）。
 ///
 /// **为什么看 projection cache 而不是会话文件自己的时间**：Nexus 为了让 dsh 选中
 /// 当前项目，每次切项目都会 `bump_session_activity` 把**所有**会话文件的 header
@@ -436,8 +557,12 @@ pub(crate) fn latest_session_id_at(storage: &Path, dir_norm: &str) -> Option<Str
 
 /// 生成 AI 面板子 WebView 的 initialization_script：焦点脚本 + "打开方式"。
 ///
-/// - `resume = true` 且找到最新会话：**仅在 localStorage 还没有记忆时**预置它
-///   （升级后的新 origin 第一次打开也能接上；之后仍由 dsh 自己维护"当前会话"）
+/// - `resume = true` 且找到最新会话：**每次打开都覆盖** `dsh.sessions.current` 为它
+///   （不能"仅在键不存在时写"：多 host 共用 workspace 列表时，localStorage 里存的
+///   "当前会话"可能是别的 workspace 的会话，或 `{}`（新会话/清空后）→ dsh 的
+///   restoreSelection 会用全局 recentWorkspace 兜底，在同时启动两个面板时选中
+///   后启动的那个项目 → 会话建到别的目录、MCP 却仍绑本 host 的项目（"目录归错"）。
+///   以"本项目最近真正聊过的会话"为准覆盖，才能每次把 host 钉回自己的 workspace）
 /// - `resume = false`（默认）：清掉 `dsh.sessions.current` → dsh 启动时没有任何
 ///   "当前会话"，回到新建会话页（稳定端口带来的 origin 记忆不会把旧会话带出来）
 ///
@@ -459,7 +584,7 @@ pub fn build_panel_init_script(
         // id 来自磁盘上的会话文件（外部数据）：JSON 转义后再拼进脚本，防注入
         let id_json = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into());
         out.push_str(&format!(
-            "\n(() => {{ try {{ const k = 'dsh.sessions.current'; if (!localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify({{ sessionId: {id_json} }})); }} catch (e) {{}} }})();"
+            "\n(() => {{ try {{ const k = 'dsh.sessions.current'; localStorage.setItem(k, JSON.stringify({{ sessionId: {id_json} }})); }} catch (e) {{}} }})();"
         ));
     }
     out
@@ -560,6 +685,11 @@ pub(crate) fn ensure_workspace_active_at(
     // 1. 注册/刷新 workspace 记录（含 path 缺失时重建）
     if let Err(e) = ensure_workspace_registered_at(storage, dir, title) {
         log::warn!("[ai] workspace 注册失败（忽略）: {}", e);
+    }
+    // 1.5 补挂被别的 dsh host 整份写回覆盖掉归属的会话（未分组 → 原 workspace）。
+    // 只追加、无孤儿不写；放在 spawn 前，新 host 才能读到修好的注册表。
+    if let Err(e) = reconcile_workspace_membership_at(storage) {
+        log::warn!("[ai] 补挂未分组会话失败（忽略）: {}", e);
     }
     // 2. bump 本项目**最新**会话的活动时间 → recentWorkspace 必选中本项目。
     //
@@ -1454,6 +1584,23 @@ mod tests {
         file
     }
 
+    /// 任意 group / 会话 id / cwd 的会话文件（workspace 补挂测试用；group 名不参与匹配）
+    fn make_session_at(storage: &std::path::Path, group: &str, sid: &str, cwd: &str) -> PathBuf {
+        let file = storage.join("sessions").join(group).join(sid).join("session.v4.jsonl.zstd");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let header = serde_json::json!({
+            "type": "session", "version": 4, "id": sid,
+            "createdAt": 1_700_000_000_000_i64,
+            "cwd": cwd, "delegationDepth": 0, "agentPreset": "standard"
+        });
+        let mut h = serde_json::to_string(&header).unwrap();
+        h.push('\n');
+        let mut buf = zstd_encode(h.as_bytes()).unwrap();
+        buf.extend_from_slice(&zstd_encode(b"").unwrap());
+        std::fs::write(&file, buf).unwrap();
+        file
+    }
+
     /// 首帧是**任意一行 JSON** 的会话文件（用来验证"认不出来就拒绝改写"）
     fn make_session_file_with_first_line(dir: &std::path::Path, first_line: &str) -> PathBuf {
         let group = dir.join("sessions").join("--D-work--proj--");
@@ -1567,12 +1714,15 @@ mod tests {
         assert!(!s.contains("setItem"), "新建模式不应写入任何会话: {}", s);
     }
 
-    /// 恢复模式：有最新会话才预置，且只在该键不存在时写（之后交给 dsh 自己维护）
+    /// 恢复模式：每次都把 `dsh.sessions.current` 覆盖成本项目最新会话——不能只在键不存在时写：
+    /// 上一次清空后留下的 `{}` 或串到别的 workspace 的会话 id，会让 dsh 的 restoreSelection
+    /// 用全局 recentWorkspace 兜底 → 同时开两个面板时新会话建到别的目录（"目录归错"）。
     #[test]
-    fn test_panel_init_script_resume_mode_seeds_latest_once() {
+    fn test_panel_init_script_resume_mode_overwrites_stale_selection() {
         let s = build_panel_init_script("FOCUS();", Some("session-x"), true);
-        assert!(s.contains("if (!localStorage.getItem(k))"));
+        assert!(!s.contains("getItem"), "不能保留旧的（可能串台的）当前会话: {}", s);
         assert!(s.contains(r#"JSON.stringify({ sessionId: "session-x" })"#));
+        assert!(s.contains("localStorage.setItem(k, JSON.stringify"), "应无条件覆盖: {}", s);
         // 没有会话（新项目）：保持焦点脚本原样，交给 dsh 新建
         assert_eq!(build_panel_init_script("FOCUS();", None, true), "FOCUS();");
     }
@@ -1732,6 +1882,121 @@ mod tests {
             "最新会话必须被 bump 到当前时间"
         );
         assert_eq!(created_at(&older), older_before, "旧会话不应被整份重写");
+        std::fs::remove_dir_all(&storage).ok();
+    }
+
+    /// 多 host 共写 workspace.json 会丢归属（新会话掉进「未分组」）：把「有会话 header、
+    /// 但不在任何 workspace.sessionIds」的会话按 cwd 补挂回对应 workspace（追加在前、
+    /// 跳过归档/无匹配、幂等；无孤儿不写文件）。
+    #[test]
+    fn test_reconcile_workspace_attaches_orphans_by_cwd() {
+        let storage = std::env::temp_dir().join(format!("ai-reconcile-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(storage.join("storages")).unwrap();
+        let cwd_a = r"D:\work\reconcile-a";
+        let cwd_b = r"D:\work\reconcile-b";
+        let owned = "session-owned-a";
+        let orphan1 = "session-orphan-a1";
+        let orphan2 = "session-orphan-a2";
+        let orphan_b = "session-orphan-b1";
+        let other = "session-orphan-other";
+        let archived = "session-orphan-arch";
+        make_session_at(&storage, "g-a", owned, cwd_a);
+        std::thread::sleep(Duration::from_millis(15));
+        make_session_at(&storage, "g-a", orphan1, cwd_a);
+        std::thread::sleep(Duration::from_millis(15));
+        make_session_at(&storage, "g-a", orphan2, "d:/WORK/reconcile-a"); // 大小写/斜杠差异也要匹配
+        std::thread::sleep(Duration::from_millis(15));
+        make_session_at(&storage, "g-b", orphan_b, cwd_b);
+        make_session_at(&storage, "g-x", other, r"D:\work\not-a-workspace");
+        make_session_at(&storage, "g-a", archived, cwd_a);
+
+        let ws_file = storage.join("storages").join("workspace.json");
+        let ws = serde_json::json!({
+            "unit": { "name": "workspace", "version": 2 },
+            "global": { "workspaceIds": ["w-a", "w-b"], "archivedSessionIds": [archived], "initialized": true },
+            "tables": { "workspaces": {
+                "w-a": { "path": cwd_a, "title": "项目A", "sessionIds": [owned], "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z" },
+                "w-b": { "path": cwd_b, "title": "项目B", "sessionIds": [], "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z" }
+            } }
+        });
+        std::fs::write(&ws_file, serde_json::to_string_pretty(&ws).unwrap()).unwrap();
+
+        assert_eq!(reconcile_workspace_membership_at(&storage).unwrap(), 3, "只补 2 个 A 孤儿 + 1 个 B 孤儿");
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ws_file).unwrap()).unwrap();
+        let ids = |ptr: &str| -> Vec<String> {
+            doc.pointer(ptr).and_then(|a| a.as_array()).unwrap().iter()
+                .filter_map(|v| v.as_str().map(str::to_string)).collect()
+        };
+        // 新→旧在前（与 dsh attach 的 prepend 语义一致）；归档/无匹配 cwd 不补
+        assert_eq!(ids("/tables/workspaces/w-a/sessionIds"), vec![orphan2, orphan1, owned]);
+        assert_eq!(ids("/tables/workspaces/w-b/sessionIds"), vec![orphan_b]);
+        assert_eq!(
+            doc.pointer("/global/workspaceIds").unwrap(),
+            &serde_json::json!(["w-a", "w-b"]),
+            "不改 workspace 顺序"
+        );
+        assert_eq!(
+            doc.pointer("/tables/workspaces/w-a/title").and_then(|v| v.as_str()),
+            Some("项目A"),
+            "其它字段原样保留"
+        );
+
+        // 再跑一次：没有孤儿 → 返回 0 且不重写（文件字节不变；避免和运行中 host 抢写）
+        let bytes = std::fs::read(&ws_file).unwrap();
+        assert_eq!(reconcile_workspace_membership_at(&storage).unwrap(), 0);
+        assert_eq!(std::fs::read(&ws_file).unwrap(), bytes, "无孤儿时不得重写 workspace.json");
+        std::fs::remove_dir_all(&storage).ok();
+    }
+
+    /// 集成：ensure_workspace_active_at 在 spawn 前补挂；即使同项目重启走「跳过 bump」的
+    /// 早退分支，也必须先补挂（否则新掉的会话要等下一次冷启动才回来）。
+    #[test]
+    fn test_ensure_workspace_active_heals_orphans() {
+        let storage = std::env::temp_dir().join(format!("ai-heal-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(storage.join("storages")).unwrap();
+        let cwd = r"D:\work\heal-proj";
+        let ws_file = storage.join("storages").join("workspace.json");
+        let empty_ws = serde_json::json!({
+            "unit": { "name": "workspace", "version": 2 },
+            "global": { "workspaceIds": [], "archivedSessionIds": [], "initialized": true },
+            "tables": { "workspaces": {} }
+        });
+        std::fs::write(&ws_file, empty_ws.to_string()).unwrap();
+
+        let orphan1 = "session-heal-0001";
+        let file = make_session_at(&storage, "g", orphan1, cwd);
+        let created_at = |f: &std::path::Path| -> i64 {
+            probe_session_header(f)
+                .and_then(|h| h.get("createdAt").and_then(|c| c.as_i64()))
+                .expect("会话 header 里有 createdAt")
+        };
+        let old = created_at(&file);
+        assert!(epoch_ms() - old > BUMP_SKIP_WINDOW_MS);
+
+        ensure_workspace_active_at(&storage, cwd, Some("heal-proj"), false);
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ws_file).unwrap()).unwrap();
+        let wss = doc.pointer("/tables/workspaces").and_then(|w| w.as_object()).unwrap();
+        let ws = wss.values().find(|w| {
+            w.get("path").and_then(|p| p.as_str()).is_some_and(|p| norm_path(p) == norm_path(cwd))
+        }).expect("ensure 应先按 cwd 注册 workspace");
+        let ids: Vec<&str> = ws.get("sessionIds").and_then(|a| a.as_array()).unwrap().iter()
+            .filter_map(|v| v.as_str()).collect();
+        assert_eq!(ids, vec![orphan1], "孤儿应补挂进按 cwd 注册的 workspace");
+        assert!(created_at(&file) > old, "补挂后 bump 仍应生效");
+
+        // 同项目重启：最新会话仍新鲜 → 命中「跳过 bump」早退；期间新产生的孤儿也必须补挂
+        std::thread::sleep(Duration::from_millis(10));
+        let orphan2 = "session-heal-0002";
+        make_session_at(&storage, "g", orphan2, cwd);
+        ensure_workspace_active_at(&storage, cwd, Some("heal-proj"), true);
+        let doc2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ws_file).unwrap()).unwrap();
+        let wss2 = doc2.pointer("/tables/workspaces").and_then(|w| w.as_object()).unwrap();
+        let ws2 = wss2.values().find(|w| {
+            w.get("path").and_then(|p| p.as_str()).is_some_and(|p| norm_path(p) == norm_path(cwd))
+        }).unwrap();
+        let ids2: Vec<&str> = ws2.get("sessionIds").and_then(|a| a.as_array()).unwrap().iter()
+            .filter_map(|v| v.as_str()).collect();
+        assert_eq!(ids2, vec![orphan2, orphan1], "早退分支也要先补挂；新会话在前");
         std::fs::remove_dir_all(&storage).ok();
     }
 

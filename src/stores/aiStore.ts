@@ -275,6 +275,24 @@ export function selectAiPanelVisible(s: AiState): boolean {
   return s.panelOpen || s.installing;
 }
 
+/**
+ * 「崩溃自愈」判据：面板开着、当前项目没在跑也没在启动（无 URL、无 error）→ 该补一次 ensureRunning。
+ *
+ * 必须传入**调用这一刻的 store 快照**并校验 `currentCwd === cwd`，不能拿 render 闭包里的
+ * panelOpen / runningHere 拼：快速切项目时，先前那一帧的 panelOpen 还是旧项目的 true，
+ * 而 runningHere/url 还是旧项目「启动中」的 false/null，会被误判成「面板开着但本项目没在跑」
+ * → 把刚点的项目也启动一个 AI 会话（实测点 A 的 AI 后 0.6s 内点 B 卡片，起了两个 dsh）。
+ */
+export function shouldSelfHealAiSession(s: AiState, cwd: string | null): boolean {
+  return !!cwd
+    && s.currentCwd === cwd
+    && s.panelOpen
+    && !s.starting
+    && !selectAiRunningHere(s)
+    && !s.url
+    && !s.lastError;
+}
+
 export const useAiStore = create<AiState>((set, get) => ({
   panelOpen: false,
   panelWidth: DEFAULT_AI_PANEL_WIDTH,

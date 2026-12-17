@@ -4,7 +4,13 @@ import { Webview, getAllWebviews } from '@tauri-apps/api/webview';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
 import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { useAiStore, selectAiRunningHere, AI_PANEL_MIN_W, AI_PANEL_MAX_W } from '../../stores/aiStore';
+import {
+  useAiStore,
+  selectAiRunningHere,
+  shouldSelfHealAiSession,
+  AI_PANEL_MIN_W,
+  AI_PANEL_MAX_W,
+} from '../../stores/aiStore';
 import { LAYOUT_KEYS, useLayoutStore } from '../../stores/layoutStore';
 import { parseAiSessionMode } from '../../utils/aiSession';
 import { useUiStore } from '../../stores/uiStore';
@@ -497,10 +503,15 @@ export function AiPanel({ cwd, projectName, projectId, onSelectProject }: AiPane
 
   // 崩溃自愈：面板开着、本项目应运行（无 error）但进程不在了 → 自动重启
   // （覆盖 dsh 崩溃/被杀后无项目切换动作的场景，避免卡在假 spinner）
+  //
+  // 判据全部读 effect 执行这一刻的 store（见 shouldSelfHealAiSession）：上面的 [cwd]
+  // switchProject effect 先把 store 换成目标项目，而本 effect 闭包里的 panelOpen /
+  // runningHere / url 还是切换前那一帧的旧值——用旧闭包会误判成崩溃，把刚点的卡片
+  // 也启动一个 AI 会话（实测 A→B 0.6s 内起了两个 dsh）。
   useEffect(() => {
     const st = useAiStore.getState();
-    if (panelOpen && !st.starting && !runningHere && !url && cwd && !lastError) {
-      void st.ensureRunning(cwd, projectName);
+    if (shouldSelfHealAiSession(st, cwd)) {
+      void st.ensureRunning(cwd, st.currentName);
     }
   }, [panelOpen, runningHere, url, cwd, lastError, starting, projectName]);
 
