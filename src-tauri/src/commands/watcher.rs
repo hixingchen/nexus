@@ -22,16 +22,9 @@ fn warn_invalid_paths(service_name: &str, paths: &[String]) {
 
 /// 项目显示名（监听线程把它填进事件里，前端据此显示"XX 有文件变更"）
 ///
-/// 抽成一处（CQ-20）：同一条 `SELECT name FROM projects` 原先是 3 份拷贝。
+/// SQL 已迁到 `database::watch`（仓储层）；保留这个薄包装，调用点与测试不用改。
 fn project_name(db: &crate::database::Database, project_id: &str) -> Result<String, String> {
-    db.with_conn(|conn| {
-        conn.query_row("SELECT name FROM projects WHERE id=?1", [project_id],
-            |row| row.get("name")
-        ).map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => "项目不存在".to_string(),
-            other => format!("读取项目失败: {}", other),
-        })
-    })
+    db.project_name(project_id)
 }
 
 /// 把文件变更事件转发给前端。
@@ -46,92 +39,72 @@ fn emit_file_changed(app: &AppHandle, event: FileChangeEvent) {
     }
 }
 
-/// 从数据库读取单个服务的监听配置
-///
-/// 只有 restart_mode 为 1（确认重启）/ 2（自动重启）的服务才返回：
-/// 0=关闭监听、3=仅 AI 修改后重启（不挂文件监听，由 MCP 工具显式触发），
-/// 任何入口都不得让这两种模式实际监听文件。
-/// 同时限定 project_id：服务 id 全局唯一，但监听是项目维度资源，
-/// 跨项目绑定会让 stop/refresh 落在错误的项目监听上。
-fn load_service_watch_config(db: &crate::database::Database, project_id: &str, service_id: &str) -> Result<Option<ServiceWatchConfig>, String> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, watch_paths, watch_include, watch_exclude, restart_mode FROM services WHERE id=?1 AND project_id=?2 AND restart_mode IN (1,2)"
-        ).map_err(|e| format!("查询服务失败: {}", e))?;
-        let mut rows = stmt.query_map(rusqlite::params![service_id, project_id], |row| {
-            Ok((
-                row.get::<_, String>("id")?,
-                row.get::<_, String>("name")?,
-                row.get::<_, String>("watch_paths")?,
-                row.get::<_, String>("watch_include")?,
-                row.get::<_, String>("watch_exclude")?,
-                row.get::<_, i32>("restart_mode")?,
-            ))
-        }).map_err(|e| format!("读取服务数据失败: {}", e))?;
-        match rows.next() {
-            Some(r) => {
-                let (id, name, wp_json, include_str, exclude_str, restart_mode) = r.map_err(|e| format!("解析服务数据失败: {}", e))?;
-                let paths: Vec<String> = if wp_json.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    serde_json::from_str(&wp_json)
-                        .map_err(|e| format!("服务「{}」的监听路径配置格式错误: {}", name, e))?
-                };
-                if paths.is_empty() { return Ok(None); }
-                warn_invalid_paths(&name, &paths);
-                Ok(Some(ServiceWatchConfig::new(
-                    id, name, paths,
-                    include_str.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                    exclude_str.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                    restart_mode,
-                )))
-            }
-            None => Ok(None),
-        }
-    })
+/// 解析监听规则文本（每行一条）。
+fn split_rules(raw: &str) -> Vec<String> {
+    raw.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// 从数据库读取项目所有启用监听的服务
+/// 解析监听路径 JSON；非法时把服务名写进错误（定位到是哪个服务的配置坏了）。
+fn parse_watch_paths(name: &str, wp_json: &str) -> Result<Vec<String>, String> {
+    if wp_json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(wp_json)
+        .map_err(|e| format!("服务「{}」的监听路径配置格式错误: {}", name, e))
+}
+
+/// 仓储行 → 领域对象（ServiceWatchConfig）；没有监听路径时返回 None。
+fn row_to_watch_config(
+    row: crate::database::watch::WatchRow,
+) -> Result<Option<ServiceWatchConfig>, String> {
+    let paths = parse_watch_paths(&row.name, &row.watch_paths)?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    warn_invalid_paths(&row.name, &paths);
+    Ok(Some(ServiceWatchConfig::new(
+        row.id,
+        row.name,
+        paths,
+        split_rules(&row.watch_include),
+        split_rules(&row.watch_exclude),
+        row.restart_mode,
+    )))
+}
+
+/// 从数据库读取单个服务的监听配置（SQL 在 `database::watch`）。
 ///
-/// 条件 restart_mode IN (1,2) AND enabled=1：监听集合 = 项目启动实际会拉起的服务中
-/// 开了文件监听模式的子集（3=仅 AI 修改后重启不在此列）——不跟随项目启动
-/// （enabled=0）的服务若被手动启动，由单服务入口另行监听。
-fn load_project_watch_configs(db: &crate::database::Database, project_id: &str) -> Result<Vec<ServiceWatchConfig>, String> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, watch_paths, watch_include, watch_exclude, restart_mode FROM services WHERE project_id=?1 AND restart_mode IN (1,2) AND enabled=1"
-        ).map_err(|e| format!("查询文件监听服务列表失败: {}", e))?;
-        let rows = stmt.query_map([project_id], |row| {
-            Ok((
-                row.get::<_, String>("id")?,
-                row.get::<_, String>("name")?,
-                row.get::<_, String>("watch_paths")?,
-                row.get::<_, String>("watch_include")?,
-                row.get::<_, String>("watch_exclude")?,
-                row.get::<_, i32>("restart_mode")?,
-            ))
-        }).map_err(|e| format!("读取文件监听服务数据失败: {}", e))?;
-        let mut svcs = Vec::new();
-        for r in rows {
-            let (id, name, wp_json, include_str, exclude_str, restart_mode) = r.map_err(|e| format!("解析文件监听服务数据失败: {}", e))?;
-            let paths: Vec<String> = if wp_json.trim().is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&wp_json)
-                    .map_err(|e| format!("服务「{}」的监听路径配置格式错误: {}", name, e))?
-            };
-            if !paths.is_empty() {
-                warn_invalid_paths(&name, &paths);
-                svcs.push(ServiceWatchConfig::new(
-                    id, name, paths,
-                    include_str.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                    exclude_str.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                    restart_mode,
-                ));
-            }
+/// 只有 restart_mode 为 1（确认重启）/ 2（自动重启）的服务才返回：0=关闭监听、
+/// 3=仅 AI 修改后重启（不挂文件监听，由 MCP 工具显式触发）。同时限定 project_id：
+/// 服务 id 全局唯一，但监听是项目维度资源，跨项目绑定会让 stop/refresh 落到错误的项目上。
+fn load_service_watch_config(
+    db: &crate::database::Database,
+    project_id: &str,
+    service_id: &str,
+) -> Result<Option<ServiceWatchConfig>, String> {
+    match db.watch_row_for_service(project_id, service_id)? {
+        Some(row) => row_to_watch_config(row),
+        None => Ok(None),
+    }
+}
+
+/// 从数据库读取项目所有启用监听的服务行（restart_mode IN (1,2) AND enabled=1），
+/// 转成 ServiceWatchConfig（SQL 在 `database::watch`）。
+///
+/// 条件 enabled=1：监听集合 = 项目启动实际会拉起的服务中开了文件监听的子集（3 不在此列）——
+/// 不跟随项目启动（enabled=0）的服务若被手动启动，由单服务入口另行监听。
+fn load_project_watch_configs(
+    db: &crate::database::Database,
+    project_id: &str,
+) -> Result<Vec<ServiceWatchConfig>, String> {
+    let rows = db.watch_rows_for_project(project_id)?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(cfg) = row_to_watch_config(row)? {
+            out.push(cfg);
         }
-        Ok(svcs)
-    })
+    }
+    Ok(out)
 }
 
 /// 启动文件监听

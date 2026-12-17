@@ -358,8 +358,10 @@ export const useAiStore = create<AiState>((set, get) => ({
       if (aiStartSeq !== myStart) return; // 已被更新的启动接手
       if (aiStopSeq !== stopSeqAtStart) { set({ starting: false }); return; } // 已被 stop 取代
       const err = toAiError(e);
-      // 「已取消」= 启动被 stop 打断（后端 epoch 自杀）：当正常路径，不展示错误
-      if (!err.summary.startsWith('已取消')) set({ lastError: err });
+      // ai_cancelled = 启动被 stop / 更新请求打断（后端 epoch 自杀）：当正常路径，不展示错误。
+      // 主判据是结构化 code；旧式字符串文案 `已取消...` 保留兜底（迁移期两端都认）。
+      const cancelled = err.code === 'ai_cancelled' || err.summary.startsWith('已取消');
+      if (!cancelled) set({ lastError: err });
       set({ starting: false, running: false, url: null, sessionCwd: null });
     }
     if (aiStartSeq !== myStart || aiStopSeq !== stopSeqAtStart) return;

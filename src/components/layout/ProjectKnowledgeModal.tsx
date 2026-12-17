@@ -6,6 +6,12 @@ import { showNotification } from '../ui/Toast';
 import { pickOpenFile, pickSaveFile } from '../../services/system';
 import { knowledgeApi, type ProjectKnowledgeEntry } from '../../services/service';
 import { reportError, toMessage } from '../../utils/error';
+import {
+  isKnowledgeStale,
+  KNOWLEDGE_CONTENT_MAX,
+  KNOWLEDGE_TITLE_MAX,
+  KNOWLEDGE_VERIFY_STALE_DAYS,
+} from '../../utils/knowledge';
 
 /**
  * 项目知识库管理：查看 / 新增 / 编辑 / 删除。
@@ -73,6 +79,13 @@ const TrashIcon = () => (
   </svg>
 );
 
+/** 对勾：标记已核实 */
+const CheckIcon = () => (
+  <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 6.5l2.5 2.5L10 3" />
+  </svg>
+);
+
 interface Props {
   open: boolean;
   projectId: string;
@@ -104,6 +117,11 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
   /** 导入/导出进行中（防重复点） */
   const [ioBusy, setIoBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectKnowledgeEntry | null>(null);
+  /** 摘要预览（null = 未打开）：与 /ai/knowledge 同一份 context_digest */
+  const [digest, setDigest] = useState<string | null>(null);
+  const [digestLoading, setDigestLoading] = useState(false);
+  /** 核实中（防连点） */
+  const [verifying, setVerifying] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -128,12 +146,14 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
       setSearch('');
       setKindFilter('all');
       setDeleteTarget(null);
+      setDigest(null);
       return;
     }
     setLoading(true);
     setEditing(null);
     setSearch('');
     setKindFilter('all');
+    setDigest(null);
     void load().then((list) => setSelectedId(list[0]?.id ?? null));
   }, [open, load]);
 
@@ -167,6 +187,7 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
     setDraft({ kind: 'note', title: '', content: '' });
     setFormMode('edit');
     setEditing({ mode: 'new' });
+    setDigest(null);
     setError(null);
   };
 
@@ -175,7 +196,39 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
     setFormMode('edit');
     setEditing({ mode: 'edit', id: entry.id });
     setSelectedId(entry.id);
+    setDigest(null);
     setError(null);
+  };
+
+  /** 摘要预览：显示「每轮注入给 AI 的目录摘要」——与 dsh 插件拉到的同一份 */
+  const toggleDigest = async () => {
+    if (digestLoading) return;
+    if (digest !== null) {
+      setDigest(null);
+      return;
+    }
+    setDigestLoading(true);
+    try {
+      setDigest(await knowledgeApi.previewDigest(projectId));
+    } catch (e) {
+      reportError('读取 AI 摘要预览失败', e);
+    } finally {
+      setDigestLoading(false);
+    }
+  };
+
+  /** 标记「刚核实」：只刷新核实时间（不改内容）；AI 的 stale 判定随之解除 */
+  const handleVerify = async () => {
+    if (!selected || verifying) return;
+    setVerifying(true);
+    try {
+      await knowledgeApi.verify(projectId, selected.id);
+      await load();
+    } catch (e) {
+      reportError('标记已核实失败', e);
+    } finally {
+      setVerifying(false);
+    }
   };
 
   /** 导出为 zip：保存对话框（后端弹框，父目录当场记入白名单）→ 生成压缩包 */
@@ -378,7 +431,7 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
                         ? 'bg-nexus-accent/10 border-nexus-accent/40'
                         : 'bg-nexus-bg/40 border-nexus-border/60 hover:bg-nexus-bg/70 hover:border-nexus-muted/50'
                     }`}
-                    onClick={() => { setSelectedId(entry.id); setEditing(null); setError(null); }}
+                    onClick={() => { setSelectedId(entry.id); setEditing(null); setDigest(null); setError(null); }}
                   >
                     <span className={`absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full ${KIND_DOT[entry.kind] ?? KIND_DOT.note}`} />
                     <span className="flex items-center gap-1.5">
@@ -397,15 +450,43 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
                 );
               })}
             </div>
-            <div className="px-3 py-1.5 border-t border-nexus-border/40 text-[10px] text-nexus-muted/50 flex-shrink-0">
-              共 {entries.length} 条 · 随项目删除
+            <div className="px-3 py-1.5 border-t border-nexus-border/40 text-[10px] text-nexus-muted/50 flex-shrink-0 flex items-center justify-between gap-2">
+              <span>共 {entries.length} 条 · 随项目删除</span>
+              <button
+                type="button"
+                className="text-nexus-accent/80 hover:text-nexus-accent underline underline-offset-2 disabled:opacity-40 flex-shrink-0"
+                disabled={digestLoading}
+                onClick={() => void toggleDigest()}
+              >{digest !== null ? '隐藏 AI 摘要' : '查看 AI 摘要'}</button>
             </div>
           </div>
 
           {/* ── 右栏：详情 / 编辑表单 / 空态 ── */}
           <div className="flex-1 min-w-0 flex flex-col rounded-md border border-nexus-border bg-nexus-bg/20 overflow-hidden">
             {errorLine}
-            {editing ? (
+            {digest !== null ? (
+              /* AI 摘要预览：每轮由 dsh 插件注入 system prompt 的目录摘要（与 /ai/knowledge 同源） */
+              <div className="flex-1 min-h-0 flex flex-col">
+                <div className="px-4 py-2.5 border-b border-nexus-border bg-nexus-bg/30 flex items-center justify-between gap-3 flex-shrink-0">
+                  <span className="text-[12px] text-nexus-text font-medium">每轮注入给 AI 的目录摘要</span>
+                  <button
+                    type="button"
+                    className="px-2 py-0.5 text-[11px] text-nexus-muted hover:text-nexus-text rounded hover:bg-nexus-hover/50"
+                    onClick={() => setDigest(null)}
+                  >返回条目</button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-auto px-4 py-3">
+                  {digest.trim() === '' ? (
+                    <p className="text-[11px] text-nexus-muted">还没有知识条目——摘要为空，不会占 AI 上下文。</p>
+                  ) : (
+                    <pre className="text-[11px] leading-relaxed text-nexus-text whitespace-pre-wrap break-all font-mono">{digest}</pre>
+                  )}
+                </div>
+                <div className="px-4 py-1.5 border-t border-nexus-border/50 text-[10px] text-nexus-muted/60 flex-shrink-0">
+                  与 /ai/knowledge 同源（context_digest）· {Array.from(digest).length} / 6000 字符
+                </div>
+              </div>
+            ) : editing ? (
               /* 编辑视图：表单在固定高度内排布，内容框占满剩余高度 */
               <div className="flex-1 min-h-0 flex flex-col">
                 <div className="px-4 py-2.5 border-b border-nexus-border bg-nexus-bg/30 flex items-center justify-between gap-3 flex-shrink-0">
@@ -428,37 +509,49 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
                     />
                   </div>
                   <div className="flex-shrink-0">
-                    <label className="text-[11px] text-nexus-muted">标题（一句话事实）</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-nexus-muted">标题（一句话事实）</label>
+                      <span className="text-[10px] tabular-nums text-nexus-muted/50">
+                        {draft.title.length}/{KNOWLEDGE_TITLE_MAX}
+                      </span>
+                    </div>
                     <input
                       className="mt-0.5 w-full px-2 py-1.5 text-[12px] bg-nexus-editor border border-nexus-border rounded outline-none focus:border-nexus-accent"
+                      maxLength={KNOWLEDGE_TITLE_MAX}
                       value={draft.title}
                       onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                       placeholder="例如：先启动 MySQL 再启动 API 服务"
                     />
                   </div>
                   <div className="flex-1 min-h-0 flex flex-col">
-                    <div className="flex items-center justify-between flex-shrink-0">
-                      <label className="text-[11px] text-nexus-muted">内容（支持 Markdown；不要写密钥）</label>
+                    <div className="flex items-center justify-between gap-2 flex-shrink-0 flex-wrap">
+                      <label className="text-[11px] text-nexus-muted">内容（支持 Markdown；本地/测试账号密码可写并注明用途；勿写生产密钥）</label>
                       {/* 编辑 / 预览：预览走与 AI 规则相同的 marked + DOMPurify 渲染 */}
-                      <div className="inline-flex overflow-hidden rounded-md border border-nexus-border">
-                        {(['edit', 'preview'] as const).map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            aria-pressed={formMode === m}
-                            className={`px-2 py-0.5 text-[10.5px] transition-colors ${
-                              formMode === m
-                                ? 'bg-nexus-accent/15 text-nexus-accent'
-                                : 'text-nexus-muted hover:bg-nexus-hover/40 hover:text-nexus-text'
-                            }`}
-                            onClick={() => setFormMode(m)}
-                          >{m === 'edit' ? '编辑' : '预览'}</button>
-                        ))}
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        <span className="text-[10px] tabular-nums text-nexus-muted/50">
+                          {draft.content.length}/{KNOWLEDGE_CONTENT_MAX}
+                        </span>
+                        <div className="inline-flex overflow-hidden rounded-md border border-nexus-border">
+                          {(['edit', 'preview'] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              aria-pressed={formMode === m}
+                              className={`px-2 py-0.5 text-[10.5px] transition-colors ${
+                                formMode === m
+                                  ? 'bg-nexus-accent/15 text-nexus-accent'
+                                  : 'text-nexus-muted hover:bg-nexus-hover/40 hover:text-nexus-text'
+                              }`}
+                              onClick={() => setFormMode(m)}
+                            >{m === 'edit' ? '编辑' : '预览'}</button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                     {formMode === 'edit' ? (
                       <textarea
                         className="mt-0.5 flex-1 min-h-[96px] w-full px-2 py-1.5 text-[12px] leading-relaxed bg-nexus-editor border border-nexus-border rounded outline-none focus:border-nexus-accent resize-none"
+                        maxLength={KNOWLEDGE_CONTENT_MAX}
                         value={draft.content}
                         onChange={(e) => setDraft({ ...draft, content: e.target.value })}
                         placeholder="简短说明：为什么、怎么验证、注意事项（支持列表、代码块等 Markdown）"
@@ -495,15 +588,31 @@ export function ProjectKnowledgeModal({ open, projectId, projectName, onClose }:
                       <span className="w-1 h-1 rounded-full bg-current" />
                       {KIND_LABEL[selected.kind] ?? selected.kind}
                     </span>
-                    <span className="text-[10px] text-nexus-muted/60">
-                      {selected.source === 'ai' ? 'AI 记录' : '手动编辑'} · {selected.updated_at}
-                    </span>
-                  </div>
+                  <span className="text-[10px] text-nexus-muted/60">
+                    {selected.source === 'ai' ? 'AI 记录' : '手动编辑'} · 更新于 {selected.updated_at} · 核实于 {selected.last_verified_at || '—'}
+                  </span>
+                  {isKnowledgeStale(selected.last_verified_at) && (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] bg-nexus-warning/10 text-nexus-warning"
+                      title={`上次核实：${selected.last_verified_at || '未知'}（超过 ${KNOWLEDGE_VERIFY_STALE_DAYS} 天未核实）`}
+                    >⚠ 待核实</span>
+                  )}
+                </div>
                   <div className="mt-2 flex items-start justify-between gap-3">
                     <h3 className="text-[16px] font-semibold text-nexus-text leading-snug break-words min-w-0">
                       {selected.title}
                     </h3>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                      <button
+                        type="button"
+                        className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] rounded-md text-nexus-muted hover:text-nexus-success hover:bg-nexus-success/10 transition-colors disabled:opacity-40"
+                        title="我刚确认这条知识仍然成立：刷新核实时间（不改内容）"
+                        disabled={verifying}
+                        onClick={() => void handleVerify()}
+                      >
+                        <CheckIcon />
+                        {verifying ? '核实中…' : '已核实'}
+                      </button>
                       <button
                         type="button"
                         className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] rounded-md bg-nexus-accent/10 text-nexus-accent hover:bg-nexus-accent/20 transition-colors"

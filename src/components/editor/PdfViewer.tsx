@@ -13,6 +13,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { readFileBase64 } from '../../services/editor';
 import { base64ToBytes } from '../../utils/base64';
 import { toMessage } from '../../utils/message';
+import { createTrailingDebounce } from '../../utils/resizeDebounce';
 
 // worker 走同源静态资源（Vite 的 ?url 在 dev / 打包都会产出可加载的 URL），不引 CDN。
 // 打包后 CSP 的 worker-src 必须允许 'self'。
@@ -64,14 +65,20 @@ export function PdfViewer({ path, name }: { path: string; name: string }) {
   const destroyRef = useRef<(() => void) | null>(null);
 
   // 容器宽度 → 「适应宽度」比例。ResizeObserver 只在尺寸变化时触发，不按帧轮询。
+  // 审计：RO 回调原先直接 setContainerWidth → 拖分隔条时每帧触发一次 PDF 重光栅化
+  // （上一次渲染还没完成就被取消、持续掉帧）。改为尾沿防抖 150ms；首帧同步设一次。
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const update = () => setContainerWidth(el.clientWidth);
     update();
-    const ro = new ResizeObserver(update);
+    const debounced = createTrailingDebounce(update, 150);
+    const ro = new ResizeObserver(() => debounced.run());
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      debounced.cancel();
+    };
   }, []);
 
   // 打开文档（含 StrictMode 双挂载：第一份在 cleanup 里 destroy，不会留下第二个 worker）

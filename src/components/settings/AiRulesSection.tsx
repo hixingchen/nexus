@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../ui/Modal';
 import { Switch } from '../ui/Switch';
 import { MarkdownContent } from '../ui/MarkdownContent';
@@ -140,14 +140,25 @@ export function AiRulesSection() {
     }
   };
 
+  /** 历史版本查看的请求代数：晚到的响应不得覆盖新选择，也不得把已关闭的弹窗重新打开 */
+  const historyReqRef = useRef(0);
+
   const openHistory = async (id: number) => {
+    const req = ++historyReqRef.current;
     setViewing({ id, loading: true });
     try {
       const detail = await aiRulesService.historyItem(id);
+      if (historyReqRef.current !== req) return;
       setViewing({ id, loading: false, detail });
     } catch (e) {
+      if (historyReqRef.current !== req) return;
       setViewing({ id, loading: false, error: toMessage(e) });
     }
+  };
+
+  const closeHistory = () => {
+    historyReqRef.current += 1; // 令在途响应作废
+    setViewing(null);
   };
 
   const runConfirm = async () => {
@@ -352,7 +363,7 @@ export function AiRulesSection() {
       <Modal
         open={viewing !== null}
         title={`查看历史版本 #${viewing?.id ?? ''}`}
-        onClose={() => setViewing(null)}
+      onClose={closeHistory}
         width="720px"
       >
         <div className="space-y-3 text-[12px] text-nexus-text">

@@ -111,16 +111,25 @@ pub fn snapshot_processes() -> Vec<ProcEntry> {
 
 /// `root` 的整棵后代（不含 root 自己）。
 ///
-/// 广度优先、带 visited 集合：快照里 pid 唯一，但父链可能因 pid 复用出现自环，
-/// 不去重的话循环不会终止。
-pub fn descendants(root: u32, snapshot: &[ProcEntry]) -> Vec<u32> {
-    // 先建 `ppid → 子进程` 索引（PERF-21）：原实现对**每个** frontier 节点都线性扫一遍
-    // 整张快照，前台进程越多越慢（O(后代数 × 进程数)）。建索引是一次 O(进程数) 的
-    // HashMap 插入，遍历本身不变——行为与顺序完全一致，只是不再重复扫描
+/// 一次快照建好的 `ppid → 子进程` 索引（由 [`children_index`] 产出）。
+///
+/// 2026-12-15 审计：`get_running` 每 3 秒对「每个服务的每个 root」走查后代，旧实现
+/// 每次调用都重建整张索引（20 服务 × 300 进程 = 每轮上千次分配）。索引一次快照建一次，
+/// 所有 root 共用。
+pub type ChildrenIndex = std::collections::HashMap<u32, Vec<u32>>;
+
+/// 从进程快照建 `ppid → 子进程` 索引（一次 O(进程数)）。
+pub fn children_index(snapshot: &[ProcEntry]) -> ChildrenIndex {
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for e in snapshot {
         children.entry(e.ppid).or_default().push(e.pid);
     }
+    children
+}
+
+/// 广度优先、带 visited 集合：快照里 pid 唯一，但父链可能因 pid 复用出现自环，
+/// 不去重的话循环不会终止。索引由调用方传入（可跨多个 root 复用）。
+pub fn descendants_in(root: u32, children: &ChildrenIndex) -> Vec<u32> {
     let mut found: Vec<u32> = Vec::new();
     let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
     visited.insert(root);
@@ -135,6 +144,11 @@ pub fn descendants(root: u32, snapshot: &[ProcEntry]) -> Vec<u32> {
         }
     }
     found
+}
+
+/// `root` 的整棵后代（不含 root 自己）。
+pub fn descendants(root: u32, snapshot: &[ProcEntry]) -> Vec<u32> {
+    descendants_in(root, &children_index(snapshot))
 }
 
 /// 快照里某个 pid 的映像名（找不到时返回 "?"）
@@ -296,6 +310,27 @@ mod tests {
     #[test]
     fn test_name_of_missing_pid() {
         assert_eq!(name_of(999_999, &[]), "?");
+    }
+
+    /// 索引一次建好、多个 root 复用；结果与旧入口 `descendants` 完全一致
+    #[test]
+    fn test_children_index_can_be_reused_across_roots() {
+        let snap = vec![
+            entry(1, 0, "root.exe"),
+            entry(2, 1, "a.exe"),
+            entry(3, 2, "b.exe"),
+            entry(4, 1, "c.exe"),
+            entry(5, 0, "other.exe"),
+        ];
+        let idx = children_index(&snap);
+        let mut a = descendants_in(1, &idx);
+        a.sort_unstable();
+        assert_eq!(a, vec![2, 3, 4]);
+        assert_eq!(descendants_in(2, &idx), vec![3]);
+        assert!(descendants_in(5, &idx).is_empty());
+        let mut legacy = descendants(1, &snap);
+        legacy.sort_unstable();
+        assert_eq!(legacy, a, "复用索引不得改变旧入口的行为");
     }
 
     /// 真实进程：句柄能判存活，进程结束后退出码读得出来

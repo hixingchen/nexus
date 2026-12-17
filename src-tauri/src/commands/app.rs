@@ -326,6 +326,7 @@ fn open_picker_title(purpose: Option<&str>) -> &'static str {
         Some("importAiRuntime") => "选择 AI 运行时压缩包",
         Some("importTemplates") => "选择模板文件",
         Some("importKnowledge") => "选择知识库压缩包",
+        Some("pickExecutable") => "选择可执行文件",
         _ => "选择文件",
     }
 }
@@ -349,6 +350,9 @@ pub async fn pick_open_file(
             Some("importAiRuntime") => builder = builder.add_filter("ZIP", &["zip"]),
             Some("importTemplates") => builder = builder.add_filter("JSON", &["json"]),
             Some("importKnowledge") => builder = builder.add_filter("ZIP", &["zip"]),
+            Some("pickExecutable") => {
+                builder = builder.add_filter("可执行程序", &["exe", "cmd", "bat", "com"])
+            }
             _ => {}
         }
         // 同 pick_directory：blocking_* 必须放在 spawn_blocking 里，别卡住 IPC 线程
@@ -436,10 +440,17 @@ fn queue_paths(app: &AppHandle, paths: Vec<String>, kind: &str, x: Option<f64>, 
         }
     }
     // 冷启动时前端可能还没注册监听；pending 会在前端 ready 后主动 take，这里丢了也不影响。
-    let _ = app.emit(
-        OPEN_PATHS_EVENT,
-        serde_json::json!({ "kind": kind, "x": x, "y": y }),
-    );
+    let _ = app.emit(OPEN_PATHS_EVENT, open_paths_event_payload(kind, x, y));
+}
+
+/// `nexus-open-paths` 事件载荷（前端 `OpenPathsEventPayload`）。`json!` 内联载荷不在
+/// contract.rs 的结构体扫描里，抽成函数供契约测试钉字段名。
+pub(crate) fn open_paths_event_payload(
+    kind: &str,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> serde_json::Value {
+    serde_json::json!({ "kind": kind, "x": x, "y": y })
 }
 
 /// 接入快捷方式/桌面拖入（release 单实例回调；冷启动 argv 在 AppState 初始化时直接入队）。

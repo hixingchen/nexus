@@ -9,8 +9,9 @@
 manifest / 就绪检查 / 崩溃重启语义。适用场景：在 Linux 服务器上用命令管理项目与服务、
 开机按顺序拉起并做就绪阻断。
 
-- 无桌面服务器默认系统级：`sudo ./install.sh --system` 一条命令完成安装并启用（不降权，以 root 运行；
-  推荐加 `--run-as <非 root 用户>`）；日常用 `nexusctl add <目录> -c '<命令>' --boot`、`nexusctl status`、`nexusctl start/stop/restart <项目> [服务]`、`nexusctl logs <项目> <服务> -f`
+- 无桌面服务器默认系统级：`sudo ./install.sh --system` 一条命令完成安装并启用（经 `sudo` 安装会默认降权到
+  调用 `sudo` 的登录用户；直接以 root 登录执行才以 root 运行；也可显式 `--run-as <非 root 用户>`）；
+  日常用 `nexusctl add <目录> -c '<命令>' --boot`、`nexusctl status`、`nexusctl start/stop/restart <项目> [服务]`、`nexusctl logs <项目> <服务> -f`
 - 安装与用法：[`packaging/linux/README.md`](packaging/linux/README.md)
 - Windows 桌面版操作手册：[`docs/manuals/README.md`](docs/manuals/README.md)
 - 打包/发布：与 Windows 桌面版同 tag、同一个 GitHub Release 的**两组独立资产**；
@@ -102,6 +103,10 @@ manifest / 就绪检查 / 崩溃重启语义。适用场景：在 Linux 服务�
   新建/改服务命令、外部打开工具、系统级操作等默认弹窗由用户点「允许一次」，可在
   「设置 > AI 运行时」关闭（默认开启，AI 自身无法修改）；确认与执行结果写入应用日志
   （`~/.nexus/logs/nexus.log` 的 `[mcp]` 行）
+- **AI 规则**：可在「设置 > AI 规则」查看/编辑全局规则文档、查看历史版本并回滚、开关「AI 自动优化」；
+  AI 追加经验规则经用户确认（或按开关放行）并保留历史快照
+- **项目知识库**：AI 跨会话积累的项目事实（依赖关系、启动方式、踩坑、约定）按项目存储；
+  目录标题随每轮现场注入，详情由 AI 按需查询；用户可在界面查看/编辑/删除，并支持导入导出 zip
 
 ### 界面
 - 深色主题、自定义标题栏、可拖拽面板布局、布局状态持久化
@@ -112,9 +117,9 @@ manifest / 就绪检查 / 崩溃重启语义。适用场景：在 Linux 服务�
   AI 高危操作待确认会弹**应用自绘的置顶通知小窗**（不依赖 Windows 通知开关/AUMID，
   dev 与安装版一致），**点击小窗回到主窗口**；错误/警告类保留到点击或关闭，
   成功/提示类几秒后自动消失。全屏独占应用、Win+D、锁屏等系统场景下小窗仍可能被遮住
-- 标题栏左上角两个菜单：**设置**（通用 / 编辑器 / Node 版本 / AI 运行时 / 服务开机启动）与**帮助**（使用文档 / 报告问题 / 关于 Nexus / 检查更新）；
+- 标题栏左上角两个菜单：**设置**（通用 / 编辑器 / Node 版本 / AI 运行时 / AI 规则 / 服务开机启动）与**帮助**（使用文档 / 报告问题 / 关于 Nexus / 检查更新）；
   其中**报告问题**直接打开 GitHub 的 issue 新建页（不做自己的弹窗——发现问题的人要的是尽快把问题说出来）；
-  右侧的 `Node x.y.z` 按钮与「设置 > Node 版本」是同一个面板的两个入口（那里能一眼看到当前版本，切换只要一次点击）
+  Node 版本入口在「设置 > Node 版本」（标题栏不再显示 Node 版本号）
 - 设置面板固定宽高（左分类 + 右内容，内容区自己滚动）：切换分类时外框不跳，鼠标不必重新找按钮
 - **通用**里有数据与日志位置（一键在资源管理器中打开，排障时不用再照文档手敲路径）与「恢复默认布局」
   （只清面板尺寸/折叠状态，保留当前选中的项目与编辑器字号；**不刷新窗口**，已打开的标签页与 AI 会话都不受影响）
@@ -127,6 +132,9 @@ manifest / 就绪检查 / 崩溃重启语义。适用场景：在 Linux 服务�
 ## 第三方组件
 
 - CFR（[MIT License](src-tauri/resources/cfr-LICENSE.txt)）：Java 字节码反编译，jar 随应用内嵌分发
+- 随安装包分发的前端开源组件（React、CodeMirror、pdfjs-dist、docx-preview、DOMPurify 等）的
+  许可证汇总见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；完整传递依赖清单见
+  `pnpm-lock.yaml` 与 `src-tauri/Cargo.lock`
 
 以下三项**不随安装包分发**，而是首次使用 AI 面板时按需下载到用户自己的数据目录
 （`~/.nexus/runtime/`，可在「设置 > AI 运行时」查看与卸载）。列出它们是因为 Nexus 会
@@ -241,7 +249,7 @@ nexus/
 ├── src/                          # 前端
 │   ├── components/
 │   │   ├── layout/               # 布局、标题栏与两个菜单、项目列表/详情、服务列、模板列、弹窗
-│   │   ├── settings/             # 设置面板（左分类右内容：通用 / 编辑器 / Node 版本）
+│   │   ├── settings/             # 设置面板（左分类右内容：通用 / 编辑器 / Node 版本 / AI 运行时 / AI 规则 / 服务开机启动）
 │   │   ├── help/                 # 帮助菜单的弹窗（使用文档 / 关于 Nexus）
 │   │   ├── editor/               # 代码视图、标签栏、jar/hex/图片查看器
 │   │   ├── file-tree/            # 文件树（懒加载 + jar 虚拟子树）

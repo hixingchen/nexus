@@ -17,6 +17,38 @@ import { create } from 'zustand';
 const FLUSH_MS = 50;
 /** 与服务日志一致的保留上限 */
 const MAX_LINES = 2000;
+/**
+ * 字节上限（约 2MB，与服务日志同口径）：只限行数时，2000 行 × 8KB 行上限 ≈ 16MB——
+ * 弹窗每 50ms 全文 `join('\n')` 一次并塞进非虚拟化 `<pre>`，会持续卡主线程。
+ * 超出时丢最旧的行（保留最新输出）。
+ */
+const MAX_BYTES = 2 * 1024 * 1024;
+
+/** 把行数组裁到「行数 + 字节」双上限内（就地裁剪并返回）。导出以便单测。 */
+export function capToolLogLines(lines: string[]): string[] {
+  if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
+  let bytes = 0;
+  let keepFrom = lines.length;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    // 日志几乎都是 ASCII：length（UTF-16 码元）近似字节数，多留一点余量即可
+    bytes += lines[i].length + 1;
+    if (bytes > MAX_BYTES) break;
+    keepFrom = i;
+  }
+  if (keepFrom > 0) lines.splice(0, keepFrom);
+  return lines;
+}
+
+/**
+ * 只取最后 `max` 行用于渲染（供工具命令输出弹窗；返回拼接文本与被折叠的行数）。
+ *
+ * 审计：弹窗把整段输出塞进非虚拟化 `<pre>`，字节封顶 2MB 仍然偏大；滚动到底时真正
+ * 需要看的只是尾部。更早的内容折叠起来，可点「显示全部」展开。
+ */
+export function tailTextLines(all: string[], max: number): { text: string; hidden: number } {
+  if (all.length <= max) return { text: all.join('\n'), hidden: 0 };
+  return { text: all.slice(all.length - max).join('\n'), hidden: all.length - max };
+}
 
 /** 模块级缓冲：emit 频率远高于渲染帧率，逐条 setState 是纯粹的浪费 */
 const pending = new Map<string, string[]>();
@@ -43,9 +75,8 @@ function flushPending() {
     const next = { ...state.logs };
     for (const [runId, lines] of entries) {
       const merged = [...(next[runId] ?? []), ...lines];
-      // 超限时保留最新 MAX_LINES 行（滑动窗口，与服务日志同口径）
-      if (merged.length > MAX_LINES) merged.splice(0, merged.length - MAX_LINES);
-      next[runId] = merged;
+      // 超限时保留最新的（行数 + 字节 双上限滑动窗口，与服务日志同口径）
+      next[runId] = capToolLogLines(merged);
     }
     return { logs: next };
   });

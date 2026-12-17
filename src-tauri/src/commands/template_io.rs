@@ -13,56 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::commands::paths::PathAllowlist;
 
-/// 导出文件里的单个模板。与 ServiceTemplate 两点不同：
-/// - **没有 id**：导入方自己生成——跨机复制会撞 id，同机重复导入也会与源模板冲突
-/// - **openToolName 而不是 openToolId**：工具 id 是本机工具库的主键，换台机器指向别的
-///   工具或压根不存在（静默指错）。名字是两台机器之间唯一有意义的标识
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportedTemplate {
-    pub name: String,
-    pub command: String,
-    pub cwd: String,
-    #[serde(default)]
-    pub watch_paths: String,
-    #[serde(default)]
-    pub watch_include: String,
-    #[serde(default)]
-    pub watch_exclude: String,
-    #[serde(default)]
-    pub env_vars: String,
-    #[serde(default)]
-    pub restart_mode: i32,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub show_file_tree: bool,
-    /// 旧版导出文件没有这两个字段：默认关闭，导入后不影响既有行为
-    #[serde(default)]
-    pub open_enabled: bool,
-    #[serde(default)]
-    pub open_port: i32,
-    #[serde(default)]
-    pub tool_commands: String,
-    /// 重启前构建命令；旧版导出文件没有这个字段 → 不构建（不改变既有行为）
-    #[serde(default)]
-    pub build_command: String,
-    /// 构建超时（秒）；旧版导出文件没有 → 默认 600
-    #[serde(default = "default_build_timeout_secs")]
-    pub build_timeout_secs: i64,
-    #[serde(default)]
-    pub open_tool_name: String,
-    /// 崩溃自动重启开关；旧版导出文件没有这个字段 → 默认开启（不改变既有行为）
-    #[serde(default = "default_crash_restart")]
-    pub crash_restart: bool,
-}
-
-/// serde 对旧导出文件的默认值；只被 serde 按路径调用。
-#[allow(dead_code)]
-fn default_crash_restart() -> bool { true }
-
-#[allow(dead_code)]
-fn default_build_timeout_secs() -> i64 { crate::models::DEFAULT_BUILD_TIMEOUT_SECS }
+// 导出文件 DTO 定义在 database::templates（仓储层），这里沿用原路径。
+pub use crate::database::templates::ExportedTemplate;
 
 /// 导出文件的顶层结构（带 version：将来加字段时能认出旧文件）
 #[derive(Serialize, Deserialize)]
@@ -161,45 +113,8 @@ fn collect_export_templates(
     conn: &rusqlite::Connection,
     ids: &[String],
 ) -> Result<Vec<ExportedTemplate>, String> {
-    // LEFT JOIN 取工具名：没绑工具时 tool_name 为空
-    let mut stmt = conn.prepare(
-        "SELECT t.name, t.command, t.cwd, t.watch_paths, t.watch_include, t.watch_exclude,
-                t.env_vars, t.restart_mode, t.enabled, t.show_file_tree, t.open_enabled, t.open_port,
-                t.tool_commands, t.build_command, t.build_timeout_secs, t.crash_restart, t.id,
-                COALESCE(o.name, '') AS tool_name
-         FROM service_templates t
-         LEFT JOIN open_tools o ON o.id = t.open_tool_id
-         ORDER BY t.sort_index, t.name"
-    ).map_err(|e| format!("查询模板失败: {}", e))?;
-    let rows = stmt.query_map([], |row| Ok((
-        row.get::<_, String>("id")?,
-        ExportedTemplate {
-            name: row.get("name")?,
-            command: row.get("command")?,
-            cwd: row.get("cwd")?,
-            watch_paths: row.get("watch_paths")?,
-            watch_include: row.get("watch_include")?,
-            watch_exclude: row.get("watch_exclude")?,
-            env_vars: row.get("env_vars")?,
-            restart_mode: row.get("restart_mode")?,
-            enabled: row.get("enabled")?,
-            show_file_tree: row.get("show_file_tree")?,
-            open_enabled: row.get::<_, i32>("open_enabled")? != 0,
-            open_port: row.get("open_port")?,
-            tool_commands: row.get("tool_commands")?,
-            build_command: row.get("build_command")?,
-            build_timeout_secs: row.get("build_timeout_secs")?,
-            open_tool_name: row.get("tool_name")?,
-            crash_restart: row.get::<_, i32>("crash_restart")? != 0,
-        },
-    ))).map_err(|e| format!("查询模板失败: {}", e))?;
-    let all = rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("查询模板失败: {}", e))?;
-
-    Ok(if ids.is_empty() {
-        all.into_iter().map(|(_, t)| t).collect()
-    } else {
-        all.into_iter().filter(|(id, _)| ids.contains(id)).map(|(_, t)| t).collect()
-    })
+    // SQL 在 database::templates（仓储层）
+    crate::database::templates::collect_export_templates(conn, ids)
 }
 
 /// 从 JSON 文件导入模板。
@@ -257,18 +172,14 @@ fn import_templates_into(
         }
         // 同名照收，名字保持原样（见 ImportTemplatesResult.duplicated 的说明）。
         // 只统计一下，好让界面能如实告诉用户"有 N 个与现有的同名"
-        let taken: i64 = tx
-            .query_row("SELECT COUNT(*) FROM service_templates WHERE name=?1", [&name], |r| r.get(0))
-            .unwrap_or(0);
+        let taken: i64 = crate::database::templates::template_name_count(&tx, &name);
         if taken > 0 { duplicated += 1; }
 
         // 工具按**名字**在本机工具库里找；找不到就不绑（记下来告诉用户）
         let tool_id = if t.open_tool_name.trim().is_empty() {
             String::new()
         } else {
-            let found = tx
-                .query_row("SELECT id FROM open_tools WHERE name=?1 LIMIT 1", [t.open_tool_name.trim()], |r| r.get::<_, String>(0))
-                .ok();
+            let found = crate::database::templates::open_tool_id_by_name(&tx, t.open_tool_name.trim());
             match found {
                 Some(id) => id,
                 None => {
@@ -318,27 +229,31 @@ fn import_templates_into(
         let en = if t.enabled { 1 } else { 0 };
         let sft = if t.show_file_tree { 1 } else { 0 };
         let tool_commands = if t.tool_commands.trim().is_empty() { "[]".to_string() } else { t.tool_commands.clone() };
-        let next_sort: i32 = tx
-            .query_row("SELECT COALESCE(MAX(sort_index), -1) + 1 FROM service_templates", [], |r| r.get(0))
-            .unwrap_or(0);
-        tx.execute(
-            &format!(
-                "INSERT INTO service_templates ({}) VALUES ({})",
-                crate::database::SERVICE_TEMPLATE_COLUMNS,
-                crate::database::named_placeholders(crate::database::SERVICE_TEMPLATE_COLUMNS),
-            ),
-            rusqlite::named_params! {
-                ":id": id, ":name": name, ":command": t.command, ":cwd": cwd,
-                ":watch_paths": t.watch_paths, ":watch_include": t.watch_include,
-                ":watch_exclude": t.watch_exclude, ":env_vars": t.env_vars,
-                ":restart_mode": t.restart_mode, ":enabled": en, ":show_file_tree": sft,
-                ":open_enabled": if t.open_enabled { 1 } else { 0 }, ":open_port": t.open_port,
-                ":sort_index": next_sort, ":tool_commands": tool_commands,
-                ":build_command": t.build_command, ":build_timeout_secs": t.build_timeout_secs,
-                ":open_tool_id": tool_id,
-                ":crash_restart": if t.crash_restart { 1 } else { 0 },
+        let next_sort: i32 = crate::database::templates::next_template_sort_index(&tx);
+        crate::database::templates::insert_template(
+            &tx,
+            &crate::database::templates::NewTemplate {
+                id: &id,
+                name: &name,
+                command: &t.command,
+                cwd: &cwd,
+                watch_paths: &t.watch_paths,
+                watch_include: &t.watch_include,
+                watch_exclude: &t.watch_exclude,
+                env_vars: &t.env_vars,
+                restart_mode: t.restart_mode,
+                enabled: en,
+                show_file_tree: sft,
+                open_enabled: if t.open_enabled { 1 } else { 0 },
+                open_port: t.open_port,
+                sort_index: next_sort,
+                tool_commands: &tool_commands,
+                build_command: &t.build_command,
+                build_timeout_secs: t.build_timeout_secs,
+                open_tool_id: &tool_id,
+                crash_restart: if t.crash_restart { 1 } else { 0 },
             },
-        ).map_err(|e| format!("导入模板失败: {}", e))?;
+        )?;
         imported += 1;
     }
 

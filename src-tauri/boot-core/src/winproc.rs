@@ -30,6 +30,17 @@ mod imp {
         Vec::new()
     }
 
+    /// 与 Windows 版同形：一次快照建好的 `ppid → 子进程` 索引（Unix 空实现）
+    pub type ChildrenIndex = std::collections::HashMap<u32, Vec<u32>>;
+
+    pub fn children_index(_snapshot: &[ProcEntry]) -> ChildrenIndex {
+        ChildrenIndex::new()
+    }
+
+    pub fn descendants_in(_root: u32, _children: &ChildrenIndex) -> Vec<u32> {
+        Vec::new()
+    }
+
     pub fn name_of(_pid: u32, _snapshot: &[ProcEntry]) -> String {
         "?".to_string()
     }

@@ -25,7 +25,7 @@ const SRC = path.join(ROOT, 'src');
 /** 约定目录：与 test 脚本的 glob、以及内层守卫同一口径 */
 const CONVENTION_DIR = '__tests__';
 /** 最低测试文件数（低于它就是"有整套用例离开了约定目录"） */
-const MIN_TEST_FILES = 18;
+const MIN_TEST_FILES = 52;
 
 /** 递归收集 `src/**\/__tests__/*.test.ts`：任意一层 `__tests__` 目录**直属**的 `.test.ts` */
 function collectTestFiles(dir, out = []) {

@@ -3,61 +3,37 @@ use crate::AppState;
 use crate::models::{Project, ProjectDetail};
 use crate::database::query_services_by_project;
 use crate::commands::process::DeleteResult;
+#[cfg(test)]
+use crate::database::projects::project_lookup_error;
 
 /// 获取所有项目（不含服务详情，列表用）
 #[tauri::command]
 pub fn get_projects(state: State<AppState>) -> Result<Vec<Project>, String> {
-    state.db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, path, pinned, sort_index FROM projects ORDER BY pinned DESC, sort_index"
-        ).map_err(|e| format!("查询项目列表失败: {}", e))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Project {
-                id: row.get("id")?, name: row.get("name")?, path: row.get("path")?,
-                pinned: row.get::<_, i32>("pinned")? != 0,
-                sort_index: row.get("sort_index")?,
-            })
-        }).map_err(|e| format!("读取项目数据失败: {}", e))?;
-        let mut projects = Vec::new();
-        for r in rows { projects.push(r.map_err(|e| format!("解析项目数据失败: {}", e))?); }
-        Ok(projects)
-    })
+    crate::database::projects::list_projects(&state.db)
 }
 
-/// 项目查询失败 → 对界面说的话。
+/// 获取项目详情（含所有服务）。
 ///
-/// 只有“确实没有这一行”才是项目不存在；IO/锁/损坏等瞬时错误必须保留原文。
-/// 前端曾用 `msg.includes('项目不存在')` 判断“项目已删除”并落库清空选中项目，
-/// 把所有 DB 错误都映射成这句话等于让一次瞬时故障永久改配置。
-fn project_lookup_error(e: rusqlite::Error) -> String {
-    match e {
-        rusqlite::Error::QueryReturnedNoRows => "项目不存在".into(),
-        other => format!("读取项目失败: {}", other),
-    }
-}
-
-/// 获取项目详情（含所有服务）
+/// 结构化错误：项目确实不存在 → `project_not_found`（前端据此才清掉"上次选中的项目"）；
+/// 其它 DB 错误是 `error`（瞬时故障，前端不得把选中项目写死清空）。
 #[tauri::command]
-pub fn get_project_detail(state: State<AppState>, project_id: String) -> Result<ProjectDetail, String> {
+pub fn get_project_detail(
+    state: State<AppState>,
+    project_id: String,
+) -> Result<ProjectDetail, crate::error::AppError> {
     if project_id.trim().is_empty() { return Err("项目ID不能为空".into()); }
-    state.db.with_conn(|conn| {
-        let project = conn.query_row(
-            "SELECT id, name, path, pinned, sort_index FROM projects WHERE id=?1",
-            [&project_id],
-            |row| Ok(Project {
-                id: row.get("id")?, name: row.get("name")?, path: row.get("path")?,
-                pinned: row.get::<_, i32>("pinned")? != 0,
-                sort_index: row.get("sort_index")?,
-            })
-        ).map_err(project_lookup_error)?;
-
-        let services = query_services_by_project(conn, &project_id)?;
-        Ok(ProjectDetail { project, services })
-    })
+    let (project, services) = crate::database::projects::project_detail(&state.db, &project_id)
+        .map_err(|msg| {
+            // 数据库层返回的是字符串文案；"项目不存在"是 project_lookup_error 的专属文案，
+            // 在这里升级成稳定 code（其余错误保持通用 `error`）。
+            if msg == "项目不存在" {
+                crate::error::AppError::new("project_not_found", msg)
+            } else {
+                crate::error::AppError::from(msg)
+            }
+        })?;
+    Ok(ProjectDetail { project, services })
 }
-
-/// 复制项目时名称重试上限
-const MAX_DUPLICATE_NAME_ATTEMPTS: u32 = 1000;
 
 /// 创建项目
 #[tauri::command]
@@ -77,33 +53,8 @@ pub fn add_project(state: State<AppState>, name: String, path: String) -> Result
 /// `add_project` 的 DB 部分（抽成自由函数以便测试：命令壳需要 `State<AppState>`，
 /// 而"新项目排在哪一位"这条语义值得被钉住——与 `write_project_duplicate` 同一范式）
 fn write_project_add(db: &crate::database::Database, name: &str, path: &str) -> Result<Project, String> {
-    db.with_conn(|conn| {
-        // 查重失败（DB 错误）不能当作"不存在"：那会放进一个重名项目
-        let exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM projects WHERE name=?1",
-            [name.trim()], |r| r.get(0)
-        ).map_err(|e| format!("查询项目名是否重复失败: {}", e))?;
-        if exists { return Err(format!("项目「{}」已存在", name.trim())); }
-
-        let id = uuid::Uuid::new_v4().to_string();
-        // 新项目插到**最前**（sort_index 取最小值 - 1）而不是追加到末尾。
-        //
-        // 为什么：项目列表**没有拖拽排序**（只有收藏），所以 sort_index 实际上就是"添加顺序"，
-        // 而最新添加的正是刚要用那个——追加到末尾等于把它放在离用户最远的地方。
-        // 服务列表可以拖动排序，所以那边保持"追加到末尾"（顺序属于用户，不该被新增打乱）。
-        // 走负数没有副作用（INTEGER），收藏仍然优先（排序是 `pinned DESC, sort_index`）。
-        let min_sort: i32 = conn.query_row(
-            "SELECT COALESCE(MIN(sort_index), 1) FROM projects", [], |r| r.get(0)
-        ).map_err(|e| format!("查询项目排序失败: {}", e))?;
-        conn.execute(
-            "INSERT INTO projects (id, name, path, pinned, sort_index) VALUES (?1,?2,?3,0,?4)",
-            rusqlite::params![id, name.trim(), path, min_sort - 1],
-        ).map_err(|e| format!("创建项目失败: {}", e))?;
-        Ok(Project {
-            id, name: name.trim().to_string(), path: path.to_string(),
-            pinned: false, sort_index: min_sort - 1,
-        })
-    })
+    // SQL / 排序语义在 database::projects（仓储层）
+    crate::database::projects::add_project(db, name, path)
 }
 
 /// 更新项目
@@ -119,21 +70,8 @@ pub fn update_project(state: State<AppState>, id: String, name: String, path: St
     // 项目路径会直接成为文件访问白名单的根：新路径必须是用户经原生选择器确认过的目录
     // （见 commands/paths.rs 的"配置路径收口"），驱动器根/系统目录等一律拒绝
     state.paths.ensure_config_dir_allowed(&state.db, &path, "项目路径")?;
-    state.db.with_conn(|conn| {
-        // 同名查重失败必须上报，不能静默按"无重名"继续写
-        let exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM projects WHERE name=?1 AND id!=?2",
-            rusqlite::params![name.trim(), id], |r| r.get(0)
-        ).map_err(|e| format!("查询项目名是否重复失败: {}", e))?;
-        if exists { return Err(format!("项目「{}」已存在", name.trim())); }
-
-        let affected = conn.execute(
-            "UPDATE projects SET name=?1, path=?2 WHERE id=?3",
-            rusqlite::params![name.trim(), path, id],
-        ).map_err(|e| format!("更新项目失败: {}", e))?;
-        if affected == 0 { return Err("项目不存在".into()); }
-        Ok(())
-    })
+    // SQL 在 database::projects（仓储层）
+    crate::database::projects::update_project(&state.db, &id, name.trim(), &path)
 }
 
 /// 删除项目（先停进程，再删数据；进程清理含长等待 → 异步执行避免阻塞 IPC）
@@ -172,11 +110,8 @@ pub async fn delete_project(app: tauri::AppHandle, id: String) -> Result<DeleteR
             log::warn!("删除项目 {} 时停止文件监听失败（残留监听会对已删除的项目报变更）：{}", id, e);
         }
 
-        // 4. 删除数据库记录（级联删除服务）
-        state.db.with_conn(|conn| {
-            conn.execute("DELETE FROM projects WHERE id=?1", [&id]).map_err(|e| format!("删除项目失败: {}", e))?;
-            Ok(())
-        })?;
+        // 4. 删除数据库记录（级联删除服务；SQL 在 database::projects）
+        crate::database::projects::delete_project(&state.db, &id)?;
         // 5. 重写开机启动 manifest：删除项目后不能再让 runner 下次开机启动已不存在的服务
         if let Err(e) = crate::core::boot::sync_all_manifests(&state.db) {
             log::warn!("删除项目 {} 后同步开机启动 manifest 失败: {}", id, e);
@@ -195,97 +130,10 @@ pub fn duplicate_project(state: State<AppState>, id: String) -> Result<Project, 
 }
 
 /// `duplicate_project` 的 DB 部分（抽成自由函数以便测试：命令壳需要 `State<AppState>`，
-/// 而这里真正要守门的是那份 14 列清单——`project.rs` 此前 `#[test]` 数为 0）
+/// 而这里真正要守门的是那份列清单——`project.rs` 此前 `#[test]` 数为 0）
 fn write_project_duplicate(db: &crate::database::Database, id: &str) -> Result<Project, String> {
-    db.with_conn_mut(|conn| {
-        // 事务包裹：项目 + 全部服务是原子写入——中途失败（磁盘满等）自动回滚，
-        // 不会留下「项目已建、服务残缺」的半复制状态
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {}", e))?;
-        let src = tx.query_row(
-            "SELECT id, name, path, pinned, sort_index FROM projects WHERE id=?1",
-            [&id],
-            |row| Ok(Project {
-                id: row.get("id")?, name: row.get("name")?, path: row.get("path")?,
-                pinned: row.get::<_, i32>("pinned")? != 0,
-                sort_index: row.get("sort_index")?,
-            })
-        ).map_err(project_lookup_error)?;
-
-        let services = query_services_by_project(&tx, id)?;
-
-        let mut new_name = format!("{}_copy", src.name.trim());
-        let mut n: u32 = 2;
-        while n <= MAX_DUPLICATE_NAME_ATTEMPTS {
-            let exists: bool = tx.query_row(
-                "SELECT COUNT(*) > 0 FROM projects WHERE name=?1",
-                [&new_name], |r| r.get(0)
-            ).map_err(|e| format!("查询项目名是否重复失败: {}", e))?;
-            if !exists { break; }
-            new_name = format!("{}_copy{}", src.name.trim(), n);
-            n += 1;
-        }
-        if n > MAX_DUPLICATE_NAME_ATTEMPTS {
-            return Err("无法生成唯一项目名".into());
-        }
-
-        let new_id = uuid::Uuid::new_v4().to_string();
-        // 副本同样插到最前：它是"刚建的项目"，理由见 `add_project` 的注释
-        let min_sort: i32 = tx.query_row(
-            "SELECT COALESCE(MIN(sort_index), 1) FROM projects", [], |r| r.get(0)
-        ).map_err(|e| format!("查询项目排序失败: {}", e))?;
-        tx.execute(
-            "INSERT INTO projects (id, name, path, pinned, sort_index) VALUES (?1,?2,?3,0,?4)",
-            rusqlite::params![new_id, new_name, src.path, min_sort - 1],
-        ).map_err(|e| format!("创建复制项目失败: {}", e))?;
-
-        for svc in &services {
-            let svc_id = uuid::Uuid::new_v4().to_string();
-            let en = if svc.enabled { 1 } else { 0 };
-            let sft = if svc.show_file_tree { 1 } else { 0 };
-            let oe = if svc.open_enabled { 1 } else { 0 };
-            tx.execute(
-                &format!(
-                    "INSERT INTO services ({}) VALUES ({})",
-                    crate::database::SERVICE_COLUMNS,
-                    crate::database::named_placeholders(crate::database::SERVICE_COLUMNS),
-                ),
-                rusqlite::named_params! {
-                    ":id": svc_id, ":project_id": new_id, ":name": svc.name,
-                    ":command": svc.command, ":cwd": svc.cwd, ":watch_paths": svc.watch_paths,
-                    ":watch_include": svc.watch_include, ":watch_exclude": svc.watch_exclude,
-                    ":env_vars": svc.env_vars, ":restart_mode": svc.restart_mode,
-                    ":enabled": en, ":show_file_tree": sft, ":sort_index": svc.sort_index,
-                    ":open_enabled": oe, ":open_port": svc.open_port,
-                    ":tool_commands": svc.tool_commands,
-                    // 重启前构建随服务配置一起复制（否则副本改代码后不会重新构建）
-                    ":build_command": svc.build_command,
-                    ":build_timeout_secs": svc.build_timeout_secs,
-                    // 复制项目**不复制开机启动**：两个项目会启动同一套服务/抢同一个端口。
-                    // 这是唯一的例外，见 test_duplicate_project_copies_every_service_column
-                    ":boot_enabled": 0, ":boot_order": 0, ":boot_check": "", ":boot_required": 0,
-                    ":boot_credential_mode": "s4u",
-                    ":health_check": svc.health_check,
-                    // 阻断开关是服务自身行为，随服务一起复制（与开机启动不同）
-                    ":health_required": if svc.health_required { 1 } else { 0 },
-                    // 崩溃自动重启是服务自身行为，随服务一起复制（与开机启动不同）
-                    ":crash_restart": if svc.crash_restart { 1 } else { 0 },
-                },
-            ).map_err(|e| format!("复制服务配置失败: {}", e))?;
-            // 打开工具绑定随服务一起复制：service_open_tools 以 service_id 为主键，
-            // 用 INSERT...SELECT 直接换主键（原服务没有绑定时插入 0 行，无需先查）
-            tx.execute(
-                "INSERT OR REPLACE INTO service_open_tools (service_id, tool_id)
-                 SELECT ?1, tool_id FROM service_open_tools WHERE service_id=?2",
-                rusqlite::params![svc_id, svc.id],
-            ).map_err(|e| format!("复制服务打开工具绑定失败: {}", e))?;
-        }
-        tx.commit().map_err(|e| format!("提交复制项目事务失败: {}", e))?;
-
-        Ok(Project {
-            id: new_id, name: new_name, path: src.path,
-            pinned: false, sort_index: min_sort - 1,
-        })
-    })
+    // SQL / 复制事务在 database::projects（仓储层）
+    crate::database::projects::duplicate_project(db, id)
 }
 
 /// 切换项目**收藏**状态（界面上叫「收藏」；字段名仍是 `pinned`，不动库结构）。
@@ -296,15 +144,7 @@ fn write_project_duplicate(db: &crate::database::Database, id: &str) -> Result<P
 #[tauri::command]
 pub fn toggle_pin_project(state: State<AppState>, id: String) -> Result<bool, String> {
     if id.trim().is_empty() { return Err("项目ID不能为空".into()); }
-    state.db.with_conn(|conn| {
-        let current: bool = conn.query_row(
-            "SELECT pinned FROM projects WHERE id=?1", [&id], |r| r.get::<_,i32>(0)
-        ).map_err(project_lookup_error)? != 0;
-        let new_val = if current { 0 } else { 1 };
-        conn.execute("UPDATE projects SET pinned=?1 WHERE id=?2", rusqlite::params![new_val, id])
-            .map_err(|e| format!("更新项目收藏状态失败: {}", e))?;
-        Ok(!current)
-    })
+    crate::database::projects::toggle_pin(&state.db, &id)
 }
 
 /* ---- Tests ---- */

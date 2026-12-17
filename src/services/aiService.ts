@@ -156,6 +156,34 @@ interface PanelWebviewBounds {
   resumeSession: boolean;
 }
 
+/** 规则版本概要（「本轮注入」查看入口用；只读） */
+export interface AiRulePreview {
+  content_chars: number;
+  updated_at: string;
+  last_synced_at: string;
+  /** 空串 = 最近一次同步成功；否则是失败原因 */
+  last_sync_error: string;
+  /** 最新一条规则历史快照的 id（当前版本）；无历史为 null */
+  version_id: number | null;
+  version_created_at: string;
+}
+
+/** 「本轮注入」查看入口：与 /ai/knowledge 同源的注入全文 + 规则版本 */
+export interface AiInjectionPreview {
+  project_id: string;
+  project_name: string;
+  /** 运行现场摘要（现场重建） */
+  scene: string;
+  /** 上一轮改动后的自检结果（无会话/无自检时为空串） */
+  self_check: string;
+  /** 项目知识目录（context_digest） */
+  knowledge: string;
+  /** 三块拼好的全文（= dsh 每轮拿到的文本） */
+  text: string;
+  total_chars: number;
+  rules: AiRulePreview;
+}
+
 export const aiService = {
   status: () => invoke<AiStatus>('ai_status'),
   /**
@@ -166,6 +194,9 @@ export const aiService = {
   start: (cwd: string | null, name: string | null = null) =>
     invoke<AiStatus>('ai_start', { cwd, name }),
   stop: () => invoke<void>('ai_stop'),
+  /** 「本轮注入」查看：当前项目下一轮注入给 AI 的全文 + 规则版本概要 */
+  getInjectionPreview: (projectId: string) =>
+    invoke<AiInjectionPreview>('get_ai_injection_preview', { projectId }),
   /** 查询 dsh 当前版本与 npm 最新版（联网） */
   checkUpdate: () => invoke<DshVersionInfo>('ai_check_update'),
   /** 升级/安装 dsh 到最新版；返回升级后的当前版本号（可能为空串） */
@@ -250,6 +281,11 @@ export interface AiError {
   summary: string;
   /** 原始输出（npm / node / curl 的原话），可折叠、可复制 */
   raw: string;
+  /**
+   * 后端结构化错误的 code（AppError，如 ai_cancelled = 启动被 stop/新请求取代）；
+   * 旧式字符串错误 / RuntimeFailure 载荷则为 null。
+   */
+  code: string | null;
 }
 
 /** 把后端错误翻成结构。两种形态：字符串（`<码>::<人话>`）与对象（安装失败的 `RuntimeFailure`）。 */
@@ -262,7 +298,16 @@ export function toAiError(e: unknown): AiError {
       step: f.step ?? null,
       summary: f.summary ?? '安装失败',
       raw: f.raw ?? '',
+      code: null,
     };
+  }
+  // ② 结构化后端错误（AppError: {code, message}）——ai_start 的 ai_cancelled 等。
+  //    分支用 code（不再靠中文文案），summary 给 message 供错误卡展示。
+  if (e != null && typeof e === 'object' && 'code' in e) {
+    const ae = e as { code?: unknown; message?: unknown };
+    if (typeof ae.code === 'string' && typeof ae.message === 'string') {
+      return { kind: 'other', step: null, summary: ae.message, raw: '', code: ae.code };
+    }
   }
   const s = typeof e === 'string' ? e : String(e);
   const i = s.indexOf('::');
@@ -270,12 +315,12 @@ export function toAiError(e: unknown): AiError {
   const rest = i > 0 ? s.slice(i + 2) : s;
 
   if (code === ERR_RUNTIME_MISSING) {
-    return { kind: 'runtime_missing', step: null, summary: rest, raw: '' };
+    return { kind: 'runtime_missing', step: null, summary: rest, raw: '', code: null };
   }
   if (code === ERR_RUNTIME_BROKEN) {
-    return { kind: 'runtime_broken', ...splitStep(rest) };
+    return { kind: 'runtime_broken', ...splitStep(rest), code: null };
   }
-  return { kind: 'other', step: null, summary: s, raw: '' };
+  return { kind: 'other', step: null, summary: s, raw: '', code: null };
 }
 
 /** 拆 `【步骤】摘要\n\n原话`（形状由 `RuntimeFailure::to_message` 决定） */

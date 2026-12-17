@@ -3,6 +3,7 @@ import { renderAsync } from 'docx-preview';
 import { readFileBase64 } from '../../services/editor';
 import { base64ToBytes } from '../../utils/base64';
 import { toMessage } from '../../utils/message';
+import { createTrailingDebounce } from '../../utils/resizeDebounce';
 
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 4;
@@ -34,14 +35,19 @@ export function DocxViewer({ path, name }: { path: string; name: string }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   // 容器宽度 → 「适应宽度」比例（与 PdfViewer 的 ResizeObserver 同一做法）
+  // 审计：RO 每帧回调会让 useLayoutEffect 对整篇 section 写 zoom → 整篇重排。改尾沿防抖。
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const update = () => setContainerWidth(el.clientWidth);
     update();
-    const ro = new ResizeObserver(update);
+    const debounced = createTrailingDebounce(update, 150);
+    const ro = new ResizeObserver(() => debounced.run());
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      debounced.cancel();
+    };
   }, []);
 
   /**

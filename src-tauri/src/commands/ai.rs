@@ -116,8 +116,8 @@ pub async fn ai_status(app: AppHandle) -> Result<AiStatus, String> {
 /// 启动（或按需重启）dsh web 会话。cwd：会话工作目录；name：项目显示名
 /// （注册 dsh workspace 标题用，使 GUI 工作区名与 Nexus 项目列表一致）
 #[tauri::command]
-pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>) -> Result<AiStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>) -> Result<AiStatus, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<AiStatus, crate::error::AppError> {
         let state = app.state::<AppState>();
         let cwd_norm: Option<String> = cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let name_norm: Option<String> = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -125,7 +125,7 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
         // 目录不存在时提前失败：否则 dsh 在无效工作目录里启动，报错信息指向不明
         if let Some(dir) = cwd_norm.as_deref() {
             if !std::path::Path::new(dir).is_dir() {
-                return Err(format!("项目目录不存在: {}", dir));
+                return Err(format!("项目目录不存在: {}", dir).into());
             }
             // 会话工作目录 = dsh agent 的工作目录（它有文件与命令工具），必须限定在已登记
             // 项目目录内：否则一次 invoke('ai_start',{cwd:'C:\\'}) 就能在任意目录起一个
@@ -155,11 +155,11 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
         let Some(runtime) = crate::core::runtime::resolve() else {
             // 只给一句话的摘要："要下载什么、为什么、之后会怎样"由界面的错误卡负责展开
             // （它在自己的位置上画按钮与说明，后端重复一遍只会让卡片里同一句话说三遍）
-            return Err(format!("{}::还没准备过，点下面的按钮下载一次即可。", ERR_RUNTIME_MISSING));
+            return Err(format!("{}::还没准备过，点下面的按钮下载一次即可。", ERR_RUNTIME_MISSING).into());
         };
         if let Err(e) = runtime.probe(job.as_deref()) {
             log::error!("[ai] 运行时实测不通过: {}", e);
-            return Err(format!("{}::{}", ERR_RUNTIME_BROKEN, e));
+            return Err(format!("{}::{}", ERR_RUNTIME_BROKEN, e).into());
         }
 
         // 幂等：运行中且目录一致且进程存活 → 复用；进程已死则重启（崩溃自愈）
@@ -171,7 +171,7 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
                         // 等待锁/探测期间可能已被 stop 或更新的 start 取代：不要返回一个
                         // 马上就要被杀掉的会话状态。
                         if state.ai_epoch.load(Ordering::SeqCst) != gen {
-                            return Err("已取消：会话被更新的请求取代".into());
+                            return Err(crate::error::AppError::new("ai_cancelled", "已取消：会话被更新的请求取代"));
                         }
                         return Ok(AiStatus {
                             running: true,
@@ -187,6 +187,10 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             }
             h.take()
         };
+        // 旧会话已取走：它的「上一轮自检」不再属于当前会话，清掉（新会话 start_session 会重挂）
+        if let Ok(mut injection) = state.ai_injection.lock() {
+            *injection = None;
+        }
         // 本次是不是"同一个项目、上一个进程已死"的重启。
         //
         // **只有这一种情况允许跳过"会话文件已经够新鲜"的重写**：上一次 bump 的就是这个
@@ -245,7 +249,7 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             Err(e) => {
                 log::error!("[ai] 启动 dsh web 失败: {}", e);
                 // mcp_handle 随本次 return drop：服务与 patch 文件一起回收
-                return Err(e);
+                return Err(e.into());
             }
         };
         // 服务与 dsh 同生命周期（见 AiSession::mcp 的说明）
@@ -275,7 +279,7 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
         if let Some(mut abandoned) = pending {
             log::warn!("[ai] 启动被更新的请求取代，终止本次 dsh (pid={})", abandoned.pid);
             abandoned.stop();
-            return Err("已取消：会话被更新的请求取代".into());
+            return Err(crate::error::AppError::new("ai_cancelled", "已取消：会话被更新的请求取代"));
         }
 
         let status = snapshot(&state);
@@ -301,6 +305,10 @@ fn stop_current_session(app: &AppHandle) -> Result<(), String> {
     if let Ok(mut slot) = state.mcp_error.lock() {
         *slot = None;
     }
+    // 会话结束：上一轮自检不再属于「当前会话」，清掉槽位（避免查看入口展示过期内容）
+    if let Ok(mut injection) = state.ai_injection.lock() {
+        *injection = None;
+    }
     Ok(())
 }
 
@@ -310,6 +318,21 @@ pub async fn ai_stop(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || stop_current_session(&app))
         .await
         .map_err(|e| format!("停止 AI 会话任务失败: {}", e))?
+}
+
+/// 「本轮注入」查看入口：返回当前项目下一轮会注入给 AI 的全文 + 规则版本概要。
+///
+/// 与 `/ai/knowledge` 同源（同一个 `compose_injected_context`）：现场摘要 + 上一轮自检 +
+/// 知识目录。用于排查「AI 怎么没看到 / 理解错」。
+#[tauri::command]
+pub async fn get_ai_injection_preview(
+    app: AppHandle,
+    project_id: String,
+) -> Result<crate::mcp::AiInjectionPreview, String> {
+    if project_id.trim().is_empty() {
+        return Err("项目ID不能为空".into());
+    }
+    crate::mcp::build_injection_preview(&app, project_id.trim()).await
 }
 
 /// dsh 版本信息（面板「检查更新」）
@@ -765,15 +788,30 @@ pub async fn ai_runtime_import(
 /// 其余 http(s) 由 `open_external_link` 交给系统浏览器（导航与新窗口两处 handler
 /// 共用本判据）。`url` crate 的 `host_str()` 对 IPv6 返回带方括号的 `[::1]`，
 /// 不带方括号的写法一并接受（防御未来改库行为）。
-fn panel_own_url(url: &tauri::Url) -> bool {
+///
+/// 2026-12-16 审计 S-11：旧实现放行**任意环回端口**——面板可被导航到本机任意服务页面，
+/// 做 UI 伪装或对无鉴权本机服务发起 GET 操作。现在要求与面板自己的 dsh 端口同源
+/// （`expected_port` = 创建面板时 URL 的端口；about:blank 始终放行）。
+fn panel_own_url(url: &tauri::Url, expected_port: Option<u16>) -> bool {
     if url.scheme() == "about" {
         return true;
     }
-    matches!(url.scheme(), "http" | "https")
+    let loopback = matches!(url.scheme(), "http" | "https")
         && matches!(
             url.host_str(),
             Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
-        )
+        );
+    loopback && expected_port.is_none_or(|p| url.port_or_known_default() == Some(p))
+}
+
+/// 当前 AI 面板（dsh 会话）允许的端口：由 `create_ai_panel_webview` 在创建时写入。
+/// 0 = 尚未创建过面板（此时应按 any 环回放行或拒绝由调用方决定）。
+static AI_PANEL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// 给通用导航守卫（`lib.rs` NavigationGuard）用：AI 面板只允许自己的 dsh 端口。
+pub(crate) fn panel_navigation_allowed(url: &tauri::Url) -> bool {
+    let p = AI_PANEL_PORT.load(Ordering::Relaxed);
+    panel_own_url(url, (p != 0).then_some(p))
 }
 
 /// 把外站链接交给系统默认浏览器。
@@ -839,6 +877,9 @@ pub async fn create_ai_panel_webview(
     if !host_ok || !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("AI 面板 URL 不允许: {}", url_hint(&url)));
     }
+    // 记录本次 dsh 会话的端口：面板导航只允许停留在同端口（见 panel_own_url 的审计说明）
+    let panel_port = parsed.port_or_known_default().unwrap_or(0);
+    AI_PANEL_PORT.store(panel_port, Ordering::Relaxed);
     let url = tauri::WebviewUrl::External(parsed);
     // 几何值来自前端 invoke 参数：非有限值（NaN/±inf）与负坐标会让 WebView 创建失败
     // 或落在屏幕外；尺寸下限 1px（0 尺寸同样创建失败）
@@ -886,7 +927,7 @@ pub async fn create_ai_panel_webview(
         // 外站 http(s) 例外处理：交给系统浏览器、面板留在原地（dsh 的链接点击已被注入
         // 脚本先一步接管，这里兜住重定向/脚本导航这类不经过点击的路径）。
         .on_navigation(move |url| {
-            if panel_own_url(url) {
+            if panel_own_url(url, Some(panel_port)) {
                 return true;
             }
             if matches!(url.scheme(), "http" | "https") {
@@ -945,6 +986,9 @@ pub async fn ai_panel_focus(app: AppHandle, window_label: String, label: String)
         let webview = app.get_webview(&label).ok_or_else(|| format!("AI 面板 WebView 不存在: {}", label))?;
         let w2 = window.clone();
         let wv2 = webview.clone();
+        // 审计：旧实现只把「调度成功」当 Ok，真正 SetFocus 失败只落一条 warn —— 调用方
+        // 分不清"已恢复焦点"和"没恢复"。用一次性通道把主线程结果传回来。
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         // run_on_main_thread：EnumChildWindows/SetFocus 的窗口属于 UI 线程，
         // SetFocus 要求调用线程与目标窗口同线程（或附加输入队列）——必须在主线程执行
         window
@@ -954,8 +998,16 @@ pub async fn ai_panel_focus(app: AppHandle, window_label: String, label: String)
                     Ok(()) => log::info!("[ai] 系统焦点已交给 dsh 面板"),
                     Err(e) => log::warn!("[ai] 恢复 dsh 系统焦点失败: {}", e),
                 }
+                let _ = tx.try_send(res);
             })
-            .map_err(|e| format!("主线程调度失败: {}", e))
+            .map_err(|e| format!("主线程调度失败: {}", e))?;
+        // 本命令是 async：阻塞等待放到 blocking 线程，别占 tokio worker
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "等待系统焦点恢复结果超时".to_string())?
+        })
+        .await
+        .map_err(|e| format!("等待焦点恢复任务失败: {}", e))?
     }
     #[cfg(not(windows))]
     {
@@ -1165,17 +1217,23 @@ mod tests {
     #[test]
     fn test_panel_navigation_policy() {
         let url = |s: &str| s.parse::<tauri::Url>().expect("URL 解析");
-        assert!(panel_own_url(&url("about:blank")));
-        assert!(panel_own_url(&url("http://localhost:39662/?token=x")));
-        assert!(panel_own_url(&url("http://127.0.0.1:3000/")));
+        assert!(panel_own_url(&url("about:blank"), Some(39662)));
+        assert!(panel_own_url(&url("http://localhost:39662/?token=x"), Some(39662)));
+        assert!(panel_own_url(&url("http://127.0.0.1:3000/"), Some(3000)));
         assert!(
-            panel_own_url(&url("http://[::1]:1420/")),
+            panel_own_url(&url("http://[::1]:1420/"), Some(1420)),
             "IPv6 环回同样放行（host_str 带方括号）"
         );
-        assert!(!panel_own_url(&url("https://github.com/")));
-        assert!(!panel_own_url(&url("http://localhost.evil.com/")));
-        assert!(!panel_own_url(&url("file:///C:/Windows/")));
-        assert!(!panel_own_url(&url("https://127.0.0.1.evil.com/")));
+        assert!(!panel_own_url(&url("https://github.com/"), Some(39662)));
+        assert!(!panel_own_url(&url("http://localhost.evil.com/"), Some(39662)));
+        assert!(!panel_own_url(&url("file:///C:/Windows/"), Some(39662)));
+        assert!(!panel_own_url(&url("https://127.0.0.1.evil.com/"), Some(39662)));
+        // 审计 S-11：环回**其它端口**不再是"自己"（面板可被导航到本机其它服务做 UI 伪装）
+        assert!(!panel_own_url(&url("http://localhost:39663/"), Some(39662)));
+        assert!(!panel_own_url(&url("http://127.0.0.1:1420/"), Some(39662)));
+        assert!(!panel_own_url(&url("http://[::1]:1420/"), Some(39662)));
+        // 未传期望端口（通用兜底）：维持旧的环回放行
+        assert!(panel_own_url(&url("http://127.0.0.1:3000/"), None));
     }
 
     #[test]

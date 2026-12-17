@@ -1,12 +1,13 @@
 //! AI 规则的数据库读写 + 同步（命令层）。
 //!
-//! 数据库是唯一事实源；`core::ai_rules` 负责管理块的纯文本合并与落盘。
+//! 数据库是唯一事实源；SQL 在 `database::ai_rules`（仓储层）。
+//! `core::ai_rules` 负责管理块的纯文本合并与落盘。
 //! 所有写路径都留历史版本，自动优化/误改都能回滚。
 
-use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::core::ai_rules;
+use crate::database::ai_rules as repo;
 use crate::database::Database;
 
 /// 设置页 / MCP 读取的规则视图（含同步状态，失败必须能被界面看见）。
@@ -41,54 +42,9 @@ pub struct AiRulesHistoryDetail {
     pub content: String,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct AiRulesRow {
-    pub content: String,
-    pub auto_optimize: bool,
-    pub updated_at: String,
-    pub last_synced_at: String,
-    pub last_sync_error: String,
-}
-
-fn read_row_conn(conn: &rusqlite::Connection) -> Result<Option<AiRulesRow>, String> {
-    conn.query_row(
-        "SELECT content, auto_optimize, updated_at, last_synced_at, last_sync_error \
-         FROM ai_rules WHERE id=1",
-        [],
-        |r| {
-            Ok(AiRulesRow {
-                content: r.get(0)?,
-                auto_optimize: r.get::<_, i64>(1)? != 0,
-                updated_at: r.get(2)?,
-                last_synced_at: r.get(3)?,
-                last_sync_error: r.get(4)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|e| format!("读取 AI 规则失败: {}", e))
-}
-
 /// 取规则行；缺失时自愈回默认值（初始化已播种，但用户可能手工删过库行）。
-pub(crate) fn ensure_row(db: &Database) -> Result<AiRulesRow, String> {
-    if let Some(row) = db.with_conn(read_row_conn)? {
-        return Ok(row);
-    }
-    db.with_conn_mut(|conn| {
-        if read_row_conn(conn)?.is_none() {
-            conn.execute(
-                "INSERT OR IGNORE INTO ai_rules (id, content, auto_optimize) VALUES (1, ?1, 0)",
-                [ai_rules::DEFAULT_RULES],
-            )
-            .map_err(|e| format!("初始化 AI 规则失败: {}", e))?;
-            conn.execute(
-                "INSERT INTO ai_rules_history (content, reason, source) VALUES (?1, '首次播种（内置默认规则）', 'default')",
-                [ai_rules::DEFAULT_RULES],
-            )
-            .map_err(|e| format!("记录 AI 规则历史失败: {}", e))?;
-        }
-        read_row_conn(conn)?.ok_or_else(|| "AI 规则初始化失败".to_string())
-    })
+pub(crate) fn ensure_row(db: &Database) -> Result<repo::AiRulesRow, String> {
+    repo::ensure_row(db, ai_rules::DEFAULT_RULES)
 }
 
 pub(crate) fn view(db: &Database) -> Result<AiRulesView, String> {
@@ -113,43 +69,12 @@ pub(crate) fn save_content_db(
 ) -> Result<bool, String> {
     ai_rules::validate_rules(content)?;
     ensure_row(db)?;
-    db.with_conn_mut(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("开启规则事务失败: {}", e))?;
-        let current: String = tx
-            .query_row("SELECT content FROM ai_rules WHERE id=1", [], |r| r.get(0))
-            .map_err(|e| format!("读取 AI 规则失败: {}", e))?;
-        if current == content {
-            return Ok(false);
-        }
-        tx.execute(
-            "UPDATE ai_rules SET content=?1, updated_at=datetime('now') WHERE id=1",
-            [content],
-        )
-        .map_err(|e| format!("保存 AI 规则失败: {}", e))?;
-        tx.execute(
-            "INSERT INTO ai_rules_history (content, reason, source) VALUES (?1, ?2, ?3)",
-            rusqlite::params![content, reason, source],
-        )
-        .map_err(|e| format!("记录 AI 规则历史失败: {}", e))?;
-        // 正文与历史版本必须原子落库：否则历史里缺了这一版，回滚就少一个锚点
-        tx.commit()
-            .map_err(|e| format!("提交规则事务失败: {}", e))?;
-        Ok(true)
-    })
+    repo::save_content(db, content, reason, source)
 }
 
 pub(crate) fn set_auto_optimize_db(db: &Database, enabled: bool) -> Result<(), String> {
     ensure_row(db)?;
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE ai_rules SET auto_optimize=?1 WHERE id=1",
-            [if enabled { 1 } else { 0 }],
-        )
-        .map(|_| ())
-        .map_err(|e| format!("保存自动优化开关失败: {}", e))
-    })
+    repo::set_auto_optimize(db, enabled)
 }
 
 pub(crate) fn auto_optimize_enabled(db: &Database) -> Result<bool, String> {
@@ -167,62 +92,34 @@ fn preview(content: &str) -> String {
 
 pub(crate) fn history_db(db: &Database, limit: i64) -> Result<Vec<AiRulesHistoryItem>, String> {
     let limit = limit.clamp(1, 200);
-    db.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, reason, source, created_at, content FROM ai_rules_history \
-                 ORDER BY id DESC LIMIT ?1",
-            )
-            .map_err(|e| format!("查询规则历史失败: {}", e))?;
-        let rows = stmt
-            .query_map([limit], |r| {
-                let content: String = r.get(4)?;
-                Ok(AiRulesHistoryItem {
-                    id: r.get(0)?,
-                    reason: r.get(1)?,
-                    source: r.get(2)?,
-                    created_at: r.get(3)?,
-                    preview: preview(&content),
-                })
-            })
-            .map_err(|e| format!("读取规则历史失败: {}", e))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("解析规则历史失败: {}", e))
-    })
+    let rows = repo::history(db, limit)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| AiRulesHistoryItem {
+            id: r.id,
+            reason: r.reason,
+            source: r.source,
+            created_at: r.created_at,
+            preview: preview(&r.content),
+        })
+        .collect())
 }
 
 pub(crate) fn history_item_db(db: &Database, id: i64) -> Result<AiRulesHistoryDetail, String> {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT id, reason, source, created_at, content FROM ai_rules_history WHERE id=?1",
-            [id],
-            |r| {
-                Ok(AiRulesHistoryDetail {
-                    id: r.get(0)?,
-                    reason: r.get(1)?,
-                    source: r.get(2)?,
-                    created_at: r.get(3)?,
-                    content: r.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| format!("读取历史版本失败: {}", e))
-    })?
-    .ok_or_else(|| format!("历史版本不存在: #{}", id))
+    let Some(row) = repo::history_item(db, id)? else {
+        return Err(format!("历史版本不存在: #{}", id));
+    };
+    Ok(AiRulesHistoryDetail {
+        id: row.id,
+        reason: row.reason,
+        source: row.source,
+        created_at: row.created_at,
+        content: row.content,
+    })
 }
 
 pub(crate) fn restore_db(db: &Database, id: i64) -> Result<bool, String> {
-    let content: String = db
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT content FROM ai_rules_history WHERE id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("读取历史版本失败: {}", e))
-        })?
+    let content = repo::history_content(db, id)?
         .ok_or_else(|| format!("历史版本不存在: #{}", id))?;
     save_content_db(db, &content, &format!("回滚到历史版本 #{}", id), "restore")
 }
@@ -236,25 +133,10 @@ pub(crate) fn sync_now(db: &Database) -> Result<ai_rules::SyncOutcome, String> {
     match &result {
         Ok(_) => {
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let _ = db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE ai_rules SET last_synced_at=?1, last_sync_error='' WHERE id=1",
-                    [now],
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            });
+            let _ = repo::set_last_synced(db, &now);
         }
         Err(e) => {
-            let reason = e.clone();
-            let _ = db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE ai_rules SET last_sync_error=?1 WHERE id=1",
-                    [reason],
-                )
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-            });
+            let _ = repo::set_last_sync_error(db, e);
         }
     }
     result

@@ -22,8 +22,11 @@ pub fn system_curl() -> PathBuf {
 
 /// curl 调用的公共部分：拼参数、起进程、把非零退出码翻成带地址的错误。
 /// `dest` 为 `None` = 不指定 `-o`，curl 把正文写到 stdout。
-fn curl_command(url: &str, dest: Option<&Path>, max_time: u32) -> Result<Command, String> {
-    let curl = system_curl();
+///
+/// `curl` 路径由调用方给：生产传 `system_curl()`（Windows 自带 curl.exe）；测试注入
+/// 假 curl 走同一段参数拼装/错误归类（审计：download.rs 此前 0 测试——成功/非零退出/
+/// 错误文案/进度回调都只能等真联网才走到）。
+fn curl_command_with(curl: &Path, url: &str, dest: Option<&Path>, max_time: u32) -> Result<Command, String> {
     if !curl.is_file() {
         return Err(format!(
             "找不到 {}（Windows 自带的下载组件）——请手动下载：{}",
@@ -35,7 +38,7 @@ fn curl_command(url: &str, dest: Option<&Path>, max_time: u32) -> Result<Command
         std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {} 失败: {}", dir.display(), e))?;
     }
 
-    let mut cmd = Command::new(&curl);
+    let mut cmd = Command::new(curl);
     // 显式设置收口（spawn_guard 的 GUARD-1）：这里是绝对路径调用，本来就不搜当前目录，
     // 写上是为了让"新增的进程调用"在守卫里是一次明确决定，而不是漏写
     cmd.env("NoDefaultCurrentDirectoryInExePath", "1").args([
@@ -68,7 +71,16 @@ pub fn run_curl_raw(
     dest: Option<&Path>,
     max_time: u32,
 ) -> Result<Output, String> {
-    let out = curl_command(url, dest, max_time)?
+    run_curl_raw_with(&system_curl(), url, dest, max_time)
+}
+
+fn run_curl_raw_with(
+    curl: &Path,
+    url: &str,
+    dest: Option<&Path>,
+    max_time: u32,
+) -> Result<Output, String> {
+    let out = curl_command_with(curl, url, dest, max_time)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -117,7 +129,17 @@ pub fn download_with_progress(
     max_time: u32,
     on_progress: &dyn Fn(u64),
 ) -> Result<(), String> {
-    let mut child = curl_command(url, Some(dest), max_time)?
+    download_with_progress_with(&system_curl(), url, dest, max_time, on_progress)
+}
+
+fn download_with_progress_with(
+    curl: &Path,
+    url: &str,
+    dest: &Path,
+    max_time: u32,
+    on_progress: &dyn Fn(u64),
+) -> Result<(), String> {
+    let mut child = curl_command_with(curl, url, Some(dest), max_time)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // stderr 必须收走：curl 出错时把原因写在这里，而它正是我们要回给界面的"原话"
@@ -159,4 +181,127 @@ pub fn download_with_progress(
     // 收尾再报一次：最后一次轮询可能停在"还差最后几 MB"的那一刻
     on_progress(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    /// 临时目录里的假 curl（.cmd）：URL 以 `fail` 结尾 → 退出码 22 + stderr；
+    /// `sleep` → 停留几秒；其它 → 把 "hello-from-fake" 写到 `-o` 或 stdout，并记录 argv。
+    /// 审计：download.rs 原先 0 测试；成功/非零退出/错误文案/进度回调/参数拼装从没被跑过。
+    #[cfg(windows)]
+    fn fake_curl() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-fake-curl-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-curl.cmd");
+        let body = r#"@echo off
+setlocal enabledelayedexpansion
+rem shift also moves %0: save script dir first (otherwise %~dp0 becomes last arg path)
+set "HERE=%~dp0"
+set "OUT="
+set "LAST="
+:loop
+if "%~1"=="" goto done
+if not "%~1"=="-o" goto noto
+shift
+set "OUT=%~1"
+:noto
+set "LAST=%~1"
+shift
+goto loop
+:done
+echo %* > "%HERE%argv.txt"
+if "%LAST:~-4%"=="fail" goto fail
+if "%LAST%"=="sleep" goto sleep
+if defined OUT (
+  echo hello-from-fake> "!OUT!"
+) else (
+  echo hello-from-fake
+)
+exit /b 0
+:fail
+echo curl: (22) The requested URL returned error: 404 1>&2
+exit /b 22
+:sleep
+ping -n 4 127.0.0.1 >nul
+exit /b 0
+"#;
+        std::fs::write(&script, body).unwrap();
+        (dir, script)
+    }
+
+    #[test]
+    fn test_missing_curl_reports_path() {
+        let p = std::env::temp_dir().join("nexus-no-such-curl-xyz.exe");
+        let err = curl_command_with(&p, "http://example.test", None, 1).unwrap_err();
+        assert!(err.contains("找不到"), "缺 curl 时要说清楚路径: {err}");
+        assert!(err.contains("http://example.test"), "错误里要带下载地址: {err}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_curl_command_builds_expected_args_and_returns_stdout() {
+        let (dir, script) = fake_curl();
+        let out = run_curl_raw_with(&script, "http://example.test/ok", None, 42).expect("假 curl 应成功");
+        let stdout = crate::core::textenc::decode_to_string(&out.stdout);
+        assert!(stdout.contains("hello-from-fake"), "stdout: {stdout}");
+        let argv = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+        for expect in [
+            "-L", "--fail", "--retry 3", "--retry-delay 2", "--connect-timeout 20",
+            "--max-time 42", "--silent", "--show-error", "http://example.test/ok",
+        ] {
+            assert!(argv.contains(expect), "argv 里缺 {expect}: {argv}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_run_curl_raw_reports_exit_code_stderr_and_url() {
+        let (dir, script) = fake_curl();
+        let err = run_curl_raw_with(&script, "http://example.test/fail", None, 5).unwrap_err();
+        assert!(err.contains("curl 退出码 Some(22)"), "{err}");
+        assert!(err.contains("404"), "stderr 原文应带回来: {err}");
+        assert!(err.contains("http://example.test/fail"), "错误里要写清地址: {err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_download_with_progress_writes_file_and_reports_progress() {
+        let (dir, script) = fake_curl();
+        let dest = dir.join("nested").join("out.bin");
+        let seen = std::sync::Mutex::new(Vec::new());
+        download_with_progress_with(&script, "http://example.test/ok", &dest, 10, &|n| {
+            seen.lock().unwrap().push(n)
+        })
+        .expect("假 curl 应成功");
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("hello-from-fake"), "文件应有内容: {text}");
+        assert!(
+            seen.lock().unwrap().iter().any(|&n| n > 0),
+            "进度回调应至少报过一次正字节数: {:?}",
+            *seen.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_download_with_progress_reports_failure() {
+        let (dir, script) = fake_curl();
+        let dest = dir.join("out.bin");
+        let err = download_with_progress_with(&script, "http://example.test/fail", &dest, 10, &|_| {})
+            .unwrap_err();
+        assert!(err.contains("curl 退出码 Some(22)"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

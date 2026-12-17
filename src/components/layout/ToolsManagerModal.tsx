@@ -1,11 +1,10 @@
-import { useEffect, useId, useState } from 'react';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Modal } from '../ui/Modal';
 import { openToolsApi, type OpenTool } from '../../services/service';
 import { useToolStore } from '../../stores/toolStore';
 import { showNotification } from '../ui/Toast';
 import { reportError } from '../../utils/error';
-import { pickDirectory } from '../../services/system';
+import { pickDirectory, pickOpenFile } from '../../services/system';
 import {
   MODAL_DRAFT_KEYS, readModalDraft, useModalDraftStore, type ToolFormDraft,
 } from '../../stores/modalDraftStore';
@@ -38,7 +37,11 @@ export function ToolsManagerModal({ open, onClose }: Props) {
   const [deleting, setDeleting] = useState<OpenTool | null>(null);
   /** 它的引用清单（null = 还没查到/查不到） */
   const [deleteUsage, setDeleteUsage] = useState<{ services: string[]; templates: string[] } | null>(null);
+  /** 引用清单正在查询（null 有两种含义，不能用它表示加载中——会把"查不到"的警告提前显示出来） */
+  const [deleteUsageLoading, setDeleteUsageLoading] = useState(false);
   const [deletingBusy, setDeletingBusy] = useState(false);
+  /** 引用查询代数：切到另一个工具 / 关闭确认框后，晚到的旧清单必须丢弃 */
+  const deleteReqRef = useRef(0);
   /** 表单字段 id 前缀（UX-11）：label 的 htmlFor 得指向真实存在的 id，用 useId 避免撞车 */
   const uid = useId();
 
@@ -65,8 +68,10 @@ export function ToolsManagerModal({ open, onClose }: Props) {
       setFormArgs('');
     }
     // 关掉再打开不该残留上一次的确认框
+    deleteReqRef.current += 1;
     setDeleting(null);
     setDeleteUsage(null);
+    setDeleteUsageLoading(false);
   }, [open]);
 
   // 表单里有内容就留草稿；清空（保存成功 / 取消编辑）即自动清掉草稿。
@@ -148,12 +153,10 @@ export function ToolsManagerModal({ open, onClose }: Props) {
 
   /** 弹出文件选择器挑选可执行程序（也可手动输入：编辑/Path 命令场景） */
   const handleSelectExecutable = async () => {
-    const selected = await openDialog({
-      multiple: false,
-      title: '选择可执行文件',
-      filters: [{ name: '可执行程序', extensions: ['exe', 'cmd', 'bat', 'com'] }],
-    });
-    if (typeof selected === 'string' && selected.trim()) {
+    // 走后端原生对话框（SEC-17 / 审计 S-10）：标题与过滤器由 Rust 决定，前端不再持有
+    // `dialog:allow-open` 权限——被攻陷的 webview 不能自弹任意标题的原生选择框。
+    const selected = await pickOpenFile({ purpose: 'pickExecutable' });
+    if (selected && selected.trim()) {
       setFormExecutable(selected.replaceAll('\\', '/'));
     }
   };
@@ -166,10 +169,17 @@ export function ToolsManagerModal({ open, onClose }: Props) {
    * 同一应用里文件、项目、服务、模板的删除都有确认框，只有这一处没有。
    */
   const handleDelete = async (t: OpenTool) => {
+    const req = ++deleteReqRef.current;
     setDeleting(t);
+    // 先清掉上一个工具的清单：否则新工具的结果回来前，弹窗里显示的还是上一个工具的引用
+    setDeleteUsage(null);
+    setDeleteUsageLoading(true);
     try {
-      setDeleteUsage(await openToolsApi.usage(t.id));
+      const usage = await openToolsApi.usage(t.id);
+      if (deleteReqRef.current !== req) return;
+      setDeleteUsage(usage);
     } catch (e) {
+      if (deleteReqRef.current !== req) return;
       // 查不到引用不等于不能删：如实告知"影响范围未知"，把选择权留给用户
       reportError('查询工具引用失败', e, {
         variant: 'warning',
@@ -177,7 +187,16 @@ export function ToolsManagerModal({ open, onClose }: Props) {
         description: '确认框仍会打开，但无法列出受影响的服务的清单',
       });
       setDeleteUsage(null);
+    } finally {
+      if (deleteReqRef.current === req) setDeleteUsageLoading(false);
     }
+  };
+
+  const closeDeleteDialog = () => {
+    deleteReqRef.current += 1; // 让在途查询作废
+    setDeleting(null);
+    setDeleteUsage(null);
+    setDeleteUsageLoading(false);
   };
 
   const confirmDelete = async () => {
@@ -188,7 +207,7 @@ export function ToolsManagerModal({ open, onClose }: Props) {
       await openToolsApi.delete(t.id);
       await refreshTools();
       showNotification({ title: `已删除工具「${t.name}」` });
-      setDeleting(null);
+      closeDeleteDialog();
     } catch (e) {
       reportError('删除工具失败', e);
     }
@@ -313,14 +332,16 @@ export function ToolsManagerModal({ open, onClose }: Props) {
 
       {/* 删除确认（UX-4）：先说清"会影响谁"，再让用户点。
           嵌套在工具库弹窗之上——Modal 用 fixed + 更高层级渲染，视觉上叠一层遮罩 */}
-      <Modal open={!!deleting} title="确认删除工具" onClose={() => setDeleting(null)} width="440px">
+      <Modal open={!!deleting} title="确认删除工具" onClose={closeDeleteDialog} width="440px">
         <div className="space-y-3">
           <p className="text-[13px] text-nexus-text">
             确定要删除工具 <span className="text-nexus-error font-medium">「{deleting?.name ?? ''}」</span> 吗？
           </p>
           <div className="text-[12px] text-nexus-muted space-y-1.5">
             <p>工具本身（可执行文件、参数）会永久删除，且**无法撤销**。</p>
-            {deleteUsage === null ? (
+            {deleteUsageLoading ? (
+              <p>正在查询它被哪些服务/模板引用…</p>
+            ) : deleteUsage === null ? (
               <p className="text-nexus-warning">未能查到它被谁引用：可能还有服务正在用它。</p>
             ) : deleteUsage.services.length === 0 && deleteUsage.templates.length === 0 ? (
               <p>当前没有服务或模板在用它。</p>
@@ -348,7 +369,7 @@ export function ToolsManagerModal({ open, onClose }: Props) {
           <div className="flex justify-end gap-2 pt-1">
             <button
               className="px-3 py-1.5 text-[12px] text-nexus-muted hover:text-nexus-text rounded-md hover:bg-nexus-hover/50"
-              onClick={() => setDeleting(null)}
+              onClick={closeDeleteDialog}
             >取消</button>
             <button
               className="px-3 py-1.5 text-[12px] bg-nexus-error text-white rounded-md hover:bg-nexus-error/85 disabled:opacity-40 font-medium"

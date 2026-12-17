@@ -194,16 +194,21 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     unsafe {
         let mut ptr: *mut u16 = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut ptr);
-        if hr < 0 || ptr.is_null() {
-            return None;
+        // MS 文档：无论成功与否，调用方都要 CoTaskMemFree（失败时 ptr 也可能非空）——
+        // 旧实现在失败时直接 return，泄漏了这次分配（审计）。
+        let text = if hr >= 0 && !ptr.is_null() {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+        } else {
+            None
+        };
+        if !ptr.is_null() {
+            CoTaskMemFree(ptr as *const _);
         }
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-        CoTaskMemFree(ptr as *const _);
-        Some(PathBuf::from(text))
+        text.map(PathBuf::from)
     }
 }
 
@@ -466,7 +471,7 @@ fn quote_arg(s: &str) -> String {
 
 /// 提权运行一个**固定**的内部命令（`schtasks.exe` / `cmd.exe` 的复制动作）。
 #[cfg(windows)]
-fn elevated_run(file_path: &str, params: &str) -> Result<(), String> {
+fn elevated_run(file_path: &str, params: &str) -> Result<(), crate::error::AppError> {
     use std::ffi::c_void;
 
     type Handle = isize;
@@ -530,9 +535,9 @@ fn elevated_run(file_path: &str, params: &str) -> Result<(), String> {
         let err = std::io::Error::last_os_error();
         if should_uninit { unsafe { CoUninitialize(); } }
         if err.raw_os_error() == Some(1223) {
-            return Err("已取消管理员授权".into());
+            return Err(crate::error::AppError::new("uac_denied", "已取消管理员授权"));
         }
-        return Err(format!("请求管理员权限失败: {}", err));
+        return Err(format!("请求管理员权限失败: {}", err).into());
     }
     if info.h_process != 0 {
         unsafe {
@@ -545,7 +550,13 @@ fn elevated_run(file_path: &str, params: &str) -> Result<(), String> {
                 return Err("等待提权命令退出失败".into());
             }
             if code != 0 {
-                return Err(format!("提权命令执行失败（退出码 {}）", code));
+                // 退出码 2 = 用户在 UAC 凭据框点了取消（PowerShell 侧约定，不会写错误文件）。
+                // 这是"用户取消"不是失败：给出稳定 code，调用方按 code 分支而不是匹配文案。
+                let code_name = if code == 2 { "elevated_cancelled" } else { "elevated_failed" };
+                return Err(crate::error::AppError::new(
+                    code_name,
+                    format!("提权命令执行失败（退出码 {}）", code),
+                ));
             }
         }
     } else if should_uninit {
@@ -555,7 +566,7 @@ fn elevated_run(file_path: &str, params: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn elevated_run(_file_path: &str, _params: &str) -> Result<(), String> {
+fn elevated_run(_file_path: &str, _params: &str) -> Result<(), crate::error::AppError> {
     Err("开机启动仅 Windows 支持".into())
 }
 
@@ -563,7 +574,7 @@ fn elevated_run(_file_path: &str, _params: &str) -> Result<(), String> {
 fn elevated_schtasks(params: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        elevated_run(&schtasks_path(), params)
+        elevated_run(&schtasks_path(), params).map_err(|e| e.message)
     }
     #[cfg(not(windows))]
     {
@@ -769,10 +780,10 @@ fn run_install_elevated(spec: &InstallScript) -> Result<(), String> {
     let _ = std::fs::remove_file(spec.error_path);
     match result {
         Ok(()) => Ok(()),
-        Err(e) if e.contains("退出码 2") => Err("已取消密码输入，开机启动任务未变更".into()),
+        Err(e) if e.code == "elevated_cancelled" => Err("已取消密码输入，开机启动任务未变更".into()),
         Err(e) => match detail {
             Some(d) => Err(format!("{}；命令输出：{}", e, d)),
-            None => Err(e),
+            None => Err(e.message),
         },
     }
 }
@@ -784,13 +795,8 @@ fn delete_params(name: &str) -> String {
 // ─── 状态 ────────────────────────────────────────────────────
 
 fn boot_service_count(state: &AppState, mode: BootMode) -> usize {
-    state.db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT COUNT(*) FROM services WHERE boot_enabled=1 AND boot_credential_mode=?1",
-            [mode.as_str()],
-            |r| r.get::<_, i64>(0),
-        ).map(|n| n as usize).map_err(|e| format!("统计开机启动服务失败: {}", e))
-    }).unwrap_or(0)
+    // SQL 在 database::boot（仓储层）
+    crate::database::boot::boot_service_count(&state.db, mode.as_str())
 }
 
 /// 把“是否安装 / 是否可达 / 状态文件”归成界面状态名 + 提示。
@@ -1370,13 +1376,7 @@ pub fn service_log_mode(
     if boot::read_legacy_state().map(|s| s.services.contains_key(service_id)).unwrap_or(false) {
         return Some(BootMode::S4u);
     }
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT boot_enabled, boot_credential_mode FROM services WHERE id=?1",
-            [service_id],
-            |r| Ok((r.get::<_, i32>(0)? != 0, r.get::<_, String>(1)?)),
-        ).map_err(|e| e.to_string())
-    }).ok().and_then(|(enabled, mode)| {
+    crate::database::boot::service_boot_config(db, service_id).and_then(|(enabled, mode)| {
         if enabled { BootMode::parse(&mode).ok() } else { None }
     })
 }
@@ -1465,29 +1465,7 @@ pub async fn get_boot_services_status(app: tauri::AppHandle) -> Result<Vec<BootS
         let state = app.state::<AppState>();
         // 判断 state 里的记录对应服务/项目是否还存在：已删除的、且进程已不在的记录
         // 不再展示；进程仍在的保留一条警示项（否则数据库记录没了，界面上没有停止入口）。
-        let (service_project, project_ids): (
-            std::collections::HashMap<String, String>,
-            std::collections::HashSet<String>,
-        ) = state.db.with_conn(|conn| {
-            let mut svc_stmt = conn.prepare("SELECT id, project_id FROM services")
-                .map_err(|e| format!("查询服务存在性失败: {}", e))?;
-            let svc_rows = svc_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| format!("读取服务存在性失败: {}", e))?;
-            let mut service_project = std::collections::HashMap::new();
-            for row in svc_rows {
-                let (id, project_id) = row.map_err(|e| format!("解析服务存在性失败: {}", e))?;
-                service_project.insert(id, project_id);
-            }
-            let mut proj_stmt = conn.prepare("SELECT id FROM projects")
-                .map_err(|e| format!("查询项目存在性失败: {}", e))?;
-            let proj_rows = proj_stmt.query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| format!("读取项目存在性失败: {}", e))?;
-            let mut project_ids = std::collections::HashSet::new();
-            for row in proj_rows {
-                project_ids.insert(row.map_err(|e| format!("解析项目存在性失败: {}", e))?);
-            }
-            Ok((service_project, project_ids))
-        })?;
+        let (service_project, project_ids) = crate::database::boot::existence_maps(&state.db)?;
 
         let mut out: Vec<BootServiceStatus> = Vec::new();
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1531,19 +1509,7 @@ pub async fn get_boot_services_status(app: tauri::AppHandle) -> Result<Vec<BootS
             }
         }
 
-        let configured: Vec<(String, String, String, String)> = state.db.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, project_id, boot_credential_mode \
-                 FROM services WHERE boot_enabled=1"
-            ).map_err(|e| format!("查询开机启动服务失败: {}", e))?;
-            let rows = stmt.query_map([], |r| Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-            ))).map_err(|e| format!("读取开机启动服务失败: {}", e))?;
-            let mut v = Vec::new();
-            for row in rows { v.push(row.map_err(|e| format!("解析开机启动服务失败: {}", e))?); }
-            Ok::<_, String>(v)
-        })?;
+        let configured = crate::database::boot::configured_boot_services(&state.db)?;
 
         let configured_ids: HashSet<String> =
             configured.iter().map(|(id, _, _, _)| id.clone()).collect();
@@ -1748,12 +1714,7 @@ pub fn set_service_boot_enabled(
     if service_id.trim().is_empty() {
         return Err("服务ID不能为空".into());
     }
-    let affected = state.db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE services SET boot_enabled=?1 WHERE id=?2",
-            rusqlite::params![if enabled { 1 } else { 0 }, service_id],
-        ).map_err(|e| format!("更新开机启动开关失败: {}", e))
-    })?;
+    let affected = crate::database::boot::set_service_boot_enabled(&state.db, &service_id, enabled)?;
     if affected == 0 {
         return Err("服务不存在".into());
     }

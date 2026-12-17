@@ -7,12 +7,15 @@
 //!   知识是会话里现场积累的，复制出来的项目重新积累）。
 //! - **不重复可查的配置**：服务命令/端口这些能直接查库或看配置的，不应写进知识；
 //!   知识存的是推导结论与验证方法（见 MCP 工具描述的使用约定）。
-//! - 注入给**目录**：覆盖全部条目的标题（最近若干条再带一句结论），详情由 AI 通过
-//!   `get_project_knowledge` 按需拉取。条数不设上限——标题很便宜，漏掉条目才是真损失。
+//! - 注入给**目录**：覆盖全部条目（项目上限 `MAX_ENTRIES_PER_PROJECT`=100）的标题
+//!   （最近若干条再带一句结论），详情由 AI 通过 `get_project_knowledge` 分页按需拉取。
+//! - 核实时间（`last_verified_at`，迁移 v18）：`updated_at` 只在内容变过时动；超过
+//!   `VERIFY_STALE_DAYS` 天未核实 → 摘要行 `⚠ 待核实`。
 
 use std::io::{Cursor, Read, Write};
 
-use rusqlite::{params, Connection, OptionalExtension};
+#[cfg(test)]
+use rusqlite::Connection;
 
 use crate::database::Database;
 
@@ -37,18 +40,7 @@ pub const DIGEST_TITLE_CHARS: usize = 80;
 /// 允许的类别（固定集合，避免碎片化；AI 写入时选最接近的一个）
 pub const KINDS: [&str; 5] = ["dependency", "startup", "pitfall", "convention", "note"];
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ProjectKnowledge {
-    pub id: String,
-    pub project_id: String,
-    pub kind: String,
-    pub title: String,
-    pub content: String,
-    /// 写入来源：`ai`（会话中由 AI 记录）或 `user`（界面手工编辑）
-    pub source: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
+pub use crate::database::knowledge::ProjectKnowledge;
 
 fn validate_kind(kind: &str) -> Result<String, String> {
     let kind = kind.trim();
@@ -83,75 +75,21 @@ fn validate_content(content: &str) -> Result<String, String> {
     Ok(content.to_string())
 }
 
-fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectKnowledge> {
-    Ok(ProjectKnowledge {
-        id: row.get("id")?,
-        project_id: row.get("project_id")?,
-        kind: row.get("kind")?,
-        title: row.get("title")?,
-        content: row.get("content")?,
-        source: row.get("source")?,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
-    })
-}
-
-const SELECT_COLUMNS: &str =
-    "id, project_id, kind, title, content, source, created_at, updated_at";
-
-/// 列出条目的 SQL 主体（query 过滤标题与内容）。两处分用（list / digest）保持列一致。
-fn query_entries(
-    conn: &Connection,
-    project_id: &str,
-    query: Option<&str>,
-    limit: usize,
-) -> Result<Vec<ProjectKnowledge>, String> {
-    let pattern = query
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(|q| format!("%{q}%"));
-    let mut out = Vec::new();
-    match pattern {
-        Some(pattern) => {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {SELECT_COLUMNS} FROM project_knowledge \
-                     WHERE project_id=?1 AND (title LIKE ?2 OR content LIKE ?2) \
-                     ORDER BY updated_at DESC, title ASC LIMIT ?3"
-                ))
-                .map_err(|e| format!("查询项目知识失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![project_id, pattern, limit as i64], row_to_entry)
-                .map_err(|e| format!("查询项目知识失败: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("读取项目知识失败: {e}"))?);
-            }
-        }
-        None => {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {SELECT_COLUMNS} FROM project_knowledge \
-                     WHERE project_id=?1 ORDER BY updated_at DESC, title ASC LIMIT ?2"
-                ))
-                .map_err(|e| format!("查询项目知识失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![project_id, limit as i64], row_to_entry)
-                .map_err(|e| format!("读取项目知识失败: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("读取项目知识失败: {e}"))?);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// 列出项目知识（按更新时间倒序）；`query` 为标题/内容的包含匹配。
 pub fn list(
     db: &Database,
     project_id: &str,
     query: Option<&str>,
 ) -> Result<Vec<ProjectKnowledge>, String> {
-    db.with_conn(|conn| query_entries(conn, project_id, query, MAX_ENTRIES_PER_PROJECT))
+    crate::database::knowledge::list(db, project_id, query, MAX_ENTRIES_PER_PROJECT)
+}
+
+/// MCP `get_project_knowledge` 的详情分页窗口：越界 offset → 空页，不报错。
+/// 返回（当前页切片, 是否还有下一页）。
+pub fn page(entries: &[ProjectKnowledge], offset: usize, limit: usize) -> (&[ProjectKnowledge], bool) {
+    let start = offset.min(entries.len());
+    let end = start.saturating_add(limit).min(entries.len());
+    (&entries[start..end], end < entries.len())
 }
 
 /// 写入（按 kind + title 去重更新；不存在才插入并检查条目上限）。
@@ -167,7 +105,23 @@ pub fn upsert(
     content: &str,
     source: &str,
 ) -> Result<ProjectKnowledge, String> {
-    write_entry(db, project_id, None, kind, title, content, source)
+    let kind = validate_kind(kind)?;
+    let title = validate_title(title)?;
+    let content = validate_content(content)?;
+    if project_id.trim().is_empty() {
+        return Err("项目ID不能为空".into());
+    }
+    let source = source.trim();
+    let source = if source.is_empty() { "ai" } else { source };
+    crate::database::knowledge::upsert_by_fact(
+        db,
+        project_id,
+        &kind,
+        &title,
+        &content,
+        source,
+        MAX_ENTRIES_PER_PROJECT,
+    )
 }
 
 /// 按 id 更新（界面"编辑"语义）：允许改标题/类别，**不会新增条目**。
@@ -186,18 +140,6 @@ pub fn update(
     if id.trim().is_empty() {
         return Err("知识ID不能为空".into());
     }
-    write_entry(db, project_id, Some(id.trim()), kind, title, content, source)
-}
-
-fn write_entry(
-    db: &Database,
-    project_id: &str,
-    existing_id: Option<&str>,
-    kind: &str,
-    title: &str,
-    content: &str,
-    source: &str,
-) -> Result<ProjectKnowledge, String> {
     let kind = validate_kind(kind)?;
     let title = validate_title(title)?;
     let content = validate_content(content)?;
@@ -206,130 +148,20 @@ fn write_entry(
     }
     let source = source.trim();
     let source = if source.is_empty() { "ai" } else { source };
-
-    db.with_conn_mut(|conn| {
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
-        // 项目必须存在：知识不挂在空气上（也避免产生孤儿数据）
-        let project_exists: bool = tx
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM projects WHERE id=?1",
-                [project_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !project_exists {
-            return Err("所属项目不存在".into());
-        }
-
-        let id = match existing_id {
-            // ── 按 id 更新（界面编辑） ──
-            Some(id) => {
-                let owner: Option<String> = tx
-                    .query_row(
-                        "SELECT project_id FROM project_knowledge WHERE id=?1",
-                        [id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("查询知识条目失败: {e}"))?;
-                match owner {
-                    None => return Err("知识条目不存在（可能已被删除）".into()),
-                    Some(owner) if owner != project_id => {
-                        return Err("知识条目不属于当前项目".into());
-                    }
-                    Some(_) => {}
-                }
-                // 改标题可能撞上同项目同类别下的另一条：拒绝，不覆盖别人
-                let conflict: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM project_knowledge \
-                         WHERE project_id=?1 AND kind=?2 AND title=?3 AND id<>?4",
-                        params![project_id, kind, title, id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("查询同名条目失败: {e}"))?;
-                if conflict.is_some() {
-                    return Err("同类别下已存在同名条目；请换个标题，或直接编辑那一条".into());
-                }
-                tx.execute(
-                    "UPDATE project_knowledge \
-                     SET kind=?1, title=?2, content=?3, source=?4, updated_at=datetime('now') \
-                     WHERE id=?5",
-                    params![kind, title, content, source, id],
-                )
-                .map_err(|e| format!("更新项目知识失败: {e}"))?;
-                id.to_string()
-            }
-            // ── 按事实去重写入（AI） ──
-            None => {
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM project_knowledge WHERE project_id=?1 AND kind=?2 AND title=?3",
-                        params![project_id, kind, title],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("查询已有条目失败: {e}"))?;
-                match existing {
-                    Some(id) => {
-                        tx.execute(
-                            "UPDATE project_knowledge SET content=?1, source=?2, updated_at=datetime('now') WHERE id=?3",
-                            params![content, source, id],
-                        )
-                        .map_err(|e| format!("更新项目知识失败: {e}"))?;
-                        id
-                    }
-                    None => {
-                        let count: i64 = tx
-                            .query_row(
-                                "SELECT COUNT(*) FROM project_knowledge WHERE project_id=?1",
-                                [project_id],
-                                |r| r.get(0),
-                            )
-                            .map_err(|e| format!("统计项目知识失败: {e}"))?;
-                        if count as usize >= MAX_ENTRIES_PER_PROJECT {
-                            return Err(format!(
-                                "项目知识已达上限（{MAX_ENTRIES_PER_PROJECT} 条）：请先合并/删除旧条目，\
-                                 知识库只放少量高价值事实"
-                            ));
-                        }
-                        let id = uuid::Uuid::new_v4().to_string();
-                        tx.execute(
-                            "INSERT INTO project_knowledge (id, project_id, kind, title, content, source) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![id, project_id, kind, title, content, source],
-                        )
-                        .map_err(|e| format!("写入项目知识失败: {e}"))?;
-                        id
-                    }
-                }
-            }
-        };
-
-        let entry = tx
-            .query_row(
-                &format!("SELECT {SELECT_COLUMNS} FROM project_knowledge WHERE id=?1"),
-                [&id],
-                row_to_entry,
-            )
-            .map_err(|e| format!("读取项目知识失败: {e}"))?;
-        tx.commit().map_err(|e| format!("提交事务失败: {e}"))?;
-        Ok(entry)
-    })
+    crate::database::knowledge::update_by_id(
+        db,
+        project_id,
+        id.trim(),
+        &kind,
+        &title,
+        &content,
+        source,
+    )
 }
 
 /// 按 id 查一条知识（MCP 删除前校验归属用）。
 pub fn find(db: &Database, id: &str) -> Result<Option<ProjectKnowledge>, String> {
-    db.with_conn(|conn| {
-        conn.query_row(
-            &format!("SELECT {SELECT_COLUMNS} FROM project_knowledge WHERE id=?1"),
-            [id],
-            row_to_entry,
-        )
-        .optional()
-        .map_err(|e| format!("读取项目知识失败: {e}"))
-    })
+    crate::database::knowledge::find(db, id)
 }
 
 /// 删除一条知识；返回是否真的删除了（id 不存在 = false）。
@@ -337,12 +169,45 @@ pub fn delete(db: &Database, id: &str) -> Result<bool, String> {
     if id.trim().is_empty() {
         return Err("知识ID不能为空".into());
     }
-    db.with_conn_mut(|conn| {
-        let affected = conn
-            .execute("DELETE FROM project_knowledge WHERE id=?1", [id])
-            .map_err(|e| format!("删除项目知识失败: {e}"))?;
-        Ok(affected > 0)
-    })
+    crate::database::knowledge::delete(db, id)
+}
+
+/// 标记一条知识「刚核实」（只刷新 `last_verified_at`，不改内容）——界面按钮与 MCP
+/// `verify_project_knowledge` 用；条目必须属于当前项目。
+pub fn verify(db: &Database, project_id: &str, id: &str) -> Result<ProjectKnowledge, String> {
+    if project_id.trim().is_empty() {
+        return Err("项目ID不能为空".into());
+    }
+    if id.trim().is_empty() {
+        return Err("知识ID不能为空".into());
+    }
+    crate::database::knowledge::verify_by_id(db, project_id, id.trim())
+}
+
+/// 「待核实」阈值（天）：`last_verified_at` 超过这么久没刷新，摘要与界面就提示复核。
+/// 前端 `src/utils/knowledge.ts` 有一份镜像（两边都是 30 天），改一边要同步另一边。
+pub const VERIFY_STALE_DAYS: i64 = 30;
+
+/// `last_verified_at`（UTC `YYYY-MM-DD HH:MM:SS`）是否已超期未核实；空/非法格式按待核实
+/// （宁可不信任）。`now` 作为参数便于测试。
+pub fn is_stale(last_verified_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match chrono::NaiveDateTime::parse_from_str(last_verified_at.trim(), "%Y-%m-%d %H:%M:%S") {
+        Ok(t) => now.signed_duration_since(t.and_utc()).num_days() >= VERIFY_STALE_DAYS,
+        Err(_) => true,
+    }
+}
+
+/// 当前时间下是否待核实（MCP 输出用）。
+pub fn is_stale_now(last_verified_at: &str) -> bool {
+    is_stale(last_verified_at, chrono::Utc::now())
+}
+
+/// `YYYY-MM-DD HH:MM:SS` 合法性校验（导入保留 last_verified_at / updated_at 用）。
+fn normalize_timestamp(s: &str) -> Option<String> {
+    let s = s.trim();
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 // ─── 导出 / 导入（压缩包）───────────────────────────────────
@@ -367,6 +232,9 @@ pub struct ExportedKnowledge {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// 上次核实时间；旧导出包没有该字段 → 导入时按 `updated_at` 回退
+    #[serde(default)]
+    pub last_verified_at: String,
 }
 
 /// 导入结果（回前端展示：新增 / 更新 / 跳过 与失败原因）
@@ -396,6 +264,7 @@ pub fn export_zip(db: &Database, project_id: &str) -> Result<(Vec<u8>, usize), S
             source: e.source.clone(),
             created_at: e.created_at.clone(),
             updated_at: e.updated_at.clone(),
+            last_verified_at: e.last_verified_at.clone(),
         })
         .collect();
     let json = serde_json::to_vec_pretty(&exported)
@@ -463,9 +332,19 @@ pub fn import_zip(
         if file.size() > IMPORT_MAX_BYTES {
             return Err(format!("{IMPORT_JSON_NAME} 过大"));
         }
+        // 声明值不可信：再按「实际解压字节」封顶（与 jarfile 的 read_entry_capped 同口径）。
+        // 旧实现直接 read_to_end，行为依赖 zip crate 对声明不符条目的校验（审计）。
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
+        (&mut file)
+            .take(IMPORT_MAX_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("读取 {IMPORT_JSON_NAME} 失败: {e}"))?;
+        if buf.len() as u64 > IMPORT_MAX_BYTES {
+            return Err(format!(
+                "{IMPORT_JSON_NAME} 过大（实际解压超过 {} MB）",
+                IMPORT_MAX_BYTES / (1024 * 1024)
+            ));
+        }
         json_bytes = Some(buf);
         break;
     }
@@ -489,36 +368,54 @@ pub fn import_zip(
         skipped: 0,
         errors: Vec::new(),
     };
-    for item in items {
-        let kind = item.kind.trim().to_string();
-        let title = item.title.trim().to_string();
-        // 来源只保留 ai / user 两档（其它值按用户导入处理）
-        let source = if item.source.trim() == "ai" { "ai" } else { "user" };
-        let existed = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) > 0 FROM project_knowledge \
-                     WHERE project_id=?1 AND kind=?2 AND title=?3",
-                    params![project_id, kind, title],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(|e| format!("查询已有条目失败: {e}"))
-            })
-            .unwrap_or(false);
-        match upsert(db, project_id, &kind, &title, &item.content, source) {
-            Ok(_) => {
-                if existed {
-                    result.updated += 1;
-                } else {
-                    result.inserted += 1;
-                }
-            }
+    // 先做业务校验（非法条目跳过并记原因，与逐条导入口径一致）
+    let mut valid: Vec<crate::database::knowledge::ImportEntry> = Vec::new();
+    for item in &items {
+        let checked = (|| -> Result<_, String> {
+            let kind = validate_kind(&item.kind)?;
+            let title = validate_title(&item.title)?;
+            let content = validate_content(&item.content)?;
+            // 来源只保留 ai / user 两档（其它值按用户导入处理）
+            let source = if item.source.trim() == "ai" { "ai" } else { "user" };
+            // 导入保留原核实时间（新导出有 last_verified_at；旧包回退 updated_at）；
+            // 都没有/格式不对 → 空串 → 导入时刻作为核实时间。
+            let verified = normalize_timestamp(&item.last_verified_at)
+                .or_else(|| normalize_timestamp(&item.updated_at))
+                .unwrap_or_default();
+            Ok((kind, title, content, source.to_string(), verified))
+        })();
+        match checked {
+            Ok((kind, title, content, source, last_verified_at)) => valid.push(
+                crate::database::knowledge::ImportEntry {
+                    kind,
+                    title,
+                    content,
+                    source,
+                    last_verified_at,
+                },
+            ),
             Err(e) => {
                 result.skipped += 1;
                 if result.errors.len() < 5 {
                     result.errors.push(format!("「{}」: {}", item.title, e));
                 }
             }
+        }
+    }
+    // 整批一个事务（不再逐条 upsert/提交）：要么全部生效，要么全部回滚；
+    // 因条目上限被拒的条目计入 skipped 并带回原因。
+    let outcome = crate::database::knowledge::import_batch(
+        db,
+        project_id,
+        &valid,
+        MAX_ENTRIES_PER_PROJECT,
+    )?;
+    result.inserted = outcome.inserted;
+    result.updated = outcome.updated;
+    result.skipped += outcome.rejected;
+    for e in outcome.errors {
+        if result.errors.len() < 5 {
+            result.errors.push(e);
         }
     }
     Ok(result)
@@ -537,34 +434,37 @@ pub fn context_digest(
     project_id: &str,
     brief_items: usize,
 ) -> Result<String, String> {
-    let entries = db.with_conn(|conn| {
-        query_entries(conn, project_id, None, MAX_ENTRIES_PER_PROJECT)
-    })?;
+    let entries = crate::database::knowledge::list(db, project_id, None, MAX_ENTRIES_PER_PROJECT)?;
     if entries.is_empty() {
         return Ok(String::new());
     }
-    let header = "## 项目知识库（Nexus 自动注入）\n\
-                  以下为本项目历史会话积累的事实目录。相关时用 get_project_knowledge 读取详情；\
-                  若与实际观察冲突，以实际为准。\n";
+    let header = format!(
+        "## 项目知识库（Nexus 自动注入）\n\
+         以下为本项目历史会话积累的事实目录。相关时用 get_project_knowledge 读取详情；\
+         若与实际观察冲突，以实际为准。\n\
+         带「⚠ 待核实」的条目已超过 {VERIFY_STALE_DAYS} 天未核实：先验证再依赖；\
+         确认仍然成立后用 verify_project_knowledge 刷新。\n"
+    );
+    let now = chrono::Utc::now();
 
     // ① 前 N 条带摘要，其余只列标题
     let brief_limit = brief_items.min(entries.len());
     let with_briefs: Vec<String> = entries
         .iter()
         .enumerate()
-        .map(|(i, e)| digest_line(e, i < brief_limit, MAX_TITLE_CHARS))
+        .map(|(i, e)| digest_line(e, i < brief_limit, MAX_TITLE_CHARS, now))
         .collect();
-    if digest_fits(header, &with_briefs) {
-        return Ok(join_digest(header, &with_briefs));
+    if digest_fits(&header, &with_briefs) {
+        return Ok(join_digest(&header, &with_briefs));
     }
 
     // ② 超预算：丢掉全部摘要（摘要是大头），标题截短后重试
     let titles_only: Vec<String> = entries
         .iter()
-        .map(|e| digest_line(e, false, DIGEST_TITLE_CHARS))
+        .map(|e| digest_line(e, false, DIGEST_TITLE_CHARS, now))
         .collect();
-    if digest_fits(header, &titles_only) {
-        return Ok(join_digest(header, &titles_only));
+    if digest_fits(&header, &titles_only) {
+        return Ok(join_digest(&header, &titles_only));
     }
 
     // ③ 仍超：按字符预算逐条放，末尾显式说明剩下多少条（不静默截断）
@@ -613,18 +513,29 @@ fn join_digest(header: &str, lines: &[String]) -> String {
     out
 }
 
-/// 一行目录：`- [kind] 标题：首行摘要（更新于 YYYY-MM-DD）`；`with_brief=false` 时省掉摘要。
+/// 一行目录：`- [kind] 标题：首行摘要（核实于 YYYY-MM-DD）`；`with_brief=false` 时省掉摘要。
+/// 超过 `VERIFY_STALE_DAYS` 天未核实的条目追加 `，⚠ 待核实`。
 ///
 /// 日期只到**天**，所以同一天内的正文修订不会改变目录文本——dsh 按内容比较快照，
-/// 这样更新条目不会凭空多一份注入。
-fn digest_line(entry: &ProjectKnowledge, with_brief: bool, title_max: usize) -> String {
-    let updated = entry.updated_at.get(0..10).unwrap_or(&entry.updated_at);
+/// 这样更新条目不会凭空多一份注入；跨天刷新核实时间才会改该行。
+fn digest_line(
+    entry: &ProjectKnowledge,
+    with_brief: bool,
+    title_max: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let verified = entry.last_verified_at.get(0..10).unwrap_or(&entry.last_verified_at);
+    let suffix = if is_stale(&entry.last_verified_at, now) {
+        format!("核实于 {}，⚠ 待核实", verified)
+    } else {
+        format!("核实于 {}", verified)
+    };
     let mut title: String = entry.title.chars().take(title_max).collect();
     if title.chars().count() < entry.title.chars().count() {
         title.push('…');
     }
     if !with_brief {
-        return format!("- [{}] {}（更新于 {}）", entry.kind, title, updated);
+        return format!("- [{}] {}（{}）", entry.kind, title, suffix);
     }
     let brief: String = entry
         .content
@@ -634,7 +545,7 @@ fn digest_line(entry: &ProjectKnowledge, with_brief: bool, title_max: usize) -> 
         .chars()
         .take(DIGEST_CONTENT_CHARS)
         .collect();
-    format!("- [{}] {}：{}（更新于 {}）", entry.kind, title, brief, updated)
+    format!("- [{}] {}：{}（{}）", entry.kind, title, brief, suffix)
 }
 
 #[cfg(test)]
@@ -661,6 +572,7 @@ mod tests {
                  source TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL DEFAULT (datetime('now')),
                  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 last_verified_at TEXT NOT NULL DEFAULT (datetime('now')),
                  UNIQUE(project_id, kind, title)
              );",
         )
@@ -775,7 +687,8 @@ mod tests {
         for i in 0..40 {
             assert!(text.contains(&format!("条目{i:02}")), "第 {i} 条不在目录里:\n{text}");
         }
-        let brief_lines = text.lines().filter(|l| l.contains('：')).count();
+        // 只数条目行（`- [kind] 标题：摘要…`）：新加的说明行里也有冒号
+        let brief_lines = text.lines().filter(|l| l.starts_with("- [") && l.contains('：')).count();
         assert_eq!(brief_lines, 5, "只有前 5 条带摘要:\n{text}");
         assert!(text.chars().count() < DIGEST_MAX_CHARS);
     }
@@ -913,5 +826,190 @@ mod tests {
         })
         .unwrap();
         assert_eq!(list(&db, "p1", None).unwrap().len(), 0, "项目删除后知识应级联删除");
+    }
+
+    /// 搜索是「字面包含匹配」：`%` `_` `\` 是用户输入，不是通配符
+    /// （旧实现没有 ESCAPE，搜「100%」会匹配所有含 100 的条目）。
+    #[test]
+    fn list_query_escapes_like_wildcards() {
+        let db = test_db();
+        upsert(&db, "p1", "note", "覆盖率 100% 达成", "内容", "ai").unwrap();
+        upsert(&db, "p1", "note", "覆盖率 1000 达成", "内容", "ai").unwrap();
+        upsert(&db, "p1", "note", "命名 a_b 规范", "内容", "ai").unwrap();
+        upsert(&db, "p1", "note", "命名 axb 规范", "内容", "ai").unwrap();
+        upsert(&db, "p1", "note", "路径 C:\\a", "内容", "ai").unwrap();
+        assert_eq!(list(&db, "p1", Some("100%")).unwrap().len(), 1, "% 不能当通配符");
+        assert_eq!(list(&db, "p1", Some("a_b")).unwrap().len(), 1, "_ 不能当通配符");
+        assert_eq!(list(&db, "p1", Some("C:\\a")).unwrap().len(), 1, "反斜杠按字面匹配");
+    }
+
+    /// 核实只刷新 last_verified_at：不动内容、不动 updated_at；跨项目/不存在要拒绝。
+    #[test]
+    fn verify_refreshes_last_verified_only() {
+        let db = test_db();
+        let a = upsert(&db, "p1", "note", "事实", "内容", "ai").unwrap();
+        db.with_conn_mut(|conn| {
+            conn.execute(
+                "UPDATE project_knowledge SET last_verified_at='2020-01-01 00:00:00', updated_at='2020-01-01 00:00:00' WHERE id=?1",
+                [&a.id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute("INSERT INTO projects (id, name) VALUES ('p2', 'P2')", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        let old = list(&db, "p1", None).unwrap().remove(0);
+        assert!(is_stale_now(&old.last_verified_at), "2020 年核实的老条目应判待核实");
+
+        let v = verify(&db, "p1", &a.id).expect("核实");
+        assert_eq!(v.id, a.id);
+        assert_eq!(v.content, "内容", "核实不改内容");
+        assert_eq!(v.updated_at, "2020-01-01 00:00:00", "核实不动 updated_at");
+        assert!(!is_stale_now(&v.last_verified_at), "核实后不再待核实");
+        assert_ne!(v.last_verified_at, old.last_verified_at);
+
+        assert!(verify(&db, "missing", &a.id).is_err(), "项目不存在");
+        assert!(verify(&db, "p1", "missing").is_err(), "条目不存在");
+        assert!(verify(&db, "p2", &a.id).is_err(), "跨项目核实必须拒绝");
+    }
+
+    #[test]
+    fn is_stale_boundary_and_bad_values() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!is_stale("2026-12-16 00:00:00", now));
+        assert!(!is_stale("2026-11-17 00:00:01", now), "差一点 30 天 → 未过期");
+        assert!(is_stale("2026-11-17 00:00:00", now), "满 30 天 → 待核实");
+        assert!(is_stale("", now), "空值不可信 → 待核实");
+        assert!(is_stale("not a date", now), "非法格式 → 待核实");
+        assert!(!is_stale("2026-12-18 00:00:00", now), "未来时间（时钟偏差）不算过期");
+    }
+
+    #[test]
+    fn digest_marks_stale_entries_and_explains_how_to_refresh() {
+        let db = test_db();
+        upsert(&db, "p1", "note", "新条目", "内容", "ai").unwrap();
+        let stale = upsert(&db, "p1", "note", "老条目", "内容", "ai").unwrap();
+        db.with_conn_mut(|conn| {
+            conn.execute(
+                "UPDATE project_knowledge SET last_verified_at='2020-01-01 00:00:00' WHERE id=?1",
+                [&stale.id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        let text = context_digest(&db, "p1", DIGEST_BRIEF_ITEMS).unwrap();
+        let stale_line = text.lines().find(|l| l.contains("老条目")).expect("待核实条目行");
+        assert!(stale_line.contains("⚠ 待核实"), "老条目应标待核实: {stale_line}");
+        let fresh_line = text.lines().find(|l| l.contains("新条目")).expect("新条目行");
+        assert!(!fresh_line.contains("待核实"), "刚写的是新核实: {fresh_line}");
+        assert!(text.contains("核实于 "), "行内应给核实日期: {fresh_line}");
+        assert!(text.contains("verify_project_knowledge"), "摘要头要告诉 AI 怎么刷新核实");
+    }
+
+    #[test]
+    fn export_import_preserves_last_verified_at() {
+        let db = test_db();
+        db.with_conn_mut(|conn| {
+            conn.execute("INSERT INTO projects (id, name) VALUES ('p2', 'P2')", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        let a = upsert(&db, "p1", "note", "带核实时间的条目", "内容", "ai").unwrap();
+        db.with_conn_mut(|conn| {
+            conn.execute(
+                "UPDATE project_knowledge SET last_verified_at='2026-03-04 05:06:07' WHERE id=?1",
+                [&a.id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        let (bytes, _) = export_zip(&db, "p1").unwrap();
+        let r = import_zip(&db, "p2", &bytes).unwrap();
+        assert_eq!(r.inserted, 1);
+        let imported = list(&db, "p2", None).unwrap().remove(0);
+        assert_eq!(imported.last_verified_at, "2026-03-04 05:06:07", "导入应保留原核实时间");
+    }
+
+    /// 旧导出包没有 last_verified_at 字段 → 回退用 updated_at（不是「现在」）。
+    #[test]
+    fn import_old_archive_falls_back_to_updated_at_for_verified() {
+        let db = test_db();
+        let json = serde_json::json!([
+            { "kind": "note", "title": "旧条目", "content": "内容", "updated_at": "2025-06-07 08:09:10" }
+        ]);
+        let mut out = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut out));
+            zip.start_file("knowledge.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&serde_json::to_vec(&json).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        let r = import_zip(&db, "p1", &out).unwrap();
+        assert_eq!(r.inserted, 1);
+        let e = list(&db, "p1", None).unwrap().remove(0);
+        assert_eq!(e.last_verified_at, "2025-06-07 08:09:10", "旧包回退 updated_at 作为核实时间");
+    }
+
+    /// 导入受项目条目上限约束：到顶后新增跳过并报原因，已有条目的更新不受限。
+    #[test]
+    fn import_respects_entry_cap_and_reports_rejections() {
+        let db = test_db();
+        for i in 0..MAX_ENTRIES_PER_PROJECT - 1 {
+            upsert(&db, "p1", "note", &format!("已有{i}"), "内容", "ai").unwrap();
+        }
+        let json = serde_json::json!([
+            { "kind": "note", "title": "新1", "content": "c" },
+            { "kind": "note", "title": "新2", "content": "c" },
+            { "kind": "note", "title": "已有0", "content": "更新已有不受上限影响" }
+        ]);
+        let mut out = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut out));
+            zip.start_file("knowledge.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&serde_json::to_vec(&json).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        let r = import_zip(&db, "p1", &out).unwrap();
+        assert_eq!((r.inserted, r.updated), (1, 1), "99 + 1 新增 = 100；已有条目仍可更新");
+        assert_eq!(r.skipped, 1, "第二条新增被上限拒绝");
+        assert!(r.errors.iter().any(|e| e.contains("上限")), "原因要说明上限: {:?}", r.errors);
+        assert_eq!(list(&db, "p1", None).unwrap().len(), MAX_ENTRIES_PER_PROJECT);
+        let updated = list(&db, "p1", Some("已有0")).unwrap().remove(0);
+        assert!(updated.content.contains("更新已有"));
+    }
+
+    #[test]
+    fn page_window_handles_edges() {
+        let items: Vec<ProjectKnowledge> = (0..5)
+            .map(|i| ProjectKnowledge {
+                id: i.to_string(),
+                project_id: "p".into(),
+                kind: "note".into(),
+                title: format!("t{i}"),
+                content: "c".into(),
+                source: "ai".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                last_verified_at: String::new(),
+            })
+            .collect();
+        let (p, more) = page(&items, 0, 2);
+        assert_eq!(p.len(), 2);
+        assert!(more);
+        let (p, more) = page(&items, 4, 2);
+        assert_eq!(p.len(), 1);
+        assert!(!more);
+        let (p, more) = page(&items, 10, 2);
+        assert!(p.is_empty());
+        assert!(!more);
+        let (p, more) = page(&items, 0, 50);
+        assert_eq!(p.len(), 5);
+        assert!(!more);
     }
 }

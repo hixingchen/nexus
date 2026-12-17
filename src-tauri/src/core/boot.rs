@@ -209,39 +209,18 @@ pub fn sync_manifest_to(
     boot_dir: &std::path::Path,
     mode: BootMode,
 ) -> Result<BootManifest, String> {
-    let rows = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, name, command, cwd, env_vars, boot_check, boot_required, boot_order, crash_restart \
-             FROM services WHERE boot_enabled=1 AND boot_credential_mode=?1 \
-             ORDER BY boot_order, sort_index, name",
-        ).map_err(|e| format!("查询开机启动服务失败: {}", e))?;
-        let rows = stmt.query_map([mode.as_str()], |row| {
-            Ok((
-                row.get::<_, String>("id")?,
-                row.get::<_, String>("project_id")?,
-                row.get::<_, String>("name")?,
-                row.get::<_, String>("command")?,
-                row.get::<_, String>("cwd")?,
-                row.get::<_, String>("env_vars")?,
-                row.get::<_, String>("boot_check")?,
-                row.get::<_, i32>("boot_required")? != 0,
-                row.get::<_, i32>("boot_order")?,
-                row.get::<_, i32>("crash_restart")? != 0,
-            ))
-        }).map_err(|e| format!("读取开机启动服务失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("解析开机启动服务失败: {}", e))?);
-        }
-        Ok(out)
-    })?;
+    let rows = db.boot_service_rows(mode.as_str())?;
 
     let snapshot = capture_env_snapshot();
     let logs_dir = boot_dir.join("logs");
     std::fs::create_dir_all(&logs_dir).map_err(|e| format!("创建开机启动日志目录失败: {}", e))?;
 
     let mut services = Vec::with_capacity(rows.len());
-    for (id, project_id, name, command, cwd, env_vars, boot_check, required, order, crash_restart) in rows {
+    for row in rows {
+        let crate::database::services::BootServiceRow {
+            id, project_id, name, command, cwd, env_vars, boot_check,
+            boot_required: required, boot_order: order, crash_restart,
+        } = row;
         let check = parse_check(&boot_check)
             .map_err(|e| format!("服务「{}」的{}", name, e))?;
         let mut env = snapshot.clone();

@@ -228,6 +228,17 @@ pub(crate) fn listening_ports_by_pid() -> HashMap<u32, Vec<u16>> {
         if count == 0 {
             return;
         }
+        // unsafe 不变量复核：系统返回的 count 必须装得进我们分配的缓冲（否则越界读 = UB）。
+        // 正常 Win32 下恒成立；防御的是 API 包装/未来复用缓冲时的不一致（审计）。
+        let max_rows = buf
+            .len()
+            .saturating_mul(4)
+            .saturating_sub(std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        if count > max_rows {
+            log::warn!("[nexus] IPv4 TCP 表项数 {} 超过缓冲容量 {}，忽略本次结果", count, max_rows);
+            return;
+        }
         let rows: &[MIB_TCPROW_OWNER_PID] = std::slice::from_raw_parts(table.table.as_ptr(), count);
         for row in rows {
             // 端口在 DWORD 的低 16 位，网络字节序
@@ -241,6 +252,15 @@ pub(crate) fn listening_ports_by_pid() -> HashMap<u32, Vec<u16>> {
         let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
         let count = table.dwNumEntries as usize;
         if count == 0 {
+            return;
+        }
+        let max_rows = buf
+            .len()
+            .saturating_mul(4)
+            .saturating_sub(std::mem::size_of::<u32>())
+            / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+        if count > max_rows {
+            log::warn!("[nexus] IPv6 TCP 表项数 {} 超过缓冲容量 {}，忽略本次结果", count, max_rows);
             return;
         }
         let rows: &[MIB_TCP6ROW_OWNER_PID] = std::slice::from_raw_parts(table.table.as_ptr(), count);

@@ -170,6 +170,7 @@ fn test_response_dtos_are_snake_case() {
         source: "ai".into(),
         created_at: "t".into(),
         updated_at: "t".into(),
+        last_verified_at: "t".into(),
     };
     assert_eq!(
         keys_of(&knowledge),
@@ -181,7 +182,8 @@ fn test_response_dtos_are_snake_case() {
             "content",
             "source",
             "created_at",
-            "updated_at"
+            "updated_at",
+            "last_verified_at"
         ])
     );
     // 知识库导入结果（新增/更新/跳过计数 + 失败原因）
@@ -195,6 +197,49 @@ fn test_response_dtos_are_snake_case() {
         keys_of(&import_result),
         sorted(&["inserted", "updated", "skipped", "errors"])
     );
+    // 「本轮注入」查看入口：与 /ai/knowledge 同源的全文 + 规则版本概要（只读展示）
+    let rule_preview = crate::mcp::AiRulePreview {
+        content_chars: 10,
+        updated_at: "t".into(),
+        last_synced_at: "t".into(),
+        last_sync_error: String::new(),
+        version_id: Some(1),
+        version_created_at: "t".into(),
+    };
+    assert_eq!(
+        keys_of(&rule_preview),
+        sorted(&[
+            "content_chars",
+            "updated_at",
+            "last_synced_at",
+            "last_sync_error",
+            "version_id",
+            "version_created_at"
+        ])
+    );
+    let injection = crate::mcp::AiInjectionPreview {
+        project_id: "p".into(),
+        project_name: "P".into(),
+        scene: "s".into(),
+        self_check: String::new(),
+        knowledge: "k".into(),
+        text: "t".into(),
+        total_chars: 1,
+        rules: rule_preview,
+    };
+    assert_eq!(
+        keys_of(&injection),
+        sorted(&[
+            "project_id",
+            "project_name",
+            "scene",
+            "self_check",
+            "knowledge",
+            "text",
+            "total_chars",
+            "rules"
+        ])
+    );
     // 导出压缩包内的 JSON 条目格式（不经 IPC，字段名保持 snake_case 便于人读）
     let exported = ExportedKnowledge {
         kind: "note".into(),
@@ -203,10 +248,11 @@ fn test_response_dtos_are_snake_case() {
         source: "ai".into(),
         created_at: "t".into(),
         updated_at: "t".into(),
+        last_verified_at: "t".into(),
     };
     assert_eq!(
         keys_of(&exported),
-        sorted(&["kind", "title", "content", "source", "created_at", "updated_at"])
+        sorted(&["kind", "title", "content", "source", "created_at", "updated_at", "last_verified_at"])
     );
 
     // AI 预填「添加服务」面板（`mcp-open-service-draft` 事件载荷）
@@ -650,6 +696,22 @@ fn test_response_dtos_are_snake_case() {
         sorted(&["watch_refreshed", "watch_error", "boot_manifest_error"])
     );
 
+    // 服务启停统一工作流（ARCH-7②）的结果：前端 processApi 与 MCP 共用同一形状
+    let start_out = crate::commands::service_workflow::StartServiceOutcome {
+        started: true, port_conflict: None, watch_error: None, other_enabled_not_running: vec![],
+    };
+    assert_eq!(keys_of(&start_out), sorted(&[
+        "started", "port_conflict", "watch_error", "other_enabled_not_running",
+    ]));
+    let start_proj_out = crate::commands::service_workflow::StartProjectOutcome {
+        errors: vec![], cancelled: false, watch_error: None,
+    };
+    assert_eq!(keys_of(&start_proj_out), sorted(&["errors", "cancelled", "watch_error"]));
+
+    // 结构化错误：{code, message}（前端按 code 分支、message 展示；旧式字符串错误仍是字符串）
+    let app_err = crate::error::AppError::new("project_not_found", "项目不存在");
+    assert_eq!(keys_of(&app_err), sorted(&["code", "message"]));
+
     // 运行状态总览（前端按 exit_code 去重 + 失败态渲染；followed_log 供右键菜单
     // 显示「取消跟随日志（文件名）」）
     let run = RunningService {
@@ -805,6 +867,17 @@ fn test_request_params_are_camel_case() {
         "bootRequired": true,
         "bootCredentialMode": "password",
         "crashRestart": false,
+        // 2026-12-15 审计：以下字段全是 #[serde(default)]，旧测试没断言 → 键名写错会静默取默认值
+        "buildCommand": "npm run build",
+        "buildTimeoutSecs": 777,
+        "watchInclude": "*.ts",
+        "watchExclude": "dist",
+        "enabled": false,
+        "showFileTree": true,
+        "openEnabled": true,
+        "openPort": 4321,
+        "healthCheck": "{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":1234}",
+        "healthRequired": false,
     });
     let params: AddServiceParams = serde_json::from_value(json).expect("应能按驼峰反序列化");
     assert_eq!(params.project_id, "p1");
@@ -816,6 +889,16 @@ fn test_request_params_are_camel_case() {
     assert_eq!(params.boot_required, Some(true), "bootRequired 被静默忽略");
     assert_eq!(params.boot_credential_mode.as_deref(), Some("password"), "bootCredentialMode 被静默忽略");
     assert_eq!(params.crash_restart, Some(false), "crashRestart 被静默忽略");
+    assert_eq!(params.build_command.as_deref(), Some("npm run build"), "buildCommand 被静默忽略");
+    assert_eq!(params.build_timeout_secs, Some(777), "buildTimeoutSecs 被静默忽略");
+    assert_eq!(params.watch_include.as_deref(), Some("*.ts"), "watchInclude 被静默忽略");
+    assert_eq!(params.watch_exclude.as_deref(), Some("dist"), "watchExclude 被静默忽略");
+    assert_eq!(params.enabled, Some(false), "enabled 被静默忽略");
+    assert_eq!(params.show_file_tree, Some(true), "showFileTree 被静默忽略");
+    assert_eq!(params.open_enabled, Some(true), "openEnabled 被静默忽略");
+    assert_eq!(params.open_port, Some(4321), "openPort 被静默忽略");
+    assert!(params.health_check.as_deref().unwrap_or("").contains("1234"), "healthCheck 被静默忽略");
+    assert_eq!(params.health_required, Some(false), "healthRequired 被静默忽略");
 
     // ARCH-12：`SearchParams` 的这三个字段都带 `#[serde(default)]`——这里丢了
     // `rename_all = "camelCase"` 不会报 `missing field`，而是**静默取默认值**：
@@ -848,6 +931,10 @@ fn test_request_params_are_camel_case() {
         "bootEnabled": true, "bootOrder": 9,
         "bootCheck": "{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":8080}",
         "bootRequired": true, "bootCredentialMode": "s4u", "crashRestart": false,
+        "openEnabled": true, "openPort": 4321,
+        "buildCommand": "npm run build", "buildTimeoutSecs": 777,
+        "healthCheck": "{\"type\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":1234}",
+        "healthRequired": false,
     })).expect("UpdateServiceParams 应能按驼峰反序列化");
     assert_eq!(upd.id, "s1");
     assert_eq!(upd.watch_paths, "[\"C:/p\"]", "watchPaths 被静默忽略");
@@ -860,32 +947,52 @@ fn test_request_params_are_camel_case() {
     assert_eq!(upd.crash_restart, Some(false), "crashRestart 被静默忽略");
     assert!(upd.boot_check.contains("8080"), "bootCheck 被静默忽略");
     assert_eq!(upd.boot_credential_mode, "s4u", "bootCredentialMode 被静默忽略");
+    assert!(upd.open_enabled, "openEnabled 被静默忽略");
+    assert_eq!(upd.open_port, 4321, "openPort 被静默忽略");
+    assert_eq!(upd.build_command.as_deref(), Some("npm run build"), "buildCommand 被静默忽略");
+    assert_eq!(upd.build_timeout_secs, Some(777), "buildTimeoutSecs 被静默忽略");
+    assert!(upd.health_check.as_deref().unwrap_or("").contains("1234"), "healthCheck 被静默忽略");
+    assert_eq!(upd.health_required, Some(false), "healthRequired 被静默忽略");
 
     let tpl: UpdateServiceTemplateParams = serde_json::from_value(serde_json::json!({
         "id": "t1", "name": "tpl", "command": "c", "cwd": "C:/p",
         "watchPaths": "[]", "watchInclude": "*", "watchExclude": "", "envVars": "",
         "restartMode": 1, "enabled": true, "showFileTree": false,
         "toolCommands": "[]", "openToolId": "tool1", "crashRestart": false,
+        "openEnabled": true, "openPort": 4321,
+        "buildCommand": "npm run build", "buildTimeoutSecs": 777,
     })).expect("UpdateServiceTemplateParams 应能按驼峰反序列化");
     assert_eq!(tpl.open_tool_id, "tool1", "openToolId 被静默忽略（模板的默认打开工具会丢）");
     assert_eq!(tpl.crash_restart, Some(false), "crashRestart 被静默忽略");
+    assert!(tpl.open_enabled, "openEnabled 被静默忽略");
+    assert_eq!(tpl.open_port, 4321, "openPort 被静默忽略");
+    assert_eq!(tpl.build_command.as_deref(), Some("npm run build"), "buildCommand 被静默忽略");
+    assert_eq!(tpl.build_timeout_secs, Some(777), "buildTimeoutSecs 被静默忽略");
 
     let created: CreateServiceTemplateParams = serde_json::from_value(serde_json::json!({
         "name": "tpl", "command": "c", "cwd": "C:/p",
         "watchPaths": "[]", "watchInclude": "*", "watchExclude": "", "envVars": "",
         "restartMode": 1, "enabled": true, "showFileTree": false,
         "toolCommands": "[]", "openToolId": "", "crashRestart": false,
+        "openEnabled": true, "openPort": 4321,
+        "buildCommand": "npm run build", "buildTimeoutSecs": 777,
     })).expect("CreateServiceTemplateParams 应能按驼峰反序列化");
     assert_eq!(created.name, "tpl");
     assert_eq!(created.restart_mode, 1, "restartMode 被静默忽略");
     assert_eq!(created.crash_restart, Some(false), "crashRestart 被静默忽略");
+    assert!(created.open_enabled, "openEnabled 被静默忽略");
+    assert_eq!(created.open_port, 4321, "openPort 被静默忽略");
+    assert_eq!(created.build_command.as_deref(), Some("npm run build"), "buildCommand 被静默忽略");
+    assert_eq!(created.build_timeout_secs, Some(777), "buildTimeoutSecs 被静默忽略");
 
     // 工具：`id` 为 null 是"新建"语义（见 `save_open_tool`），必须能显式收到 null
     let tool: SaveOpenToolParams = serde_json::from_value(serde_json::json!({
         "id": null, "name": "IDEA", "executable": "C:/idea64.exe", "args": "{path}",
     })).expect("SaveOpenToolParams 应能按驼峰反序列化");
     assert!(tool.id.is_none(), "id: null 应读成「新建」");
+    assert_eq!(tool.name, "IDEA", "name 被静默忽略");
     assert_eq!(tool.executable, "C:/idea64.exe", "executable 被静默忽略");
+    assert_eq!(tool.args, "{path}", "args 被静默忽略");
 
     // 反面：若真按 snake_case 传，则必然**读不到**（证明上面的断言确实在测驼峰映射）
     let snake = serde_json::json!({
@@ -1036,6 +1143,9 @@ const COVERED_RESPONSE: &[&str] = &[
         // 文件夹拖入/快捷方式参数 → 创建或定位项目（`take_pending_projects` 返回值）
         "OpenedProject", "OpenProjectsResult",
         "ServiceDraftPayload", "NexusDataChanged", "ConfirmRequest",
+        // 结构化错误（{code,message}）：Tauri reject 载荷，前端 toMessage 读 message、
+        // errorCode 读 code 做分支（project_not_found / build_cancelled / file_conflict）
+        "AppError",
         // AI 私有运行时：状态走 invoke，进度走 `ai-runtime-progress` 事件，失败体是
         // `ai_runtime_install` 的 Err 载荷——三条都出前端，字段名都得钉住
         "DshProbe", "AiRuntimeStatus", "RuntimeProgress", "RuntimeFailure",
@@ -1069,9 +1179,13 @@ const COVERED_RESPONSE: &[&str] = &[
         "DetectedToolsResult",
         "Service", "ServiceTemplate", "ProjectDetail",
         "ImportTemplatesResult", "UpdateServiceResult", "StartProjectResult", "OpenToolUsage",
+        // 服务启停统一工作流（ARCH-7②）：前端 processApi 的 invoke 返回值，MCP 同源
+        "StartServiceOutcome", "StartProjectOutcome",
         // AI 规则（设置 > AI 规则）：invoke 返回值 + 历史列表项/历史全文
-        "AiRulesView", "AiRulesHistoryItem", "AiRulesHistoryDetail",
-        // 项目知识库：list/upsert 的 invoke 返回值（随项目删除；AI 与界面共用字段）
+   "AiRulesView", "AiRulesHistoryItem", "AiRulesHistoryDetail",
+   // 「本轮注入」查看入口：注入全文（现场摘要 + 上轮自检 + 知识目录）与规则版本概要
+   "AiInjectionPreview", "AiRulePreview",
+   // 项目知识库：list/upsert 的 invoke 返回值（随项目删除；AI 与界面共用字段）
         "ProjectKnowledge",
         // 项目知识库导入结果（insert/update/skip 计数出前端）
         "KnowledgeImportResult",
@@ -1155,7 +1269,7 @@ fn test_every_deserializable_struct_is_covered() {
         // 字段名由工具 schema 定义）
         "UpdateAiRulesArgs", "AppendAiRuleArgs",
         // 项目知识库的 MCP 工具参数（同样在 mcp.rs 内反序列化，不经 Tauri IPC）
-        "GetProjectKnowledgeArgs", "UpsertProjectKnowledgeArgs", "DeleteProjectKnowledgeArgs",
+    "GetProjectKnowledgeArgs", "UpsertProjectKnowledgeArgs", "VerifyProjectKnowledgeArgs", "DeleteProjectKnowledgeArgs",
         // 豁免：`ExportedKnowledge` 是压缩包内的 JSON 文件格式（见 COVERED_RESPONSE 的说明）
         "ExportedKnowledge",
     ];
@@ -1230,4 +1344,191 @@ fn test_nullable_fields_stay_nullable_and_typed() {
         line_ending: "lf".into(), encoding: "utf8".into(), modified: None,
     };
     assert_eq!(types_of(&read).iter().find(|(k, _)| k == "modified").unwrap().1, "null");
+}
+
+/// 审计：`#[tauri::command]` 与 `generate_handler!` 是两份手写清单——新增命令只写函数
+/// 不注册，编译通过，运行时才报「命令未找到」。用源码扫描把两份绑在一起（参考 spawn_guard）。
+#[test]
+fn every_tauri_command_is_registered_in_generate_handler() {
+    use std::collections::BTreeSet;
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    fn visit(dir: &std::path::Path, found: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).expect("读 src 目录") {
+            let p = e.expect("目录项").path();
+            if p.is_dir() {
+                visit(&p, found);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let src = std::fs::read_to_string(&p).expect("读 rs 文件");
+                let lines: Vec<&str> = src.lines().collect();
+                for i in 0..lines.len() {
+                    if !lines[i].trim().starts_with("#[tauri::command") {
+                        continue;
+                    }
+                    // fn 名在属性之后（可能隔着 #[allow(...)] / 注释 / 多行签名）
+                    for raw in lines.iter().skip(i + 1).take(14) {
+                        let t = raw.trim();
+                        if let Some(pos) = t.find("fn ") {
+                            let name: String = t[pos + 3..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect();
+                            if !name.is_empty() {
+                                found.insert(name);
+                            }
+                            break;
+                        }
+                        if !(t.starts_with("#[") || t.starts_with("//")) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visit(std::path::Path::new(root), &mut found);
+    assert!(found.len() >= 100, "扫描到的命令数异常少（{}）——扫描器失效？", found.len());
+
+    let lib = std::fs::read_to_string(format!("{root}/lib.rs")).expect("读 lib.rs");
+    let start = lib.find("generate_handler![").expect("找不到 generate_handler!");
+    let block = &lib[start..];
+    let end = block.find("])").expect("找不到 generate_handler! 结束");
+    let mut registered: BTreeSet<String> = BTreeSet::new();
+    for line in block[..end].lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for part in code.split(',') {
+            let p = part.trim();
+            if p.is_empty() || p.starts_with("generate_handler") || p.contains('[') || p.contains(']') {
+                continue;
+            }
+            if let Some(name) = p.rsplit("::").next() {
+                registered.insert(name.trim().to_string());
+            }
+        }
+    }
+    let missing: Vec<&String> = found.difference(&registered).collect();
+    assert!(
+        missing.is_empty(),
+        "以下 #[tauri::command] 未注册进 generate_handler!（调用时会报命令未找到）: {:?}",
+        missing
+    );
+}
+
+/// 审计：`json!` 内联载荷（不经 Serialize 结构体）此前完全在契约守卫视野外——
+/// 改一个键名，Rust/TS 都能编译，界面只是静默收不到值。抽成函数后把字段钉住。
+#[test]
+fn inline_json_event_payloads_are_pinned() {
+    let p = crate::mcp::self_check_event_payload("success", "标题", "说明");
+    assert_eq!(keys_of(&p), sorted(&["ok", "level", "title", "detail"]));
+    assert_eq!(p["ok"], serde_json::json!(true));
+    let failed = crate::mcp::self_check_event_payload("error", "t", "d");
+    assert_eq!(failed["ok"], serde_json::json!(false), "ok 只应看 level 是否为 success");
+
+    let o = crate::commands::app::open_paths_event_payload("drop", Some(1.5), None);
+    assert_eq!(keys_of(&o), sorted(&["kind", "x", "y"]));
+    assert_eq!(o["kind"], serde_json::json!("drop"));
+}
+
+/// 审计：可序列化 **enum** 的文字值同样跨语言——`scan_ipc_structs` 只扫 struct，此前
+/// 只有 `ConflictPolicy` 有线上取值测试。把 4 个对外枚举的 wire 值钉住。
+#[test]
+fn serializable_enum_wire_values_are_pinned() {
+    use crate::commands::fileops::{PasteFilesResult, PasteResponse};
+    use crate::core::boot::BootMode;
+    use crate::core::runtime::{RuntimeSource, TransferKind};
+    assert_eq!(serde_json::to_value(BootMode::S4u).unwrap(), serde_json::json!("s4u"));
+    assert_eq!(serde_json::to_value(BootMode::Password).unwrap(), serde_json::json!("password"));
+    assert_eq!(serde_json::to_value(RuntimeSource::Manual).unwrap(), serde_json::json!("manual"));
+    assert_eq!(serde_json::to_value(RuntimeSource::Private).unwrap(), serde_json::json!("private"));
+    assert_eq!(serde_json::to_value(TransferKind::Export).unwrap(), serde_json::json!("export"));
+    assert_eq!(serde_json::to_value(TransferKind::Import).unwrap(), serde_json::json!("import"));
+
+    // 内部 tag（status）+ rename_all lowercase：前端按这两处取值分支
+    let conflict = PasteResponse::Conflict { conflicts: vec![], sources: vec!["a".into()] };
+    let v = serde_json::to_value(&conflict).unwrap();
+    assert_eq!(v["status"], serde_json::json!("conflict"));
+    assert_eq!(keys_of(&v), sorted(&["status", "conflicts", "sources"]));
+
+    let done = PasteResponse::Done(PasteFilesResult {
+        created: vec![], failed: vec![], skipped: vec![], replaced: vec![], skipped_by_user: vec![],
+    });
+    let v = serde_json::to_value(&done).unwrap();
+    assert_eq!(v["status"], serde_json::json!("done"));
+    assert!(keys_of(&v).contains(&"created".to_string()), "{:?}", keys_of(&v));
+}
+
+/// 审计 ARCH-1：生产代码的 SQL 只允许写在 `database/` 仓储层。
+///
+/// 数据访问层重构已完成（原 17 个持 SQL 的文件 → 0 个例外）：`LEGACY_SQL_FILES` 已清空，
+/// 新代码若在 `database/` 外写 SQL 会直接失败。守卫按 `#[cfg(test)]` 截断 + 跳过注释行。
+#[test]
+fn sql_only_lives_in_database_or_legacy_allowlist() {
+    // 已清零（最后迁移：commands/service.rs → database/service_store.rs）。
+    // 保留空名单 + 下面的「名单不腐烂」断言：任何例外都必须显式登记、并随迁移删掉。
+    const LEGACY_SQL_FILES: &[&str] = &[];
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("读 src 目录") {
+            let p = e.expect("目录项").path();
+            if p.is_dir() {
+                collect(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut files = Vec::new();
+    collect(std::path::Path::new(root), &mut files);
+    let patterns = [
+        "SELECT ", "INSERT ", "UPDATE ", "DELETE FROM", "CREATE TABLE", "PRAGMA ",
+        "ON CONFLICT", "ALTER TABLE",
+    ];
+    let mut violations: Vec<String> = Vec::new();
+    let mut seen_legacy: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for f in &files {
+        let rel = f
+            .strip_prefix(root)
+            .expect("prefix")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("database/") {
+            continue;
+        }
+        let src = std::fs::read_to_string(f).expect("读 rs 文件");
+        // 只看生产代码：约定测试模块在文件末尾的 #[cfg(test)] 之后
+        let prod = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => &src[..],
+        };
+        let hits = prod
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.starts_with("//") && patterns.iter().any(|p| l.contains(p))
+            })
+            .count();
+        if hits == 0 {
+            continue;
+        }
+        if LEGACY_SQL_FILES.contains(&rel.as_str()) {
+            seen_legacy.insert(rel);
+        } else {
+            violations.push(format!("{rel}（{hits} 处）"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "生产代码里出现了 database/ 之外的 SQL（请写进 database/ 仓储）: {:?}",
+        violations
+    );
+    let stale: Vec<&str> = LEGACY_SQL_FILES
+        .iter()
+        .filter(|f| !seen_legacy.contains(**f))
+        .copied()
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "这些文件已无生产 SQL，请从 LEGACY_SQL_FILES 删除: {:?}",
+        stale
+    );
 }

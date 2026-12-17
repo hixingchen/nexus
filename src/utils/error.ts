@@ -1,11 +1,11 @@
 import { notify } from './notify';
-import { toMessage } from './message';
+import { toMessage, errorCode } from './message';
 import { logToBackend, type FrontendLogLevel } from './logSink';
 
 // 归一化函数本体在 utils/message.ts（无依赖，便于纯逻辑测试）；
 // 这里再导出一次，保持"错误相关工具都从 utils/error 取"的既有调用点不变。
 // 本文件同样不含 React 依赖：通知走 utils/notify.ts 的端口（ARCH-17）。
-export { toMessage };
+export { toMessage, errorCode };
 
 interface ReportOptions {
   variant?: 'error' | 'warning' | 'info';

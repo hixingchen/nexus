@@ -40,8 +40,8 @@ const files = collectTestFiles(path.join(ROOT, 'src'))
 test('约定目录下的测试文件数不低于基线（低于它 = 有用例整套离开了 glob 覆盖范围）', () => {
   // 下限，不是目标：清掉一个测试文件后应当顺手调小（见 test/test-suite-guard.mjs 的说明）
   assert.ok(
-    files.length >= 18,
-    `只扫到 ${files.length} 个 src/**/${CONVENTION_DIR}/*.test.ts，低于基线 18。`
+    files.length >= 52,
+    `只扫到 ${files.length} 个 src/**/${CONVENTION_DIR}/*.test.ts，低于基线 52。`
     + `实际扫到：\n  ${files.join('\n  ')}`,
   );
 });

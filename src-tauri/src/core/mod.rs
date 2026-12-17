@@ -15,12 +15,15 @@ pub mod logfollow;
 pub mod logpipe;
 pub mod logtext;
 pub mod ports;
+pub mod paths;
 pub mod process;
+pub mod start_control;
 pub mod redact;
 pub mod restart_policy;
 pub mod runtime;
 pub mod tool_suggestions;
 pub mod textenc;
+pub mod tool_cmd_table;
 pub mod winenv;
 #[cfg(windows)]
 pub mod job_object;

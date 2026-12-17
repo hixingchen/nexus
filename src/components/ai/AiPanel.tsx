@@ -21,6 +21,7 @@ import { RobotIcon } from './RobotIcon';
 import { UpdateControl } from './UpdateControl';
 import { DshUpdateBanner } from './DshUpdateBanner';
 import { AiErrorCard } from './AiErrorCard';
+import { AiInjectionModal } from './AiInjectionModal';
 import { useDshUpdateNotice } from '../../hooks/useDshUpdateNotice';
 import { selectDshUpdateVersion, useDshUpdateStore } from '../../stores/dshUpdateStore';
 
@@ -29,6 +30,8 @@ interface AiPanelProps {
   cwd: string | null;
   /** 当前项目显示名（dsh workspace 标题：GUI 工作区名 = Nexus 项目名） */
   projectName: string | null;
+  /** 当前项目 id（「本轮注入」查看入口用；null = 未选项目） */
+  projectId: string | null;
 }
 
 /** 左缘细分隔条宽度（DOM） */
@@ -179,7 +182,7 @@ function createBoundsSync(wv: Webview): BoundsSync {
  * - 宽度单一事实来源：静止期 = store.panelWidth（持久化）；拖拽期 = 手动宽度 ref。
  *   React 渲染统一从 ref 取「当前事实」，任何中间渲染都不会用手动宽度打架
  */
-export function AiPanel({ cwd, projectName }: AiPanelProps) {
+export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
   const panelOpen = useAiStore((s) => s.panelOpen);
   const panelWidth = useAiStore((s) => s.panelWidth);
   const url = useAiStore((s) => s.url);
@@ -207,6 +210,8 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
 
   // 更新弹窗显隐上提到面板层：头部按钮与顶部横幅的「查看更新」打开同一个弹窗
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  /** 「本轮注入」查看弹窗：看 AI 每轮收到的现场摘要 + 上轮自检 + 知识目录 + 规则版本 */
+  const [injectionOpen, setInjectionOpen] = useState(false);
   /** 静默检查发现的 dsh 新版本（跳过该版本后为空） */
   const dshUpdateVersion = useDshUpdateStore(selectDshUpdateVersion);
   const dshUpdateCurrent = useDshUpdateStore((s) => s.current);
@@ -774,6 +779,7 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
   const widthFact = manualWRef.current ?? (panelOpen || installing || runtimeBusy ? panelWidth : 0);
 
   return (
+    <>
     <div
       ref={dockRef}
       className="relative h-full flex flex-shrink-0 bg-nexus-surface overflow-hidden"
@@ -814,6 +820,16 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
               </span>
             )}
           </span>
+          <button
+            className="w-6 h-6 flex items-center justify-center rounded text-nexus-muted hover:text-nexus-text hover:bg-nexus-hover/60"
+            title="查看本轮注入给 AI 的内容（现场摘要 / 上轮自检 / 知识目录 / 规则版本）"
+            onClick={() => setInjectionOpen(true)}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M1.2 6s1.8-3.2 4.8-3.2S10.8 6 10.8 6 9 9.2 6 9.2 1.2 6 1.2 6Z" />
+              <circle cx="6" cy="6" r="1.4" />
+            </svg>
+          </button>
           <button
             className="w-6 h-6 flex items-center justify-center rounded text-nexus-muted hover:text-nexus-text hover:bg-nexus-hover/60"
             title="刷新 / 重启会话"
@@ -935,6 +951,13 @@ export function AiPanel({ cwd, projectName }: AiPanelProps) {
         </div>
       </div>
     </div>
+    {/* 「本轮注入」查看：与 AI 面板同层；Modal 会把原生子 WebView 暂时移出屏幕 */}
+    <AiInjectionModal
+      open={injectionOpen}
+      projectId={projectId}
+      onClose={() => setInjectionOpen(false)}
+    />
+    </>
   );
 }
 
@@ -1052,9 +1075,15 @@ async function createEmbeddedWebview(
     // 三路事件都触发重贴：resize 覆盖窗口缩放/最小化恢复，moved 覆盖跨屏移动，
     // focus 兜底最小化恢复（部分 Windows 组合下恢复不派发 resize，仅焦点回归）。
     // 每路先等两帧让 DOM 布局跟随窗口变化；守卫版 relayout 无效矩形不写入
+    let relayoutQueued = false;
     const relayoutNow = () => {
+      // 审计：resize/move/focus 事件按帧派发，旧实现每个事件都排两帧 rAF + 一次
+      // isMinimized IPC。已在队列里就忽略后续事件——执行时读到的仍是当时最新布局。
+      if (relayoutQueued) return;
+      relayoutQueued = true;
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
+          relayoutQueued = false;
           // 收起/弹窗期间窗口恢复（睡眠唤醒、最小化恢复、切回）时，Windows/WebView2 可能
           // 把原生子 WebView 按旧矩形重新露出来；这里补一次移屏（幂等）。可见态才走正常重贴。
           if (wvHidden || modalPause) { parkOffscreen(wv); return; }

@@ -7,276 +7,18 @@ use crate::core::health::HealthCheck;
 use crate::core::process::LogLine;
 use std::sync::Arc;
 
-/// 工具命令默认执行超时（未配置 timeout_secs 时）：防止长驻命令（npm run dev 等）
-/// 永久占用线程池。构建类长任务应在命令上配置 timeout_secs（如 1800）或 0（不限）
-const TOOL_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-/// 工具命令输出最多保留的行数（对齐服务日志上限，防止超长输出撑爆 IPC payload 和前端渲染）
-const TOOL_CMD_OUTPUT_MAX_LINES: usize = 2000;
-/// 工具命令输出最多保留的**字节**数（PERF-31）。
-///
-/// 行数上限挡不住"2000 行 × 8KB 长行 ≈ 16MB"这种形状：这份结果要整体过 IPC 交给前端弹窗，
-/// 16MB 字符串会在序列化、传输、渲染三处各付一次。与服务日志缓冲同口径（2MB）——
-/// 两条上限量纲不同，缺一条就漏一种形状。
-const TOOL_CMD_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
-/// 工具命令待发行队列上限：消费端卡顿时 reader 仍会持续 push，必须有界。
-/// 允许涨到 2× 再一次性丢旧的一半，避免每行都从队首删。
-const TOOL_CMD_PENDING_MAX_LINES: usize = 4000;
 
-/// 运行中的工具命令表项：pid + 进程启动时间。
-///
-/// 为什么要记启动时间：`stop_tool_command` 只知道 pid，而 pid 会被系统回收——
-/// 命令结束与用户点「停止」之间若发生 pid 复用，就会杀掉一个完全无关的进程树。
-/// 启动时间（毫秒）在进程存活期间不变，比对它即可确认"还是当初那个进程"。
-#[derive(Clone, Copy)]
-struct RunningToolCmd {
-    pid: u32,
-    /// 登记时的进程启动时间；取不到（权限/竞态）时为 None，此时退化为"只按 pid"
-    started_at: Option<u64>,
-}
+// ── 子模块（审计 ARCH：process.rs 原 3150 行，按职责拆出） ──
+mod auto_restart;
+mod port_actions;
+mod project_start;
+mod tool_command;
 
-/// 工具命令运行表（run_id → 进程信息）：供 `stop_tool_command` 按 run_id 终止进程树，
-/// 也是超时兜底杀进程的 pid 来源。
-///
-/// **为什么是注入状态而不是进程全局 static（ARCH-25）**：原先这张表挂在
-/// `OnceLock<Mutex<HashMap<…>>>` 上，于是命令体只能从"全进程唯一的那张表"取数，两个后果——
-/// ① 同一测试二进制里的用例**共享同一张表**，互相干扰；② 命令签名里带着 `State<AppState>`
-/// 与 `AppHandle`，测试根本构造不出来。而这条路径**每一段都有失败史**（`reserve` 的原子占位、
-/// `kill_then` 的早退回收、超时分支的 pid 身份复核、`stop` 的 SEC-11 复核），四段全部零测试。
-/// 改成由 `AppState` 持有、显式传给命令之后，测试可以各自建一张表直接驱动整条执行路径。
-///
-/// 内部用 `Arc` 是为了能克隆进 `spawn_blocking` 的 `'static` 闭包：`RunTableGuard` 必须在
-/// 阻塞任务内部被 drop——表项的回收时机就是"命令跑完（或早退）"那一刻。
-#[derive(Clone)]
-pub struct ToolCmdTable {
-    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, RunningToolCmd>>>,
-}
+pub(crate) use auto_restart::*;
+pub use port_actions::*;
+pub use project_start::*;
+pub use tool_command::*;
 
-impl ToolCmdTable {
-    pub fn new() -> Self {
-        Self { entries: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())) }
-    }
-
-    /// 原子占位：在同一把锁内完成"查重 + 登记"，已存在即失败。
-    ///
-    /// 为什么要占位而不是 spawn 后再登记：原实现是 spawn **之前**查重、spawn **之后** insert，
-    /// 两步之间隔着进程创建（毫秒级），两个并发请求带同一 run_id 时会双双通过查重，
-    /// 后者覆盖前者的表项——先启动的那个进程从此失去终止句柄（`timeout_secs: 0` 的长构建
-    /// 会一直跑到进程树自己结束）。
-    fn reserve(&self, run_id: &str) -> Result<RunTableGuard, String> {
-        let mut table = self.entries
-            .lock()
-            .map_err(|e| format!("工具命令运行表锁中毒: {}", e))?;
-        if table.contains_key(run_id) {
-            return Err(format!("run_id 已被占用: {}", run_id));
-        }
-        // pid=0 = 已占位、进程尚未启动；spawn 成功后由 set_pid 补上真实值
-        table.insert(run_id.to_string(), RunningToolCmd { pid: 0, started_at: None });
-        Ok(RunTableGuard { table: self.clone(), run_id: run_id.to_string() })
-    }
-
-    /// 读取运行表中的项（不移除）。超时分支只在阻塞任务真正结束前需要它，
-    /// 表项的移除交给 RunTableGuard，避免"提前取走 pid → 任务结束时无项可清"
-    fn peek(&self, run_id: &str) -> Option<RunningToolCmd> {
-        self.entries.lock().ok().and_then(|m| m.get(run_id).copied())
-    }
-
-    /// 构建进程 spawn 后登记真实 pid。
-    ///
-    /// `reserve` 只占位（pid=0），`set_pid` 是 RunTableGuard 的私有路径；构建的 guard 在
-    /// `build_and_start` / `restart` 的调用栈上，构建执行段拿不到它——但「停止」要按
-    /// `build:<service_id>` 杀掉构建进程树，必须有人把 pid 写进表。找不到表项时 no-op
-    /// （构建恰好已结束、guard 已回收）。
-    fn set_pid_by_run_id(&self, run_id: &str, pid: u32) {
-        if let Ok(mut table) = self.entries.lock() {
-            if let Some(entry) = table.get_mut(run_id) {
-                entry.pid = pid;
-                entry.started_at = crate::core::process::process_start_time_millis(pid);
-            }
-        }
-    }
-}
-
-/// 运行表生命周期守卫：正常结束、任一早退（`?`）、甚至 panic 都会移除本 run_id 的表项。
-///
-/// 原实现只在"正常结束"与"超时"两条路径清理，任何 `?` 早退（拿 stdout/stderr 失败、
-/// 线程创建失败、wait 失败）都会留下 stale pid；而 `stop_tool_command` 取到 pid 后无存活校验
-/// 直接 taskkill —— 过期 PID 一旦被系统回收就会误杀无关进程树。
-struct RunTableGuard {
-    table: ToolCmdTable,
-    run_id: String,
-}
-
-impl RunTableGuard {
-    /// spawn 成功后补上真实 pid 与启动时间
-    fn set_pid(&self, pid: u32) {
-        if let Ok(mut table) = self.table.entries.lock() {
-            // 只在自己仍持有该键时写入（正常情况下必然如此）
-            if let Some(entry) = table.get_mut(&self.run_id) {
-                entry.pid = pid;
-                entry.started_at = crate::core::process::process_start_time_millis(pid);
-            }
-        }
-    }
-}
-
-impl Drop for RunTableGuard {
-    fn drop(&mut self) {
-        if let Ok(mut table) = self.table.entries.lock() {
-            table.remove(&self.run_id);
-        }
-    }
-}
-
-/// 早退路径的统一收尾：终止并**回收**已 spawn 的子进程，然后返回该错误。
-///
-/// 为什么需要：`RunTableGuard` 只清运行表项，不负责进程生命周期。spawn 之后的
-/// 任一 `?` 早退（取管道失败、读取线程创建失败）会让 `child` 直接 drop——
-/// 进程变成"存活但已从运行表摘除"，`stop_tool_command` 再也找不到它。
-/// 服务进程路径在同样失败时会 `kill_process_tree`，这里此前没有对应处理。
-fn kill_then<T>(child: &mut std::process::Child, msg: String) -> Result<T, String> {
-    crate::core::process::kill_and_reap(child, Duration::from_millis(2000));
-    Err(msg)
-}
-
-/// 工具命令子进程要加入的 Job Object 句柄。
-///
-/// 起别名只为让执行器在两个平台上**签名一致**：`core::job_object` 是 Windows 专有模块，
-/// 直接写 `Arc<JobObject>` 会让非 Windows 构建连函数签名都写不出来（`job_arc` 本身也是
-/// `#[cfg(windows)]`），而执行器体里没有平台分支——只有 `assign_child` 那一步是 Windows 的。
-#[cfg(windows)]
-pub(crate) type JobHandle = Arc<crate::core::job_object::JobObject>;
-#[cfg(not(windows))]
-pub(crate) type JobHandle = ();
-
-/// 日志批量事件的发送端：把 core 的回调接到 Tauri 事件总线上（ARCH-14 的装配点）。
-///
-/// `core::process` 不再知道 Tauri 的存在——它只收一个"把这一批发出去"的闭包；
-/// 发给谁、发失败怎么办，由这一层决定。
-fn log_sink(app: &tauri::AppHandle) -> crate::core::process::LogSink {
-    let app = app.clone();
-    Arc::new(move |payload| {
-        // 发送失败必须留痕：前端若尚未注册监听（或窗口已销毁），日志会静默消失，
-        // 用户看到的是"日志面板空着"，而控制台一条线索都没有
-        if let Err(e) = app.emit("service-log-batch", payload) {
-            log::warn!("[nexus] 服务日志批量事件发送失败（前端可能尚未注册监听）: {}", e);
-        }
-    })
-}
-
-/// 工具命令实时输出的发送端（ARCH-25②）——`core::process::LogSink` 的**反向那一半**。
-///
-/// 服务日志那条路径早就不认 Tauri 了（`core/process.rs` 只收一个闭包），而工具命令这条
-/// 一直直接拿着 `AppHandle`：于是执行器**结构上不可测**——测试起不来一个 `AppHandle`，
-/// 而"输出到底发出去了没有"恰恰是这条路径的一部分。换成注入一个发送端之后，
-/// 测试可以塞一个记录用的 sink，直接断言"哪几行、什么时候发出去的"。
-pub(crate) type ToolCmdLogSink = Arc<dyn Fn(ToolCommandLogBatchPayload) + Send + Sync>;
-
-/// 把工具命令输出的批量事件接到 Tauri 事件总线上（生产侧的装配点，与 `log_sink` 同形）
-fn tool_log_sink(app: &tauri::AppHandle) -> ToolCmdLogSink {
-    let app = app.clone();
-    Arc::new(move |payload| {
-        // 发送失败必须留痕（CQ-29）：前端若尚未注册监听（或窗口已销毁），工具命令弹窗的
-        // **实时流式输出**会静默消失，而它在界面上只有"没有输出"这一种表现，
-        // 排查时没有任何线索
-        if let Err(e) = app.emit("tool-command-log-batch", payload) {
-            log::warn!("[nexus] 工具命令日志批量事件发送失败（前端可能尚未注册监听）: {}", e);
-        }
-    })
-}
-
-/// 工具命令输出的共享通道：两个读取线程写入，一个发射线程取走。
-///
-/// 从 `run_tool_command` 里提出来（CQ-13：该函数原为 183 行 / 9 层嵌套）——
-/// 这组 Arc 以前是闭包捕获的，于是"读取线程怎么建""发射线程怎么建"都嵌在命令体里，
-/// 抽成结构体后两者都成了模块级函数，命令体只剩流程本身。
-struct ToolCmdOutput {
-    /// 待发行缓冲：两个读取线程共写、发射线程独取
-    pending: Arc<std::sync::Mutex<Vec<ToolCommandLogLine>>>,
-    /// 尚未结束的读取线程数：归零 = 不会再有新行
-    readers_alive: Arc<std::sync::atomic::AtomicUsize>,
-    /// 唤醒通道（PERF-25）：读取线程 push 后叫醒发射线程，空闲时它一次都不醒
-    signal: Arc<crate::core::process::LogSignal>,
-    /// 跨两个流的全局递增行号：结束时按它合并，还原 stdout/stderr 的真实交错顺序
-    seq: Arc<std::sync::atomic::AtomicU64>,
-}
-
-/// 工具命令输出的一路流：reader 逐行读进这个槽，命令结束后按 seq 与另一路合并。
-///
-/// 为什么是共享槽而不是 `JoinHandle` 的返回值：reader 的循环要等 **EOF** 才退出，
-/// 有后代进程继承了写端时它永远等不到——而那时行其实早就读完了。旧实现把结果放在
-/// 返回值里，超时后这批行直接丢掉，还顺手把整个命令判成失败（假失败）。
-type CollectedLines = Arc<std::sync::Mutex<VecDeque<(u64, String)>>>;
-
-/// 一行读取线程：逐行入待发缓冲 + 进共享收集槽，供结束合并。
-///
-/// 只保留最新 `TOOL_CMD_OUTPUT_MAX_LINES` 行（全量收集在超长输出时撑爆 IPC payload）。
-fn spawn_stream_reader(
-    out: &ToolCmdOutput,
-    stream: &'static str,
-    pipe: Box<dyn std::io::Read + Send>,
-    collected_out: CollectedLines,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let seq = Arc::clone(&out.seq);
-    let pending = Arc::clone(&out.pending);
-    let alive = Arc::clone(&out.readers_alive);
-    let signal = Arc::clone(&out.signal);
-    std::thread::Builder::new()
-        .name(format!("nexus-toolcmd-{stream}"))
-        .spawn(move || {
-            let reader = std::io::BufReader::new(pipe);
-            // 已驻留字节数：增量维护，别每行重算（服务日志缓冲那边同样处理）
-            let mut collected_bytes = 0usize;
-            let mut pending_trimmed = false;
-            // 有界行读取：`BufRead::lines()` 会把整行先读进 String，单行 GB 级
-            // （base64 / 单行 JSON）足以打满内存；`read_log_lines` 与文件日志同一口径。
-            for line in crate::core::logtext::read_log_lines(reader) {
-                let line = crate::core::process::truncate_line(line, 8192);
-                let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // 只入队不 emit：由发射线程按 50ms 批量发（锁中毒也继续发，
-                // 缓冲只是输出通道，不该因别的线程 panic 就吞掉已产生的行）
-                let mut p = match pending.lock() {
-                    Ok(g) => g,
-                    Err(e) => e.into_inner(),
-                };
-                p.push(ToolCommandLogLine { stream: stream.into(), data: line.clone() });
-                if p.len() > TOOL_CMD_PENDING_MAX_LINES * 2 {
-                    let drop = p.len() - TOOL_CMD_PENDING_MAX_LINES;
-                    p.drain(..drop);
-                    if !pending_trimmed {
-                        pending_trimmed = true;
-                        log::warn!(
-                            "[nexus] 工具命令 {} 输出待发队列积压，丢弃最旧 {} 行",
-                            stream, drop
-                        );
-                    }
-                }
-                drop(p);
-                // 与 ServiceLog 的 reader 同口径：**释放缓冲锁之后**再唤醒（锁序见 LogSignal）
-                signal.notify();
-                // 收集槽只供"命令结束后合并输出"：裁剪口径与待发队列一致（留最新）
-                {
-                    let mut collected = match collected_out.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    if collected.len() >= TOOL_CMD_OUTPUT_MAX_LINES {
-                        if let Some((_, old)) = collected.pop_front() {
-                            collected_bytes -= old.len();
-                        }
-                    }
-                    collected_bytes += line.len();
-                    collected.push_back((n, line));
-                    // 字节上限（PERF-31）：从头部丢到不超上限，保留最新——与服务日志缓冲同一套
-                    while collected_bytes > TOOL_CMD_OUTPUT_MAX_BYTES {
-                        let Some((_, old)) = collected.pop_front() else { break };
-                        collected_bytes -= old.len();
-                    }
-                }
-            }
-            // 递减必须在所有 push 之后（发射线程的收尾判据依赖这个顺序）
-            alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        })
-}
 
 /// 启动/重启服务所需的配置（收成结构体，避免 7 元组串位与 clippy 的 type_complexity）。
 struct ServiceInfo {
@@ -310,65 +52,23 @@ fn get_service_info(
     db: &crate::database::Database,
     service_id: &str,
 ) -> Result<ServiceInfo, String> {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT name, command, cwd, project_id, env_vars, boot_enabled, boot_credential_mode, health_check, crash_restart, build_command, build_timeout_secs \
-             FROM services WHERE id=?1",
-            [service_id],
-            |row| Ok(ServiceInfo {
-                name: row.get("name")?,
-                command: row.get("command")?,
-                cwd: row.get("cwd")?,
-                project_id: row.get("project_id")?,
-                env_vars: row.get("env_vars")?,
-                boot_enabled: row.get::<_, i32>("boot_enabled")? != 0,
-                boot_credential_mode: row.get("boot_credential_mode")?,
-                health_check: row.get("health_check")?,
-                crash_restart: row.get::<_, i32>("crash_restart")? != 0,
-                build_command: row.get("build_command")?,
-                build_timeout_secs: row.get("build_timeout_secs")?,
-            }),
-        )
-        .map_err(|e| format!("服务不存在: {}", e))
+    // 仓储读取（SQL 在 database::services）
+    let row = db.runtime_service_row(service_id)?;
+    Ok(ServiceInfo {
+        name: row.name,
+        command: row.command,
+        cwd: row.cwd,
+        project_id: row.project_id,
+        env_vars: row.env_vars,
+        boot_enabled: row.boot_enabled,
+        boot_credential_mode: row.boot_credential_mode,
+        health_check: row.health_check,
+        crash_restart: row.crash_restart,
+        build_command: row.build_command,
+        build_timeout_secs: row.build_timeout_secs,
     })
 }
 
-/// 工具命令执行结果（output 为 stdout/stderr 按时间序合并，与 cmd 终端展示一致）
-///
-/// `Debug` 是给测试用的：`expect_err` 要求 `Ok` 那侧可打印，否则失败时只能看到一句
-/// "应当出错"——而这条路径的失败恰恰常常是"本该报错却成功了"
-#[derive(Debug, Serialize)]
-pub struct ToolCommandResult {
-    pub success: bool,
-    pub output: String,
-    pub exit_code: Option<i32>,
-}
-
-/// 工具命令输出的单行（批量事件的元素）
-#[derive(Clone, Serialize)]
-pub struct ToolCommandLogLine {
-    pub stream: String,
-    pub data: String,
-}
-
-// 切批 trait 定义在 core（批量发射器不认识 IPC DTO）；实现放在这里，
-// 避免 `core` 反向依赖 `commands`。trait 本身是 crate 可见。
-impl crate::core::logpipe::LogChunkItem for ToolCommandLogLine {
-    fn byte_len(&self) -> usize { self.data.len() }
-}
-
-/// 工具命令实时输出事件 payload（run_id 用于前端区分并发执行）
-///
-/// **批量而非逐行**（PERF-11）：一次 `emit` 的完整链路是 serde_json 序列化 → 拼 JS 脚本串
-/// → `EventLoopProxy` 跨线程 → 主线程 `ExecuteScript`。逐行发时 5000 行的构建输出 =
-/// 5000 次主线程脚本执行；这里与服务日志（`core/process.rs`）同口径按 50ms 一批摊平，
-/// IPC 次数从 O(行数) 降到 O(20/s)。前端本就有的 50ms 合帧只合并了 store 写入，
-/// 一行都省不掉 IPC——那一半补在这里。
-#[derive(Clone, Serialize)]
-pub struct ToolCommandLogBatchPayload {
-    pub run_id: String,
-    pub lines: Vec<ToolCommandLogLine>,
-}
 
 /// 运行中服务（含所属项目，供前端按项目维度判断运行状态）
 #[derive(Serialize)]
@@ -723,7 +423,8 @@ fn run_build_process(
     }
 
     let deadline = if timeout_secs > 0 {
-        Some(std::time::Instant::now() + Duration::from_secs(timeout_secs as u64))
+        // checked_add：旧库里可能存着极大的超时值，溢出会 panic（审计）。溢出时按不限制处理。
+        std::time::Instant::now().checked_add(Duration::from_secs(timeout_secs as u64))
     } else {
         None
     };
@@ -886,7 +587,7 @@ pub async fn restart_service(app: tauri::AppHandle, service_id: String) -> Resul
 /// 构建失败时服务保持停止，返回构建错误与输出尾部。
 /// 未配置构建命令时等价于普通重启。
 #[tauri::command]
-pub async fn build_and_restart_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
+pub async fn build_and_restart_service(app: tauri::AppHandle, service_id: String) -> Result<(), crate::error::AppError> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
     let info = {
         let state = app.state::<AppState>();
@@ -915,23 +616,25 @@ pub async fn build_and_restart_service(app: tauri::AppHandle, service_id: String
         state.process_mgr.stop_epoch(&service_id)
     };
     if epoch_now != stop_epoch {
-        return Err("服务在构建期间被停止，已取消构建与启动".into());
+        return Err(crate::error::AppError::new("build_cancelled", "服务在构建期间被停止，已取消构建与启动"));
     }
     build_result?;
     // 构建输出已经写进日志缓冲，启动时保留它
-    start_service_inner(app, service_id, true).await
+    start_service_inner(app, service_id, true)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// 构建并启动（用于已停止的服务）：构建成功才启动；失败返回原因，不启动。
 #[tauri::command]
-pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) -> Result<(), String> {
+pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) -> Result<(), crate::error::AppError> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
     let info = {
         let state = app.state::<AppState>();
         get_service_info(&state.db, &service_id)?
     };
     if info.build_command.trim().is_empty() {
-        return Err(format!("服务「{}」未配置重启前构建命令", info.name));
+        return Err(format!("服务「{}」未配置重启前构建命令", info.name).into());
     }
     {
         let state = app.state::<AppState>();
@@ -942,7 +645,7 @@ pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) 
             return Err(format!(
                 "服务「{}」已在运行；如需重新构建并重启，请使用「构建并重启」",
                 info.name
-            ));
+            ).into());
         }
     }
     let _build_guard = {
@@ -962,11 +665,13 @@ pub async fn build_and_start_service(app: tauri::AppHandle, service_id: String) 
         state.process_mgr.stop_epoch(&service_id)
     };
     if epoch_now != stop_epoch {
-        return Err("服务在构建期间被停止，已取消构建与启动".into());
+        return Err(crate::error::AppError::new("build_cancelled", "服务在构建期间被停止，已取消构建与启动"));
     }
     build_result?;
     // 构建输出已经写进日志缓冲，启动时保留它
-    start_service_inner(app, service_id, true).await
+    start_service_inner(app, service_id, true)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// 重启的执行段（不构建）：stop + start 两段等待 → 异步执行。
@@ -1064,372 +769,6 @@ async fn restart_service_impl(
     }).await.map_err(|e| format!("重启服务任务失败: {}", e))?
 }
 
-/// 批量启动读取的服务列。抽成常量供测试直接用真实 schema 校验列名——
-/// 列名写错只会在运行时报 "no such column"（用户点「全部启动」才炸）。
-const PROJECT_START_SELECT: &str =
-    "SELECT id, name, command, cwd, env_vars, open_port, boot_enabled, boot_credential_mode, \
-     health_check, health_required, crash_restart \
-     FROM services WHERE project_id=?1 AND enabled=1 ORDER BY sort_index";
-
-struct ProjectStartRow {
-    id: String,
-    name: String,
-    command: String,
-    cwd: String,
-    env_vars: String,
-    open_port: i32,
-    boot_enabled: bool,
-    boot_credential_mode: String,
-    health_check: String,
-    health_required: bool,
-    crash_restart: bool,
-}
-
-/// 批量启动时，本服务启动后是否要等它就绪再启动下一个。
-///
-/// 两个条件缺一不可：配置了就绪检查（None 没有可等的目标），且未关闭阻断开关。
-/// 关闭阻断只影响「全部启动」的先后节奏；运行态判定与自动重启探测仍使用同一份检查。
-fn waits_for_readiness(check: &crate::core::health::HealthCheck, health_required: bool) -> bool {
-    health_required && !matches!(check, crate::core::health::HealthCheck::None)
-}
-
-/// 就绪检查等待：只对**配置了检查**的服务生效（None 立即返回，不改变原有启动语义）。
-///
-/// 等待在上限内轮询；进程提前退出立即失败，超时带上检查描述（TCP/日志关键字），
-/// 让"卡在哪一项"能在启动结果里直接看到。
-fn wait_for_health(
-    state: &AppState,
-    project_id: &str,
-    run: u64,
-    service_id: &str,
-    check: &crate::core::health::HealthCheck,
-) -> Result<(), String> {
-    use crate::core::health::HealthCheck;
-    let Some(timeout) = crate::core::health::timeout(check) else { return Ok(()) };
-    let started = std::time::Instant::now();
-    loop {
-        // 用户已点停止：结束本轮等待（进程由 stop_project_services 负责结束），
-        // 外层循环随后也会因取消而退出——不把"被停止"记成启动失败
-        if !state.project_start.can_continue(project_id, run) {
-            return Ok(());
-        }
-        if !state.process_mgr.is_running(service_id) {
-            // 停止与进程退出存在毫秒级交错：再确认一次不是"用户停止导致"的退出
-            if !state.project_start.can_continue(project_id, run) {
-                return Ok(());
-            }
-            return Err("进程在就绪前退出".into());
-        }
-        let ready = match check {
-            HealthCheck::None => true,
-            HealthCheck::Delay { .. } => started.elapsed() >= timeout,
-            HealthCheck::Tcp { host, port, .. } => crate::core::health::tcp_ready_with_timeout(
-                host, *port, Duration::from_millis(500),
-            ),
-            HealthCheck::LogContains { pattern, .. } => {
-                // 与 get_running 同口径：只认本次运行的日志缓冲（含跟随文件的新增行），
-                // 不读文件里的历史内容，避免上一次运行的关键字让本次"秒就绪"
-                state.process_mgr.logs_contain(service_id, pattern)
-            }
-        };
-        if ready {
-            // 与 get_running 共用同一份缓存：启动等待已经确认就绪，不必下一拍再探测一次
-            state.process_mgr.mark_health_ready(service_id);
-            return Ok(());
-        }
-        if started.elapsed() >= timeout {
-            return Err(format!(
-                "就绪检查超时（{}）",
-                crate::core::health::describe(check)
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// 项目批量启动的取消控制。
-///
-/// 背景：「全部启动」按序等待就绪可能持续数分钟（jp-console 这类上限 240 秒）。
-/// 没有它时，一旦开始就无法中断——界面只能把「全部停止」禁用掉；即使调用停止，
-/// 正在跑的启动循环也会把后面的服务继续拉起。
-///
-/// 语义：
-/// - `begin`：每次批量启动领一个代次；同项目的旧代次从此视为已取消（防并发启动叠加）。
-/// - `cancel`：标记**当前**代次取消（停止项目时先调它，再停进程）。
-/// - `if_active`：把「本代次仍有效」的判定与 spawn 放在同一把锁里，
-///   保证"停止之后不会再起新服务"没有竞态窗口。
-/// - `finish`：只在当前记录仍属本代次时清理（不能误删被新启动取代后的记录）。
-#[derive(Default)]
-pub struct ProjectStartControl {
-    next_run: std::sync::atomic::AtomicU64,
-    active: std::sync::Mutex<std::collections::HashMap<String, StartRun>>,
-}
-
-struct StartRun {
-    run: u64,
-    cancelled: bool,
-}
-
-impl ProjectStartControl {
-    pub fn begin(&self, project_id: &str) -> u64 {
-        let run = self.next_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        self.lock_guard().insert(project_id.to_string(), StartRun { run, cancelled: false });
-        run
-    }
-
-    pub fn cancel(&self, project_id: &str) {
-        if let Some(state) = self.lock_guard().get_mut(project_id) {
-            state.cancelled = true;
-        }
-    }
-
-    pub fn can_continue(&self, project_id: &str, run: u64) -> bool {
-        matches!(
-            self.lock_guard().get(project_id),
-            Some(s) if s.run == run && !s.cancelled
-        )
-    }
-
-    /// 仅当本代次仍有效时执行 `f`；判定与执行在同一把锁内（见结构体说明）。
-    pub fn if_active<T>(&self, project_id: &str, run: u64, f: impl FnOnce() -> T) -> Option<T> {
-        let map = self.lock_guard();
-        match map.get(project_id) {
-            Some(s) if s.run == run && !s.cancelled => Some(f()),
-            _ => None,
-        }
-    }
-
-    pub fn finish(&self, project_id: &str, run: u64) {
-        let mut map = self.lock_guard();
-        if matches!(map.get(project_id), Some(s) if s.run == run) {
-            map.remove(project_id);
-        }
-    }
-
-    fn lock_guard(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, StartRun>> {
-        // 锁中毒时继续用内部数据：取消标记是尽力而为的控制面，不该因一次 panic 失效
-        self.active.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// 「全部启动」的结果：逐服务失败清单 + 是否被「全部停止」取消。
-///
-/// `cancelled` 必须回给调用方（UI/MCP）：被取消时后续服务没有启动，停止动作
-/// 已经关掉了项目级文件监听——调用方若还按"启动成功"去开监听，会留下
-/// "项目已停止但仍在监听、改文件可能触发重启"的残留。
-#[derive(serde::Serialize)]
-pub struct StartProjectResult {
-    pub errors: Vec<String>,
-    pub cancelled: bool,
-}
-
-/// 一键启动项目全部已启用服务。
-///
-/// 异步 + spawn_blocking：本命令会**串行** spawn 每个服务，并且先调 `running()`
-/// 为已退出进程收尸（taskkill + 最长 2s + 2×1s per 进程）。同步执行时这段工作
-/// 内联在 IPC 请求路径上，会与所有其他 invoke（含 3 秒轮询 get_running）排队，
-/// 前端点"全部启动"后整体失去响应。同族的 stop_project_services 早就隔离了。
-#[tauri::command]
-pub async fn start_project_services(app_handle: tauri::AppHandle, project_id: String) -> Result<StartProjectResult, String> {
-    if project_id.trim().is_empty() { return Err("项目ID不能为空".into()); }
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_handle.state::<AppState>();
-        // 领本轮代次：并发的重复批量启动会取代上一轮（旧轮在每次 spawn 前自动退出）。
-        // 停止项目会取消当前代次，本轮就此不再拉起后面的服务。
-        let run = state.project_start.begin(&project_id);
-        let services = state.db.with_conn(|conn| {
-            let mut stmt = conn.prepare(PROJECT_START_SELECT)
-                .map_err(|e| format!("查询项目服务列表失败: {}", e))?;
-            let rows = stmt.query_map([&project_id], |row| {
-                Ok(ProjectStartRow {
-                    id: row.get("id")?,
-                    name: row.get("name")?,
-                    command: row.get("command")?,
-                    cwd: row.get("cwd")?,
-                    env_vars: row.get("env_vars")?,
-                    open_port: row.get("open_port")?,
-                    boot_enabled: row.get::<_, i32>("boot_enabled")? != 0,
-                    boot_credential_mode: row.get("boot_credential_mode")?,
-                    health_check: row.get("health_check")?,
-                    health_required: row.get::<_, i32>("health_required")? != 0,
-                    crash_restart: row.get::<_, i32>("crash_restart")? != 0,
-                })
-            }).map_err(|e| format!("读取项目服务数据失败: {}", e))?;
-            let mut svcs = Vec::new();
-            for r in rows { svcs.push(r.map_err(|e| format!("解析项目服务数据失败: {}", e))?); }
-            Ok::<_, String>(svcs)
-        })?;
-        let mut errors = Vec::new();
-        // 已在运行的服务跳过（start 对已运行返回"已在运行中"，混在 errors 里会误报启动失败）
-        let running_ids: std::collections::HashSet<String> = state.process_mgr.running()
-            .into_iter().map(|(_, service_id, _)| service_id).collect();
-        let boot_ids = crate::commands::boot::boot_running_ids();
-        // 端口预检一轮只取一次端口表 + 进程快照：每个服务各查一次会在大项目里
-        // 反复枚举整张 TCP 表（20 个服务 = 20 次全表扫描）
-        let ports_by_pid = crate::core::ports::listening_ports_by_pid();
-        let proc_snapshot = crate::core::winproc::snapshot_processes();
-        for svc in &services {
-            // 停止已落地：后面的服务一个都不再拉起（含开机启动路由/端口预检的副作用）
-            if !state.project_start.can_continue(&project_id, run) { break; }
-            let ProjectStartRow {
-                id, name, command: cmd, cwd, env_vars, open_port, boot_enabled,
-                boot_credential_mode: boot_mode, health_check: health_raw, health_required,
-                crash_restart,
-            } = svc;
-            // 正在构建的服务跳过：构建完成后 build_and_start 会自行启动它；
-            // 此刻启动等于让服务跑在未完成的产物上（与 start_service 同一个判据）
-            if state.tool_cmds.peek(&format!("build:{}", id)).is_some() {
-                errors.push(format!("{}: 正在构建中，已跳过（构建完成后会自动启动）", name));
-                continue;
-            }
-            if boot_ids.contains(id) { continue; }
-            // 本地已在运行：直接跳过（必须排在开机启动路由之前，否则本地实例 +
-            // 开机启动配置会再起一份 boot 实例）
-            if running_ids.contains(id) { continue; }
-            // 开机启动服务：按**配置的模式**路由（manifest 按它生成；旧模式的残留条目不能带偏）
-            if *boot_enabled {
-                let configured = crate::core::boot::BootMode::parse(boot_mode)
-                    .unwrap_or(crate::core::boot::BootMode::S4u);
-                if crate::commands::boot::runner_reachable_now(configured) {
-                    if let Err(e) = crate::commands::boot::send_service_command(configured, "start", id) {
-                        errors.push(format!("{}: {}", name, e));
-                    }
-                    continue;
-                }
-                // 启动器不可达：跳过而不是落本地，否则批量启动会造出第二份进程
-                errors.push(format!("{}: 配置为开机启动，但对应启动器未运行；已跳过本地启动", name));
-                continue;
-            }
-            // 已取消开机启动，但启动器里的实例还在跑：同样不能起第二份
-            if crate::commands::boot::live_boot_service(id).is_some() {
-                errors.push(format!("{}: 仍由开机启动器运行；已跳过本地启动（先停止该实例）", name));
-                continue;
-            }
-            // 端口冲突预检：批量启动不该明知端口被占用还去 spawn（失败日志更难读）。
-            // 只跳过这一项并计入失败清单，其余服务照常启动。
-            let candidates: Vec<u16> = if *open_port > 0 {
-                vec![*open_port as u16]
-            } else {
-                state.process_mgr.last_ports(id)
-            };
-            if let Some(c) = candidates.into_iter().find_map(|port| {
-                crate::core::ports::conflict_of_with(port, &ports_by_pid, &proc_snapshot)
-            }) {
-                let who = c.occupants.iter()
-                    .map(|o| format!("{} (PID {})", o.name, o.pid))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                errors.push(format!("{}: 端口 {} 已被 {} 占用；已跳过启动", name, c.port, who));
-                continue;
-            }
-            // 环境变量非法同样计入本次批量启动的失败列表（原实现解析失败会静默忽略该服务）
-            let envs = match crate::core::process::parse_env_vars(env_vars) {
-                Ok(v) => v,
-                Err(e) => { errors.push(format!("{}: {}", name, e)); continue; }
-            };
-            let health = parse_health(health_raw);
-            // 判定与 spawn 同锁：停止若发生在这一刻前后，要么它看到这个进程并杀掉，
-            // 要么这里看到取消标记而不 spawn——不会留下"停止之后才起来"的服务
-            let started = match state.project_start.if_active(&project_id, run, || {
-                state.process_mgr.start(crate::core::process::ServiceSpawn {
-                    project_id: &project_id, service_id: id, name, command: cmd, cwd,
-                    env_vars: &envs, log_sink: log_sink(&app_handle), health_check: health.clone(),
-                    crash_restart: *crash_restart,
-                })
-            }) {
-                Some(r) => r,
-                None => break,
-            };
-            match started {
-                Ok(()) => {
-                    // 配置了就绪检查且未关闭阻断才等待；这是“依赖等待”的落点：
-                    // 前一个服务没就绪，后面的服务不启动。超时/早退只记入本次启动结果，不杀进程。
-                    // health_required=false（前后端并行）：直接启动下一个，检查仍在后台
-                    // 计算 ready/unready 供界面与自动重启探测使用。
-                    if waits_for_readiness(&health, *health_required) {
-                        if let Err(e) = wait_for_health(&state, &project_id, run, id, &health) {
-                            errors.push(format!("{}: {}", name, e));
-                        }
-                    }
-                }
-                Err(e) => errors.push(format!("{}: {}", name, e)),
-            }
-        }
-        // 结束前取取消状态：取消可能发生在最后一个服务的等待期间（循环已正常走完），
-        // 此时同样不能再让调用方去开文件监听
-        let cancelled = !state.project_start.can_continue(&project_id, run);
-        state.project_start.finish(&project_id, run);
-        Ok(StartProjectResult { errors, cancelled })
-    }).await.map_err(|e| format!("启动项目服务任务失败: {}", e))?
-}
-
-/// 停止项目全部服务（每服务清理最长数秒 × N → 异步执行避免阻塞 IPC）
-#[tauri::command]
-pub async fn stop_project_services(app: tauri::AppHandle, project_id: String) -> Result<Vec<String>, String> {
-    if project_id.trim().is_empty() { return Err("项目ID不能为空".into()); }
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        // **先取消**正在进行的批量启动，再停进程：启动循环每次 spawn 前都会检查取消标记，
-        // 并发的 spawn 与 cancel 在同一把锁内判定——停止返回后不会再有新服务被拉起。
-        state.project_start.cancel(&project_id);
-        // 进程 key 为 service_id，需查出项目下所有服务 id 逐个停止
-        let ids: Vec<String> = state.db.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT id FROM services WHERE project_id=?1")
-                .map_err(|e| format!("查询项目服务失败: {}", e))?;
-            let rows = stmt.query_map([&project_id], |row| row.get::<_, String>(0))
-                .map_err(|e| format!("读取项目服务失败: {}", e))?;
-            let mut ids = Vec::new();
-            for r in rows { ids.push(r.map_err(|e| format!("解析项目服务失败: {}", e))?); }
-            Ok::<_, String>(ids)
-        })?;
-        // runner 拥有的服务交给**拥有它的模式**的 runner 停；只有本地服务走 ProcessManager。
-        // 两边的 id 互斥（所有权唯一），因此可以安全地拆开处理。
-        let mut errors: Vec<String> = Vec::new();
-        let mut local_ids: Vec<String> = Vec::new();
-        for id in ids {
-            // 启动器可达走命令队列；失联时按 state 里的 PID 兜底结束（同一套口径）。
-            // 每个 id 都再过一遍本地清理：历史上双开过时两边都要停，表里没有就是 no-op。
-            if let Err(e) = crate::commands::boot::stop_boot_service(&id) {
-                errors.push(format!("{}: {}", id, e));
-            }
-            local_ids.push(id);
-        }
-        // 停止全部：**一轮只取一次进程快照 + 并行停止**（PERF-21 / PERF-20①）。
-        //
-        // 串行版本的墙钟最坏是 5s × 服务数（单服务收尸尾段：2s 等子进程 + 三个 1s 等 reader），
-        // 18 个服务 ≈ 90s，而这期间界面没有任何进度反馈。各服务的清理互不依赖（各自持自己的
-        // 生命周期锁，进程表只在摘表时短暂加锁），可以并行；快照取在**杀任何东西之前**，
-        // 后代与父进程的链按原始快照判定，也顺带把"每服务各枚举一次全系统进程表"降成一次。
-        //
-        // 错误照旧**逐个收集**（原实现 `let _ = stop(id)` 丢弃错误，命令恒返回成功，
-        // 用户看到"已停止"而进程还在跑）。
-        let snapshot = crate::core::winproc::snapshot_processes();
-        errors.extend(std::thread::scope(|scope| {
-            let handles: Vec<_> = local_ids
-                .iter()
-                .map(|id| {
-                    let mgr = &state.process_mgr;
-                    let snap: &[crate::core::winproc::ProcEntry] = &snapshot;
-                    scope.spawn(move || {
-                        mgr.stop_with_snapshot(id, Some(snap))
-                            .err()
-                            .map(|e| format!("{}: {}", id, e))
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect::<Vec<_>>()
-        }));
-        for e in &errors {
-            log::warn!("[nexus] 停止服务失败: {}", e);
-        }
-        // 停止项目级文件监听（项目停止 = 总开关，所有服务监听一并关闭）
-        if let Err(e) = state.file_watcher.stop_watching(&project_id) {
-            log::warn!("[nexus] 停止项目文件监听失败: {}", e);
-            errors.push(format!("文件监听: {}", e));
-        }
-        Ok(errors)
-    }).await.map_err(|e| format!("停止项目服务任务失败: {}", e))?
-}
 
 /// 运行状态总览：运行中 + 意外失败（前端分别渲染运行态与失败态）
 ///
@@ -1453,17 +792,60 @@ pub async fn get_running(app: tauri::AppHandle) -> Result<ProcessStatus, String>
         };
         // 一次快照 + 一次端口表，给所有服务一起映射（不要每个服务各查一次）
         let proc_snapshot = crate::core::winproc::snapshot_processes();
+        // 子进程索引也一次建好、所有 root 共用（审计：旧实现每个 root 重建一次）
+        let children_index = crate::core::winproc::children_index(&proc_snapshot);
         let ports_by_pid = crate::core::ports::listening_ports_by_pid();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
+        // 审计：未就绪的 TCP 健康检查原本在 map 闭包里**串行**探测（最坏 服务数×300ms）。
+        // 先并发探测所有候选（std::thread::scope 借用 details），结果按 index 给 evaluate_phase 用。
+        let tcp_results: Vec<Option<bool>> = {
+            let probes: Vec<(usize, &str, u16)> = details
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| !d.health_ready)
+                .filter_map(|(i, d)| match &d.health_check {
+                    HealthCheck::Tcp { host, port, .. } => Some((i, host.as_str(), *port)),
+                    _ => None,
+                })
+                .collect();
+            let mut results: Vec<Option<bool>> = vec![None; details.len()];
+            if !probes.is_empty() {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = probes
+                        .iter()
+                        .map(|&(i, host, port)| {
+                            scope.spawn(move || {
+                                (
+                                    i,
+                                    crate::core::health::tcp_ready_with_timeout(
+                                        host,
+                                        port,
+                                        Duration::from_millis(300),
+                                    ),
+                                )
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        if let Ok((i, ok)) = h.join() {
+                            results[i] = Some(ok);
+                        }
+                    }
+                });
+            }
+            results
+        };
+
         let mut running: Vec<RunningService> = details.into_iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(idx, d)| {
                 let mut pids = d.pids.clone();
                 for root in &d.pids {
-                    pids.extend(crate::core::winproc::descendants(*root, &proc_snapshot));
+                    pids.extend(crate::core::winproc::descendants_in(*root, &children_index));
                 }
                 pids.sort_unstable();
                 pids.dedup();
@@ -1473,9 +855,7 @@ pub async fn get_running(app: tauri::AppHandle) -> Result<ProcessStatus, String>
                     "ready"
                 } else {
                     let tcp_ok = || match &d.health_check {
-                        HealthCheck::Tcp { host, port, .. } => crate::core::health::tcp_ready_with_timeout(
-                            host, *port, Duration::from_millis(300),
-                        ),
+                        HealthCheck::Tcp { .. } => tcp_results[idx].unwrap_or(false),
                         _ => false,
                     };
                     let log_ok = || match &d.health_check {
@@ -1543,7 +923,7 @@ pub async fn get_running(app: tauri::AppHandle) -> Result<ProcessStatus, String>
                 let mut pids = Vec::new();
                 if let Some(pid) = info.pid {
                     pids.push(pid);
-                    pids.extend(crate::core::winproc::descendants(pid, &proc_snapshot));
+                    pids.extend(crate::core::winproc::descendants_in(pid, &children_index));
                 }
                 running.push(RunningService {
                     service_id: info.service_id,
@@ -1571,450 +951,6 @@ pub async fn get_running(app: tauri::AppHandle) -> Result<ProcessStatus, String>
     }).await.map_err(|e| format!("获取运行状态任务失败: {}", e))?
 }
 
-// ─── 崩溃自动重启（本地服务）──────────────────────────────────
-//
-// 与文件监听自动重启（前端 autoRestart.ts）分工：文件变更归前端（它知道"代码还在变"），
-// 进程自己死了归这里。规则与预算在 core::restart_policy（开机启动器共用同一份）。
-
-/// 启动崩溃自动重启监督线程。
-///
-/// 为什么必须在后端：界面最小化/隐藏时 WebView2 会节流 setInterval（≥1 分钟），
-/// 崩溃判定与自动拉起不能依赖前端轮询。这个线程只做决策，真正重启走
-/// `ProcessManager::auto_restart`（生命周期锁内复核失败记录）。
-pub(crate) fn spawn_auto_restart_thread(app: tauri::AppHandle) {
-    std::thread::Builder::new()
-        .name("nexus-auto-restart".into())
-        .spawn(move || {
-            let mut supervisor = crate::core::auto_restart::AutoRestartSupervisor::new();
-            // 已通知过的失败指纹（service_id → 失败时间戳）：同一条失败只弹一次系统通知。
-            // 放在线程里而不是 `core`：core 不认识 Tauri/系统通知。
-            let mut notified_failures: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            let mut primed = false;
-            let mut ticks: u64 = 0;
-            loop {
-                std::thread::sleep(Duration::from_millis(1000));
-                // 应用正在退出：不得再拉起新进程（stop_all 刚刚清空进程表）
-                if crate::commands::app::exit_in_progress() {
-                    break;
-                }
-                let Some(state) = app.try_state::<AppState>() else { break };
-                auto_restart_tick(
-                    &app, &state, &mut supervisor, &mut notified_failures, &mut primed, ticks,
-                );
-                ticks = ticks.wrapping_add(1);
-            }
-        })
-        .map(|_| log::info!("[nexus] 崩溃自动重启监督线程已启动"))
-        .unwrap_or_else(|e| {
-            // 起不来时服务仍能手动启停，只是崩溃后停在失败态——必须留痕
-            log::warn!("[nexus] 崩溃自动重启监督线程启动失败（崩溃服务将只停留在失败态）: {}", e);
-        });
-}
-
-/// 这次失败是否值得发系统通知（纯函数，单测覆盖）。
-///
-/// 只在**最终失败**时通知，避免崩溃循环里每次重启都弹一条：
-/// - 开机启动服务的失败记录是最终态（runner 自动重启期间 phase 是 `restarting`）；
-/// - 本地服务只有关闭了崩溃自动重启时才是最终态；开着的话，重试用尽由
-///   `service-auto-restart` 事件负责。
-fn should_notify_failure(f: &crate::core::process::FailedService) -> bool {
-    f.source == "boot" || !f.crash_restart
-}
-
-/// 新失败 → 系统通知（窗口不在前台时才真的发；前台由应用内失败卡片承担）。
-///
-/// 只通知**最终失败**：
-/// - 开机启动服务进了失败表就是最终态（runner 自动重启期间 phase 是 `restarting`）；
-/// - 本地服务只在关闭了崩溃自动重启时才是最终态；开着的话，重试用尽由
-///   `service-auto-restart` 事件负责。
-///
-/// `notified_failures` 按 `(service_id, timestamp)` 去重：同一失败在后续轮询里补齐
-/// 端口冲突等字段不会重复弹。第一拍只做种子、不通知——应用启动时已存在的失败
-/// （例如开机服务上次就失败了）在界面上能看到，不该每次启动都弹一遍。
-fn notify_new_failures(
-    app: &tauri::AppHandle,
-    failed: &[crate::core::process::FailedService],
-    notified_failures: &mut std::collections::HashMap<String, String>,
-    primed: &mut bool,
-) {
-    let first_snapshot = !*primed;
-    for f in failed {
-        if notified_failures.get(&f.service_id).map(|t| t == &f.timestamp).unwrap_or(false) {
-            continue;
-        }
-        notified_failures.insert(f.service_id.clone(), f.timestamp.clone());
-        if first_snapshot {
-            continue;
-        }
-        if !should_notify_failure(f) {
-            continue;
-        }
-        let name = if f.service_name.is_empty() { &f.service_id } else { &f.service_name };
-        let code = f.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-        let title = format!("服务「{}」运行失败", name);
-        let body = format!("退出码 {}；失败输出已保留在应用内的日志面板。", code);
-        if let Err(e) = crate::commands::notify::notify_if_background(app, "error", &title, &body) {
-            log::warn!("[nexus] 发送失败系统通知失败（{}）: {}", name, e);
-        }
-    }
-    *primed = true;
-}
-
-fn auto_restart_tick(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    supervisor: &mut crate::core::auto_restart::AutoRestartSupervisor,
-    notified_failures: &mut std::collections::HashMap<String, String>,
-    primed: &mut bool,
-    ticks: u64,
-) {
-    // 退出流程已开始：stop_all 正在清场，绝不能再拉起新进程
-    if crate::commands::app::exit_in_progress() {
-        return;
-    }
-    // 第一拍先 tick：把启动时已存在的失败捞出来做"已通知"种子，避免历史失败在启动后
-    // 被当成新失败弹一遍。之后仅在生命周期心跳线程创建失败时兜底 tick（会留 warn）。
-    if !*primed
-        || !crate::core::process::LIFECYCLE_TICKER_ALIVE
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        state.process_mgr.tick();
-    }
-    let mut failed = state.process_mgr.failed();
-    // 开机启动服务的失败也在这里统一发通知：它的 state.json 只有 get_running
-    // （前端轮询，隐藏时会节流）会读。每 3 拍读一次，代价与前端 3 秒轮询同量级。
-    if ticks.is_multiple_of(3) {
-        failed.extend(crate::commands::boot::boot_failed_services());
-    }
-    notify_new_failures(app, &failed, notified_failures, primed);
-    // 运行表只取 (id, 启动时刻)：监督器用它判断服务是否已重新跑起来
-    let running: Vec<(String, u64)> = state
-        .process_mgr
-        .snapshot_running_detail()
-        .into_iter()
-        .map(|d| (d.service_id, d.started_at))
-        .collect();
-    let actions = supervisor.poll(
-        &failed,
-        &running,
-        crate::core::restart_policy::now_millis(),
-    );
-    for action in actions {
-        match action {
-            crate::core::auto_restart::AutoRestartAction::Restart(plan) => {
-                execute_auto_restart(app, state, plan)
-            }
-            crate::core::auto_restart::AutoRestartAction::GiveUp(plan) => {
-                report_auto_restart_give_up(app, state, plan)
-            }
-        }
-    }
-}
-
-fn execute_auto_restart(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    plan: crate::core::auto_restart::RestartPlan,
-) {
-    let service_id = plan.service_id;
-    let info = match get_service_info(&state.db, &service_id) {
-        Ok(info) => info,
-        Err(e) => {
-            // 服务被删/库损坏：没有可启动的配置，留在失败态即可
-            log::warn!("[nexus] 自动重启 {} 跳过：{}", service_id, e);
-            return;
-        }
-    };
-    // 开机启动器才是它的所有者：本地监督器拉起会出现第二份实例。
-    // （服务配置为 boot_enabled 但历史上在本地跑过时，也可能走到这里。）
-    if info.boot_enabled || crate::commands::boot::live_boot_service(&service_id).is_some() {
-        log::info!(
-            "[nexus] 自动重启 {} 跳过：服务由开机启动器管理（本地不重复拉起）",
-            service_id
-        );
-        return;
-    }
-    // 排期之后用户又关掉了开关：失败记录里存的是当时的值，必须在执行前再查一次库。
-    // （正在运行的实例由 update_service 即时同步；这里兜住"已失败、无进程表项"的情况。）
-    if !info.crash_restart {
-        log::info!("[nexus] 自动重启 {} 跳过：服务已关闭崩溃自动重启", service_id);
-        return;
-    }
-    let envs = match crate::core::process::parse_env_vars(&info.env_vars) {
-        Ok(envs) => envs,
-        Err(e) => {
-            log::warn!("[nexus] 自动重启 {} 跳过：环境变量解析失败: {}", service_id, e);
-            state
-                .process_mgr
-                .append_system_line(&service_id, format!("自动重启失败：{}", e));
-            emit_auto_restart_notice(app, &service_id, &info.name, "failed", plan.attempt, &e);
-            return;
-        }
-    };
-    let uptime_secs = plan.uptime_ms.unwrap_or(0) / 1000;
-    let code = plan.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-    let note = format!(
-        "自动重启（第 {} 次）：上次运行意外退出（退出码: {}，运行 {} 秒）；崩溃日志保留在下方",
-        plan.attempt, code, uptime_secs
-    );
-    log::info!(
-        "[nexus] 自动重启服务 {} ({})：第 {}/{} 次，上次退出码={:?}，运行 {:?}ms",
-        service_id, info.name, plan.attempt,
-        crate::core::restart_policy::MAX_RESTARTS, plan.exit_code, plan.uptime_ms
-    );
-    let started = state.process_mgr.auto_restart(
-        crate::core::process::ServiceSpawn {
-            project_id: &info.project_id,
-            service_id: &service_id,
-            name: &info.name,
-            command: &info.command,
-            cwd: &info.cwd,
-            env_vars: &envs,
-            log_sink: log_sink(app),
-            health_check: parse_health(&info.health_check),
-            crash_restart: info.crash_restart,
-        },
-        &plan.failure_timestamp,
-        note,
-    );
-    match started {
-        Ok(true) => {}
-        Ok(false) => log::info!(
-            "[nexus] 自动重启 {} 跳过：失败记录已被用户/文件监听抢先处理",
-            service_id
-        ),
-        Err(e) => {
-            // 两种失败形态：spawn 失败会由 start 写回一条新的失败记录（运行时长不可知 →
-            // 不会再次进入崩溃重启）；工作目录为空等早退则不会。统一补一条，保证卡片上
-            // 看得见"失败"，而不是服务凭空消失、只剩一条日志。
-            log::warn!("[nexus] 自动重启服务 {} 失败: {}", service_id, e);
-            state.process_mgr.record_auto_restart_failure(&service_id, &info.name);
-            state
-                .process_mgr
-                .append_system_line(&service_id, format!("自动重启失败：{}", e));
-            emit_auto_restart_notice(app, &service_id, &info.name, "failed", plan.attempt, &e);
-            let title = format!("服务「{}」自动重启失败", info.name);
-            if let Err(ne) = crate::commands::notify::notify_if_background(app, "error", &title, &e) {
-                log::warn!("[nexus] 发送自动重启失败通知失败: {}", ne);
-            }
-        }
-    }
-}
-
-fn report_auto_restart_give_up(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    plan: crate::core::auto_restart::GiveUpPlan,
-) {
-    let name = get_service_info(&state.db, &plan.service_id)
-        .map(|info| info.name)
-        .unwrap_or_else(|_| plan.service_id.clone());
-    let note = format!(
-        "自动重启已用尽（{} 分钟内 {} 次），不再自动重启；日志保留下方，请检查后手动处理",
-        crate::core::restart_policy::WINDOW_MS / 60_000,
-        plan.attempts
-    );
-    state.process_mgr.append_system_line(&plan.service_id, note.clone());
-    log::warn!("[nexus] 服务 {} {}", plan.service_id, note);
-    emit_auto_restart_notice(app, &plan.service_id, &name, "gave_up", plan.attempts, &note);
-    // 通知由后端发：窗口隐藏时前端事件监听虽然通常还在，但 WebView 被节流/挂起时
-    // 不该让"重试用尽"这种关键事件跟着丢。
-    let title = format!("服务「{}」自动重启已停止", name);
-    if let Err(e) = crate::commands::notify::notify_if_background(app, "error", &title, &note) {
-        log::warn!("[nexus] 发送自动重启停止通知失败: {}", e);
-    }
-}
-
-/// 自动重启相关事件：前端只在"用尽/启动失败"时提示用户，成功的重启是静默的
-/// （崩溃循环里每次弹一条会淹没界面）。
-#[derive(Clone, serde::Serialize)]
-pub(crate) struct AutoRestartNotice {
-    pub(crate) service_id: String,
-    pub(crate) service_name: String,
-    /// gave_up = 预算用尽；failed = 这次自动重启本身没成功
-    pub(crate) status: &'static str,
-    pub(crate) attempts: u32,
-    pub(crate) error: String,
-}
-
-fn emit_auto_restart_notice(
-    app: &tauri::AppHandle,
-    service_id: &str,
-    service_name: &str,
-    status: &'static str,
-    attempts: u32,
-    error: &str,
-) {
-    if let Err(e) = app.emit(
-        "service-auto-restart",
-        AutoRestartNotice {
-            service_id: service_id.to_string(),
-            service_name: service_name.to_string(),
-            status,
-            attempts,
-            error: error.to_string(),
-        },
-    ) {
-        log::warn!(
-            "[nexus] 自动重启事件发送失败（前端可能尚未注册监听）: {}",
-            e
-        );
-    }
-}
-
-/// 启动前检查端口冲突：优先用配置的 open_port；未配置时用该服务上次实际监听的端口。
-///
-/// 返回 None = 没有冲突（可以放心启动）。返回 Some 时前端展示占用进程，并给
-/// 「结束占用进程 / 仍然尝试 / 打开占用者目录」三个处置。
-///
-/// 为什么放在后端算：open_port 在库里、上次监听端口在 ProcessManager 内存里，
-/// 前端拿不到一致的结果；而端口表与进程快照也都在后端。
-#[tauri::command]
-pub async fn check_service_start_conflict(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<Option<crate::core::ports::PortConflict>, String> {
-    if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        // 已在本地运行：不报端口冲突（端口就是它自己的），让 start 走原有的
-        // "已在运行中"提示，避免用户把正在工作的自己当成占用者杀掉
-        if state.process_mgr.is_running(&service_id) {
-            return Ok(None);
-        }
-        // 开机启动器拥有它时同理：start 会路由到启动器或返回"已由启动器运行"的
-        // 明确提示；不能把它自己拉起的进程当成占用者
-        if crate::commands::boot::live_boot_service(&service_id).is_some() {
-            return Ok(None);
-        }
-        let open_port: i32 = state.db.with_conn(|conn| {
-            conn.query_row("SELECT open_port FROM services WHERE id=?1", [&service_id], |r| r.get(0))
-                .map_err(|e| format!("服务不存在或读取端口失败: {}", e))
-        })?;
-        let candidates: Vec<u16> = if open_port > 0 {
-            vec![open_port as u16]
-        } else {
-            // 未配置打开端口：用最近一次实际监听的端口（内存记录，停止后保留）
-            state.process_mgr.last_ports(&service_id)
-        };
-        for port in candidates {
-            if let Some(conflict) = crate::core::ports::conflict_of(port) {
-                log::info!(
-                    "[nexus] 启动前端口冲突: service={}, port={}, occupants={:?}",
-                    service_id, port,
-                    conflict.occupants.iter().map(|o| (o.pid, o.name.as_str())).collect::<Vec<_>>()
-                );
-                return Ok(Some(conflict));
-            }
-        }
-        Ok(None)
-    }).await.map_err(|e| format!("检查端口占用任务失败: {}", e))?
-}
-
-/// 结束占用指定端口的进程。
-///
-/// **安全边界**：
-/// - 只允许结束"当前确实在监听该端口"的进程（调用时复核，防 PID 复用时误杀无辜）；
-/// - 拒绝 Nexus 自身与 PID 0/≤4 的系统进程；
-/// - 终止动作本身就是用户在前端确认过的（原生确认弹窗），不是静默后台行为。
-///
-/// 杀完会等端口真正释放（最多 1.5s）再返回：taskkill 返回不等于内核已回收监听 socket，
-/// 立即启动新服务仍可能撞上同一个端口。
-#[tauri::command]
-pub async fn kill_port_occupant(port: u16, pid: u32) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if port == 0 {
-            return Err("端口不能为 0".into());
-        }
-        if pid <= 4 {
-            return Err(format!("PID {} 是系统进程，不能结束", pid));
-        }
-        if pid == std::process::id() {
-            return Err("不能结束 Nexus 自身".into());
-        }
-        let port_owned_by = |port: u16, pid: u32| {
-            crate::core::ports::listening_ports_by_pid()
-                .get(&pid)
-                .map(|ports| ports.contains(&port))
-                .unwrap_or(false)
-        };
-        // 复核：从"检查冲突"到"用户点结束"之间，占用者可能已经退出、PID 也可能被复用。
-        // 已不再监听 = 用户的目的已经达成（幂等成功），**绝不能**按 pid 去杀一个
-        // 可能已被系统复用的无关进程。
-        if !port_owned_by(port, pid) {
-            log::info!("[nexus] 端口 {} 的占用进程 PID {} 已不再监听，跳过结束", port, pid);
-            return Ok(());
-        }
-        // **先持有进程句柄再杀**：句柄存在期间进程对象不会被回收、PID 不会被系统复用。
-        // 只按快照里的 PID 去 taskkill，存在"复核通过 → 进程退出 → PID 被复用"的竞态，
-        // 那时杀掉的会是一棵无关进程树。打不开句柄（受保护/无权限）就不杀，交回用户处理。
-        let _pin = match crate::core::winproc::OwnedProcess::open(pid) {
-            Some(pin) => pin,
-            None => {
-                if port_owned_by(port, pid) {
-                    return Err(format!(
-                        "无法打开占用进程 PID {}（可能受保护或无权限），请手动结束它",
-                        pid
-                    ));
-                }
-                return Ok(());
-            }
-        };
-        // 持有句柄后再复核一次（开句柄前它仍可能在退出）
-        if !port_owned_by(port, pid) {
-            return Ok(());
-        }
-        if let Err(e) = crate::core::process::kill_process_tree(pid) {
-            // kill 失败但进程已经自己退出 = 目标已达成；仍占着端口才报错
-            if port_owned_by(port, pid) {
-                return Err(format!("结束占用进程失败: {}", e));
-            }
-        }
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(50));
-            if !port_owned_by(port, pid) {
-                log::info!("[nexus] 已结束端口占用进程: port={}, pid={}", port, pid);
-                return Ok(());
-            }
-        }
-        Err(format!("进程已结束，但端口 {} 仍被占用（可能被其它进程接管）", port))
-    }).await.map_err(|e| format!("结束占用进程任务失败: {}", e))?
-}
-
-/// 在资源管理器中定位端口占用者的可执行文件。
-///
-/// 为什么参数是 (port, pid) 而不是路径：占用者的路径由**后端**从进程句柄解析，
-/// 前端传路径会绕过文件白名单（占用者在项目外，`open_in_explorer` 本来就会被拒）。
-/// 复核 (port, pid) 关系后只打开"确实在监听该端口"的那个进程，不接受任意路径。
-#[tauri::command]
-pub fn open_port_occupant(port: u16, pid: u32) -> Result<(), String> {
-    if port == 0 || pid == 0 {
-        return Err("端口或进程 ID 无效".into());
-    }
-    let owns = crate::core::ports::listening_ports_by_pid()
-        .get(&pid)
-        .map(|ports| ports.contains(&port))
-        .unwrap_or(false);
-    if !owns {
-        return Err(format!("PID {} 已不再监听端口 {}，请重新检查", pid, port));
-    }
-    // 同 kill：先持有句柄钉住进程对象，避免"复核后 PID 被复用"时定位到另一个程序
-    let _pin = crate::core::winproc::OwnedProcess::open(pid)
-        .ok_or_else(|| format!("无法打开占用进程 PID {}（权限不足或进程已退出）", pid))?;
-    // 句柄期间 PID 不会被复用，但进程可能刚刚退出——再确认一次端口归属
-    let still_owns = crate::core::ports::listening_ports_by_pid()
-        .get(&pid)
-        .map(|ports| ports.contains(&port))
-        .unwrap_or(false);
-    if !still_owns {
-        return Err(format!("PID {} 已不再监听端口 {}，请重新检查", pid, port));
-    }
-    let path = crate::core::winproc::process_image_path(pid)
-        .ok_or_else(|| format!("拿不到 PID {} 的可执行文件路径（权限不足或进程已退出）", pid))?;
-    log::info!("[nexus] 定位端口占用者: port={}, pid={}, exe={}", port, pid, path);
-    crate::commands::editor::reveal_in_file_manager(std::path::Path::new(&path))
-}
 
 /// 读取服务的日志快照。
 ///
@@ -2041,387 +977,12 @@ pub async fn get_service_logs(app: tauri::AppHandle, service_key: String) -> Res
     }).await.map_err(|e| format!("读取服务日志任务失败: {}", e))?
 }
 
-/// 执行工具命令（流式输出 + 结束返回完整结果）
-///
-/// - 输出逐行经 `ToolCmdLogSink` 发到 `tool-command-log-batch` 事件（run_id 区分），前端实时展示
-/// - 命令结束后一次性返回完整 stdout/stderr（与事件内容等价，兜底保证完整）
-/// - 同步命令在主线程执行会阻塞所有 IPC，改为异步 + spawn_blocking 隔离线程
-///
-/// 本命令只负责"从库里取出要跑什么"；执行本身在 `execute_tool_command`（可测）
-#[tauri::command]
-pub async fn run_tool_command(
-    state: State<'_, AppState>,
-    app_handle: tauri::AppHandle,
-    service_id: String,
-    command_id: String,
-    run_id: String,
-) -> Result<ToolCommandResult, String> {
-    if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
-    if command_id.trim().is_empty() { return Err("命令ID不能为空".into()); }
-    if run_id.trim().is_empty() { return Err("run_id 不能为空".into()); }
-
-    // 获取服务信息和工具命令
-    let (service_name, _command, cwd, project_id, tool_commands_json) = state.db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT name, command, cwd, project_id, tool_commands FROM services WHERE id=?1",
-            [&service_id],
-            |row| Ok((
-                row.get::<_, String>("name")?,
-                row.get::<_, String>("command")?,
-                row.get::<_, String>("cwd")?,
-                row.get::<_, String>("project_id")?,
-                row.get::<_, String>("tool_commands")?,
-            )),
-        )
-        .map_err(|e| format!("服务不存在: {}", e))
-    })?;
-
-    // 解析工具命令列表
-    let tool_commands: Vec<crate::models::ToolCommand> = serde_json::from_str(&tool_commands_json)
-        .map_err(|e| format!("解析工具命令失败: {}", e))?;
-
-    // 查找指定的工具命令
-    let tool_cmd = tool_commands.iter()
-        .find(|tc| tc.id == command_id)
-        .ok_or_else(|| format!("工具命令不存在: {}", command_id))?
-        .clone();
-
-    log::info!("[nexus] 执行工具命令: {}:{} -> {} (cmd={:?}, cwd={:?})",
-        project_id, service_name, tool_cmd.name, crate::core::process::mask_command(&tool_cmd.command), cwd);
-
-    // 超时按命令配置：缺省 60s（防长驻命令挂死）；0 = 不限制（长构建）；正数 = 该秒数。
-    // 超时/手动停止都走 kill_process_tree（见 execute_tool_command / stop_tool_command）
-    let timeout = match tool_cmd.timeout_secs {
-        Some(0) => None,
-        Some(secs) => Some(Duration::from_secs(secs)),
-        None => Some(TOOL_COMMAND_TIMEOUT),
-    };
-    // Job Object 句柄：工具命令子进程也必须加入共享清理域，否则应用被强杀/崩溃时
-    // 长构建（timeout_secs=0/1800）会继续占用端口与 CPU（标准 §2.11：Windows 上所有子进程入 Job）
-    #[cfg(windows)]
-    let job = state.process_mgr.job_arc();
-    #[cfg(not(windows))]
-    let job: Option<JobHandle> = None;
-
-    execute_tool_command(
-        state.tool_cmds.clone(),
-        job,
-        tool_log_sink(&app_handle),
-        tool_cmd.command,
-        cwd,
-        timeout,
-        run_id,
-    ).await
-}
-
-/// 工具命令的执行核心（ARCH-25：把不可测的四样东西变成参数）。
-///
-/// 与 Tauri 命令分开的理由：命令签名带 `State<AppState>` / `AppHandle`，测试构造不出来——
-/// 而这条路径恰恰有四段失败史（原子占位 / 早退回收 / 超时 pid 复核 / SEC-11 复核），
-/// 此前一段测试都没有。这里把**运行表、Job 句柄、输出发送端**全部注入，
-/// 命令体只剩"从库里取出要跑什么"。
-///
-/// 参数刚好 7 个（clippy 的门槛），再要加东西应当先想"它是不是该并入既有参数"。
-pub(crate) async fn execute_tool_command(
-    table: ToolCmdTable,
-    job: Option<JobHandle>,
-    log_sink: ToolCmdLogSink,
-    cmd_str: String,
-    cwd: String,
-    timeout: Option<Duration>,
-    run_id: String,
-) -> Result<ToolCommandResult, String> {
-    // run_id 是运行表的 key：占用检查与登记必须原子完成（见 ToolCmdTable::reserve）——
-    // 原来"先查重、spawn 后再 insert"中间隔着进程创建，同 run_id 并发时后者会覆盖前者
-    let run_guard = table.reserve(&run_id)?;
-
-    // 在线程池中执行命令，避免阻塞主线程（长命令如 npm run build 会冻结整个 UI）
-    // 输出由双线程逐行读取并交给 sink（前端实时展示），主线程只等进程退出拿退出码
-    let run_id_exec = run_id.clone(); // 闭包 move 用；外层 run_id 保留给超时/清理分支
-    let exec = async {
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut cmd = crate::core::process::build_command(&cmd_str);
-            if !cwd.is_empty() {
-                cmd.current_dir(&cwd);
-            }
-            let child = cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("执行命令失败: {}", e))?;
-            // 登记 pid 与启动时间（stop_tool_command / 超时兜底据此按 run_id 终止进程树）
-            run_guard.set_pid(child.id());
-            // 守卫随 child 一起进 run_tool_child：它任意返回路径（含 `?` 早退）都会清理表项
-            run_tool_child(child, run_guard, job, log_sink, run_id_exec)
-        }).await.map_err(|e| format!("命令执行任务失败: {}", e))?
-    };
-    // 可选超时：None（配置 0）= 不限制，等待命令自然结束
-    let result = match timeout {
-        Some(d) => tokio::time::timeout(d, exec).await,
-        None => Ok(exec.await),
-    };
-    let result = match result {
-        Ok(inner) => inner?,
-        Err(_) => {
-            // 超时：终止命令进程树，避免后台残留（已发到前端的那部分输出仍保留）。
-            // pid 取自运行表（spawn 成功即登记）；若命令仍在阻塞池排队（尚未 spawn，
-            // 表里是 pid=0 的占位）则取不到可杀目标——命令随后仍会照常启动（无法拦截），
-            // 如实告知而非谎报"已终止"
-            let pid = table.peek(&run_id).map(|e| e.pid).filter(|p| *p != 0);
-            let secs = timeout.map(|d| d.as_secs()).unwrap_or(0);
-            return match pid {
-                Some(p) => {
-                    // 与 stop_tool_command 同口径：pid 身份复核后再杀，避免 pid 复用误杀
-                    let identity_ok = table.peek(&run_id)
-                        .and_then(|e| e.started_at)
-                        .map(|t| crate::core::process::process_start_time_millis(p) == Some(t))
-                        .unwrap_or(true);
-                    if identity_ok {
-                        // 终止失败必须说出来（CQ-25）：杀不掉时命令仍在跑，而这句话里写着
-                        // "已终止"——只报成功就是撒谎。原实现把 taskkill 的错误吞在 core 里
-                        let kill_note = match crate::core::process::kill_process_tree(p) {
-                            Ok(()) => String::new(),
-                            Err(e) => format!("（终止失败：{}）", e),
-                        };
-                        Err(format!(
-                            "命令执行超时（{} 秒），已终止{}。长构建类命令请在工具命令上配置更长的超时（或 0 = 不限制）",
-                            secs, kill_note
-                        ))
-                    } else {
-                        Err(format!("命令执行超时（{} 秒），且 pid {} 已被系统复用——未执行终止，请检查是否有残留进程", secs, p))
-                    }
-                }
-                None => Err(format!("命令执行超时（{} 秒），且未能取得进程 ID——命令可能仍在启动队列中，请留意是否残留运行", secs)),
-            };
-        }
-    };
-    // 正常结束：运行表由 RunTableGuard 在阻塞任务返回时清理（此处不再手动 remove）
-
-    let (status, output) = result;
-    Ok(ToolCommandResult {
-        success: status.success(),
-        output,
-        exit_code: status.code(),
-    })
-}
-
-/// spawn 之后的收尾段：纳管 → 接管两个管道 → 起读取/发射线程 → 等退出 → 按序号合并输出。
-///
-/// 从命令闭包里抽出来（ARCH-25）有两个理由：
-/// ① 闭包只剩"起进程"一件事，读取/发射这一大段与它无关；
-/// ② **`kill_then` 那条早退路径终于可达**——测试传一个没接管管道的 child 就能走到它。
-///    而那条路径正是历史 bug 的现场：`child` 直接 drop → 进程"存活但已从运行表摘除"，
-///    `stop_tool_command` 再也找不到它（进程树会一直跑下去）。
-///
-/// `run_guard` 由本函数持有到返回为止：表项的回收时机就是"命令跑完（或早退）"这一刻。
-fn run_tool_child(
-    mut child: std::process::Child,
-    run_guard: RunTableGuard,
-    job: Option<JobHandle>,
-    log_sink: ToolCmdLogSink,
-    run_id: String,
-) -> Result<(std::process::ExitStatus, String), String> {
-    #[cfg(windows)]
-    if let Some(job) = &job {
-        if let Err(e) = job.assign_child(&child) {
-            log::warn!("[nexus] 工具命令进程未纳入 Job Object（Nexus 异常退出时可能残留）: {}", e);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = &job;
-    // 守卫**绝不能**提前 drop：它一 drop 表项就没了，超时/停止分支再也取不到 pid。
-    // 下划线前缀只表示"不直接使用"，绑定仍然活到函数结束
-    let _guard = run_guard;
-
-    let stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => return kill_then(&mut child, "无法获取 stdout".to_string()),
-    };
-    let stderr = match child.stderr.take() {
-        Some(s) => s,
-        None => return kill_then(&mut child, "无法获取 stderr".to_string()),
-    };
-
-    // stdout/stderr 各起一个读取线程：逐行入待发缓冲 + 收集 (序号, 行)
-    // 序号为全局递增计数，结束时按序号合并，还原两流的真实交错顺序
-    let out = ToolCmdOutput {
-        pending: Arc::new(std::sync::Mutex::new(Vec::new())),
-        readers_alive: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
-        signal: Arc::new(crate::core::process::LogSignal::new()),
-        seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-    let stdout_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
-    let stderr_collected: CollectedLines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
-    let stdout_handle = match spawn_stream_reader(
-        &out,
-        "stdout",
-        Box::new(stdout),
-        Arc::clone(&stdout_collected),
-    ) {
-        Ok(h) => h,
-        Err(e) => return kill_then(&mut child, format!("创建 stdout 读取线程失败: {}", e)),
-    };
-    let stderr_handle = match spawn_stream_reader(
-        &out,
-        "stderr",
-        Box::new(stderr),
-        Arc::clone(&stderr_collected),
-    ) {
-        Ok(h) => h,
-        Err(e) => return kill_then(&mut child, format!("创建 stderr 读取线程失败: {}", e)),
-    };
-
-    // 批量发射线程（两个读取线程都起好后再起，避免失败路径留下孤儿线程）。
-    // 与服务日志共用 `core::process::spawn_log_flush_thread`——两条通道的突发形态
-    // 相同，且"最后一批不能丢"的不变式只该有一份实现（含测试）。
-    let flush_run_id = run_id.clone();
-    let flush_started = crate::core::process::spawn_log_flush_thread(
-        format!("nexus-toolcmd-flush-{}", run_id),
-        Arc::clone(&out.pending),
-        Arc::clone(&out.readers_alive),
-        Arc::clone(&out.signal),
-        move |batch| log_sink(ToolCommandLogBatchPayload {
-            run_id: flush_run_id.clone(),
-            lines: batch,
-        }),
-    );
-    if let Err(e) = flush_started {
-        // 发射线程起不来 = 实时输出丢失（最终结果仍由返回值兜底）
-        return kill_then(&mut child, format!("创建输出发射线程失败: {}", e));
-    }
-
-    let status = child.wait().map_err(|e| format!("等待命令退出失败: {}", e))?;
-    // 先给正常命令一个短窗口把管道读干净（绝大多数命令这里就 EOF 了）。
-    // 若 reader 仍未结束，说明有后代进程继承了 stdout/stderr 写端——结束这些后代，
-    // 管道关闭后 reader 才能退出；否则线程会永久阻塞（调用方已不再被 join 卡死，
-    // 但线程/句柄仍会持续累积）。
-    #[cfg(windows)]
-    {
-        let grace = std::time::Instant::now() + Duration::from_millis(500);
-        while (!stdout_handle.is_finished() || !stderr_handle.is_finished())
-            && std::time::Instant::now() < grace
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if !stdout_handle.is_finished() || !stderr_handle.is_finished() {
-            let killed = crate::core::process::kill_descendants_of(child.id());
-            log::warn!(
-                "[nexus] 工具命令 {} 已退出，但输出管道仍被占用；已清理 {} 个后代进程",
-                run_id, killed
-            );
-        }
-    }
-    // 退出码已经拿到了：reader 超时只说明"有后代仍持有管道"，**不能**把命令判成失败。
-    // 已读到的行在共享槽里（reader 是读完才卡在等 EOF 上的），照常返回并注明可能不完整。
-    let mut timed_out_streams: Vec<&str> = Vec::new();
-    if !wait_reader(stdout_handle, "stdout", READER_JOIN_TIMEOUT) {
-        timed_out_streams.push("stdout");
-    }
-    if !wait_reader(stderr_handle, "stderr", READER_JOIN_TIMEOUT) {
-        timed_out_streams.push("stderr");
-    }
-    let mut all: Vec<(u64, String)> = take_collected(&stdout_collected);
-    all.extend(take_collected(&stderr_collected));
-    let output = merge_stream_output(all, &timed_out_streams);
-    Ok((status, output))
-}
-
-/// reader 线程收尾的等待上限（超时只记警告，不算命令失败）
-const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// 有界等待 reader 线程结束；返回 `false` = 超时（调用方只标注"输出可能不完整"）。
-///
-/// `JoinHandle::join` 没有超时；子进程把管道继承给后台进程时 reader 永远等不到 EOF。
-/// 超时后放弃等待（Drop 句柄即 detach），至少不把阻塞池线程一起拖死。
-///
-/// 这里**绝不能**返回 `Err` 让调用方用 `?` 传播——命令的退出码在那之前就拿到了，
-/// 把它当命令失败会产生"退出码 0 却报失败"的假失败（2026-12-09 实测：cargo/maven
-/// 类命令退出后仍有后代占着管道，工具命令与构建都被误报失败）。
-fn wait_reader(handle: std::thread::JoinHandle<()>, what: &str, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while !handle.is_finished() {
-        if std::time::Instant::now() >= deadline {
-            log::warn!(
-                "[nexus] {} 读取线程未在 {:?} 内退出（有后代进程仍持有管道），输出可能不完整",
-                what, timeout
-            );
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if let Err(e) = handle.join() {
-        log::warn!("[nexus] {} 读取线程异常退出: {:?}", what, e);
-    }
-    true
-}
-
-/// 取走一路流已读到的行（reader 超时也照样取得到：见 `CollectedLines` 的说明）。
-fn take_collected(buf: &CollectedLines) -> Vec<(u64, String)> {
-    let mut guard = match buf.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    guard.drain(..).collect()
-}
-
-/// 结束合并：按全局序号还原本流交错顺序；有流超时时在末尾明确标注输出可能不完整。
-///
-/// 标注而不是报错——命令本身已经成功，用户需要知道的是"这几行可能不齐"，不是"命令失败"。
-fn merge_stream_output(mut parts: Vec<(u64, String)>, timed_out_streams: &[&str]) -> String {
-    parts.sort_by_key(|(n, _)| *n);
-    let mut output = parts.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
-    if !timed_out_streams.is_empty() {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "…[输出可能不完整：{} 读取线程超时（有后代进程仍持有管道）]",
-            timed_out_streams.join(" / ")
-        ));
-    }
-    output
-}
-
-/// 停止正在执行的工具命令（按 run_id 终止其进程树）。
-/// 前端结果弹窗「停止」按钮调用；命令随后会以退出码正常返回（success=false）
-#[tauri::command]
-pub async fn stop_tool_command(state: State<'_, AppState>, run_id: String) -> Result<(), String> {
-    stop_tool_command_inner(&state.tool_cmds, &run_id)
-}
-
-/// 停止的核心逻辑（与命令分开：命令签名带 `State`，测试构造不出来）
-fn stop_tool_command_inner(table: &ToolCmdTable, run_id: &str) -> Result<(), String> {
-    if run_id.trim().is_empty() {
-        return Err("run_id 不能为空".into());
-    }
-    let entry = table.peek(run_id).ok_or_else(|| "命令未在运行（可能已结束）".to_string())?;
-    if entry.pid == 0 {
-        return Err("命令正在启动中，请稍后再停止".into());
-    }
-    // pid 身份复核（SEC-11）：登记过启动时间就必须一致——不一致说明这个 pid 已被系统
-    // 回收给别的进程，此时 taskkill 会杀掉无关进程树；查不到启动时间（进程已退出）同样不杀
-    if let Some(started_at) = entry.started_at {
-        match crate::core::process::process_start_time_millis(entry.pid) {
-            Some(now) if now == started_at => {}
-            Some(_) => {
-                return Err(format!(
-                    "命令已结束且 pid {} 已被系统复用，已放弃终止（避免误杀无关进程）",
-                    entry.pid
-                ));
-            }
-            None => return Err("命令已结束（进程不存在）".into()),
-        }
-    }
-    log::info!("[nexus] 停止工具命令 run_id={} pid={}", run_id, entry.pid);
-    // 杀掉失败要上报（CQ-25）：调用方按成败决定提示什么，而"点了停止但命令还在跑"
-    // 此前会被报成成功——用户只能看着输出继续涨
-    crate::core::process::kill_process_tree(entry.pid)
-        .map_err(|e| format!("终止命令进程失败 (pid={}): {}", entry.pid, e))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::start_control::ProjectStartControl;
+    use crate::core::tool_cmd_table::RunningToolCmd;
 
     /// 批量启动的列清单要能在真实 schema 上执行；旧行/未配置时默认阻断。
     #[test]
@@ -2434,7 +995,9 @@ mod tests {
         conn.execute(
             "INSERT INTO services (id, project_id, name) VALUES ('s', 'p', 'svc')", [],
         ).expect("插入服务");
-        let mut stmt = conn.prepare(PROJECT_START_SELECT).expect("列清单必须与 schema 一致");
+    let mut stmt = conn
+        .prepare(crate::database::services::PROJECT_START_SELECT)
+        .expect("列清单必须与 schema 一致");
         let (required, check): (i32, String) = stmt.query_row(["p"], |row| {
             Ok((row.get("health_required")?, row.get("health_check")?))
         }).expect("读取批量启动行");

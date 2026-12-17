@@ -62,7 +62,7 @@ export type ProbeOutcome =
 
 export interface AutoRestartDeps {
   /** 重启服务；抛错 = 这次重启**根本没发出去**（spawn 失败等） */
-  restart: (serviceId: string) => Promise<void>;
+  restart: (serviceId: string) => Promise<unknown>;
   /**
    * 探查服务状态。实现方必须拿**权威数据**判定（不能拿几秒前的缓存），
    * 因为 `unknown` 与 `failed` 的处理完全相反。

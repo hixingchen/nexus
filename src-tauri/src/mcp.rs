@@ -122,10 +122,20 @@ struct BoundProject {
 
 /// 会话级「上一轮 AI 改动后自检」结果：`/ai/edited` 后台写入，`/ai/knowledge` 下一轮读取。
 ///
-/// 每个 AI 会话一份（会话换了工作目录会重建服务，旧结果自然丢弃），不放进 AppState，
+/// 每个 AI 会话一份（会话换了工作目录会重建服务，旧结果自然丢弃），不放进 AppState 自有字段，
 /// 避免不同项目的会话互相覆盖。存的是**渲染好的文本**：dsh 按内容深度比较快照，
 /// 同一份结果必须逐字节稳定。
-type SelfCheckSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+///
+/// 注意：`AppState.ai_injection` 持有**同一个 Arc 的克隆**，供「本轮注入」查看入口读取；
+/// 写入只会经由 `/ai/edited` 的那一处，不存在两份副本不一致的问题。
+pub type SelfCheckSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+/// 「本轮注入查看」用的会话级状态：会话绑定的项目 + 自检槽位（与 `/ai/knowledge` 共享）。
+#[derive(Clone)]
+pub struct AiInjectionSlot {
+    pub project_id: Option<String>,
+    pub self_check: SelfCheckSlot,
+}
 
 /// dsh 插件在回合结束时上报的改动文件。
 #[derive(Deserialize)]
@@ -141,11 +151,21 @@ struct AiEditedPayload {
 ///
 /// 与 MCP 工具 `restart_services_after_edit` 走同一个重启函数——插件只是把
 /// "模型忘了调工具"的那一轮补上，匹配/重启/跳过规则不分叉。
-/// 会话上下文注入：dsh 插件在每次组装模型提示时拉取「项目现场摘要 + 知识目录」。
+/// 会话上下文注入：dsh 插件在每次组装模型提示时拉取「项目现场摘要 + 上一轮自检 + 知识目录」。
 ///
 /// 现场摘要让 AI 不必先调 `get_running` 才知道现状；知识目录让用户不必记得先查知识库。
 /// 任一部分读取失败只丢那一部分——注入是非关键路径，不能影响对话。
 /// 空 body = 该项目既没有服务也没有知识（空串不贡献上下文）。
+///
+/// 拼接规则抽成 [`compose_injected_context`]，供 `/ai/knowledge` 与「本轮注入查看」共用。
+pub(crate) fn compose_injected_context(scene: &str, self_check: &str, knowledge: &str) -> String {
+    [scene, self_check, knowledge]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 async fn ai_knowledge_handler(
     axum::extract::State((app, project, self_check)): axum::extract::State<(
         tauri::AppHandle,
@@ -175,1133 +195,141 @@ async fn ai_knowledge_handler(
         .ok()
         .and_then(|slot| slot.clone())
         .unwrap_or_default();
-    let text = [scene, last_edit, knowledge]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let text = compose_injected_context(&scene, &last_edit, &knowledge);
     axum::response::Response::new(axum::body::Body::from(text))
 }
 
-/// 现场摘要的一行（顺序 = 服务列表顺序，即 `sort_index`）。
-struct RuntimeSceneEntry<'a> {
-    name: &'a str,
-    enabled: bool,
-    state: RuntimeSceneState<'a>,
+/// 「本轮注入」查看入口的结果（与 `/ai/knowledge` 同源；前端只展示，不参与决策）。
+#[derive(serde::Serialize)]
+pub struct AiInjectionPreview {
+    pub project_id: String,
+    pub project_name: String,
+    /// 运行现场摘要（按当前状态实时重建，与下一轮注入一致）
+    pub scene: String,
+    /// 上一轮改动后的自检结果（当前项目会话；无会话/无自检 → 空串）
+    pub self_check: String,
+    /// 项目知识目录（`context_digest`）
+    pub knowledge: String,
+    /// 三块按 `/ai/knowledge` 规则拼好的全文（= dsh 每轮拿到的文本）
+    pub text: String,
+    /// 全文的 Unicode 字符数
+    pub total_chars: usize,
+    /// 当前 AI 规则版本与同步状态（全局规则：启动会话前同步进 AGENTS.md）
+    pub rules: AiRulePreview,
 }
 
-enum RuntimeSceneState<'a> {
-    Running {
-        phase: &'a str,
-        ports: &'a [u16],
-    },
-    Failed {
-        exit_code: Option<i32>,
-        /// 已转成本地时间；空串 = 时间戳解析失败（正文省略该段）
-        clock: String,
-        port_conflict: Option<&'a crate::core::ports::PortConflict>,
-    },
-    Stopped,
+/// 规则版本概要（只读展示；改动仍走「设置 > AI 规则」的既有入口）。
+#[derive(serde::Serialize)]
+pub struct AiRulePreview {
+    pub content_chars: usize,
+    pub updated_at: String,
+    pub last_synced_at: String,
+    /// 空串 = 最近一次同步成功；否则是失败原因
+    pub last_sync_error: String,
+    /// 最新一条规则历史快照的 id（= 当前版本）；没有历史 → None
+    pub version_id: Option<i64>,
+    pub version_created_at: String,
 }
 
-/// 注入用的项目现场摘要。
+/// 为「本轮注入查看」重建当前项目的注入内容。
 ///
-/// 稳定性要求（直接决定 token）：文本只能在**服务状态真正变化**时变化。
-/// dsh 会拿每次组装出的上下文与已提交快照做深度比较，文本一变就多提交一份
-/// system-reminder。因此这里只用状态自带的信息（失败时刻来自失败事件本身），
-/// **绝不放"生成时刻"这类每轮都会变的值**。
-fn format_runtime_scene(entries: &[RuntimeSceneEntry<'_>]) -> String {
-    if entries.is_empty() {
-        return String::new();
-    }
-    let shown = entries.len().min(RUNTIME_SCENE_MAX_SERVICES);
-    let mut out = String::from("## 项目现场（Nexus 自动注入）\n");
-    for entry in &entries[..shown] {
-        out.push_str("- ");
-        out.push_str(entry.name);
-        out.push_str(": ");
-        match &entry.state {
-            RuntimeSceneState::Running { phase, ports } => {
-                out.push_str(match *phase {
-                    "starting" => "启动中",
-                    "unready" => "运行中（就绪检查未通过）",
-                    "ready" => "运行中（ready）",
-                    _ => "运行中",
-                });
-                if !ports.is_empty() {
-                    out.push_str("，端口 ");
-                    let shown_ports: Vec<String> = ports
-                        .iter()
-                        .take(RUNTIME_SCENE_MAX_PORTS)
-                        .map(|p| p.to_string())
-                        .collect();
-                    out.push_str(&shown_ports.join("/"));
-                    if ports.len() > RUNTIME_SCENE_MAX_PORTS {
-                        out.push_str(" 等");
-                    }
-                }
-            }
-            RuntimeSceneState::Failed {
-                exit_code,
-                clock,
-                port_conflict,
-            } => {
-                match exit_code {
-                    Some(code) => out.push_str(&format!("失败（退出码 {code}）")),
-                    None => out.push_str("失败（启动失败，进程没有起来）"),
-                }
-                if !clock.is_empty() {
-                    out.push_str(&format!("，发生于 {clock}"));
-                }
-                if let Some(conflict) = port_conflict {
-                    out.push('，');
-                    out.push_str(&port_conflict_summary(conflict));
-                }
-            }
-            RuntimeSceneState::Stopped => {
-                out.push_str(if entry.enabled {
-                    "已停止"
-                } else {
-                    "已停止（未启用）"
-                });
-            }
-        }
-        out.push('\n');
-    }
-    if entries.len() > shown {
-        out.push_str(&format!("- 另有 {} 个服务未列出\n", entries.len() - shown));
-    }
-    out.push_str(
-        "以上为缓存快照，可能过期；精确现状请用 get_running，失败详情用 get_service_logs。",
-    );
-    out
-}
-
-/// 端口冲突的一句话摘要（与界面失败卡片同一口径：哪个端口被谁占着）。
-fn port_conflict_summary(conflict: &crate::core::ports::PortConflict) -> String {
-    let who = conflict
-        .occupants
-        .iter()
-        .map(|o| format!("{} (PID {})", o.name, o.pid))
-        .collect::<Vec<_>>()
-        .join("、");
-    if who.is_empty() {
-        format!("端口 {} 被占用", conflict.port)
-    } else {
-        format!("端口 {} 被 {} 占用", conflict.port, who)
-    }
-}
-
-/// 失败时刻的本地时间（与界面展示同口径）；解析失败给空串，正文自然省略。
-fn failure_clock(ts: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(ts)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-
-/// 生成当前项目的现场摘要；任何一步失败都返回空串（调用方退回只注入知识目录）。
-async fn runtime_scene(app: &tauri::AppHandle, project: &BoundProject) -> String {
-    let services = {
-        let state = app.state::<AppState>();
-        match state
-            .db
-            .with_conn(|conn| crate::database::query_services_by_project(conn, &project.id))
-        {
-            Ok(services) => services,
-            Err(e) => {
-                log::warn!("[mcp] 生成项目现场摘要失败（查询服务）: {}", e);
-                return String::new();
-            }
-        }
+/// `scene` / `knowledge` 按当前状态实时生成（下一轮注入就是这个）；`self_check` 取**当前
+/// 项目会话**的自检槽位（别的项目/已停会话 → 空）。与 `ai_knowledge_handler` 共用
+/// [`compose_injected_context`]——两边拼接规则必须一致，否则「查看」会骗人。
+pub(crate) async fn build_injection_preview(
+    app: &tauri::AppHandle,
+    project_id: &str,
+) -> Result<AiInjectionPreview, String> {
+    let state = app.state::<AppState>();
+    let (project, _) = crate::database::projects::project_detail(&state.db, project_id)?;
+    let bound = BoundProject {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        path: project.path.clone(),
     };
-    if services.is_empty() {
-        return String::new();
-    }
-    // 复用 `get_running`：与界面轮询、`get_running` 工具同一口径（含就绪探测与开机服务合并）。
-    // 有超时保护：插件整次请求 1.5 秒超时，这里不能成为拖慢注入的那一段。
-    let status = match tokio::time::timeout(
-        std::time::Duration::from_millis(RUNTIME_SCENE_TIMEOUT_MS),
-        crate::commands::process::get_running(app.clone()),
+    let knowledge = crate::core::knowledge::context_digest(
+        &state.db,
+        &project.id,
+        crate::core::knowledge::DIGEST_BRIEF_ITEMS,
     )
-    .await
-    {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            log::warn!("[mcp] 生成项目现场摘要失败（运行状态）: {}", e);
-            return String::new();
-        }
-        Err(_) => {
-            log::warn!(
-                "[mcp] 生成项目现场摘要超时（>{}ms），本轮只注入知识目录",
-                RUNTIME_SCENE_TIMEOUT_MS
-            );
-            return String::new();
-        }
+    .unwrap_or_else(|e| {
+        log::warn!("[mcp] 生成项目知识摘要失败: {}", e);
+        String::new()
+    });
+    let scene = runtime_scene(app, &bound).await;
+    // 自检只看本项目会话的槽位；会话结束/换项目后残留的旧槽位不能张冠李戴
+    let self_check = state
+        .ai_injection
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .filter(|slot| slot.project_id.as_deref() == Some(project.id.as_str()))
+        .and_then(|slot| slot.self_check.lock().ok().and_then(|v| v.clone()))
+        .unwrap_or_default();
+    let text = compose_injected_context(&scene, &self_check, &knowledge);
+    let total_chars = text.chars().count();
+
+    let rules = rule_version_preview(&state.db)?;
+    Ok(AiInjectionPreview {
+        project_id: project.id,
+        project_name: project.name,
+        scene,
+        self_check,
+        knowledge,
+        text,
+        total_chars,
+        rules,
+    })
+}
+
+/// 规则版本概要：当前规则字符数 + 最近同步状态 + 最新历史快照 id（= 当前版本）。
+fn rule_version_preview(db: &crate::database::Database) -> Result<AiRulePreview, String> {
+    let row = crate::database::ai_rules::ensure_row(db, crate::core::ai_rules::DEFAULT_RULES)?;
+    let latest = crate::database::ai_rules::history(db, 1)?;
+    let (version_id, version_created_at) = match latest.first() {
+        Some(h) => (Some(h.id), h.created_at.clone()),
+        None => (None, String::new()),
     };
-    format_runtime_scene(&scene_entries(&services, &status))
+    Ok(AiRulePreview {
+        content_chars: row.content.chars().count(),
+        updated_at: row.updated_at,
+        last_synced_at: row.last_synced_at,
+        last_sync_error: row.last_sync_error,
+        version_id,
+        version_created_at,
+    })
 }
 
-/// 服务配置 + 运行状态 → 摘要行（纯函数，便于单测）。
-///
-/// 同一服务同时出现在 running 与 failed 时以 running 为准：失败列表可能保留
-/// 上一次的失败记录，而当前进程确实活着。
-fn scene_entries<'a>(
-    services: &'a [crate::models::Service],
-    status: &'a crate::commands::process::ProcessStatus,
-) -> Vec<RuntimeSceneEntry<'a>> {
-    let running: HashMap<&str, &crate::commands::process::RunningService> = status
-        .running
-        .iter()
-        .map(|r| (r.service_id.as_str(), r))
-        .collect();
-    let failed: HashMap<&str, &crate::core::process::FailedService> = status
-        .failed
-        .iter()
-        .map(|f| (f.service_id.as_str(), f))
-        .collect();
-    services
-        .iter()
-        .map(|service| {
-            let state = if let Some(running) = running.get(service.id.as_str()) {
-                RuntimeSceneState::Running {
-                    phase: running.phase.as_str(),
-                    ports: &running.listening_ports,
-                }
-            } else if let Some(failed) = failed.get(service.id.as_str()) {
-                RuntimeSceneState::Failed {
-                    exit_code: failed.exit_code,
-                    clock: failure_clock(&failed.timestamp),
-                    port_conflict: failed.port_conflict.as_ref(),
-                }
-            } else {
-                RuntimeSceneState::Stopped
-            };
-            RuntimeSceneEntry {
-                name: &service.name,
-                enabled: service.enabled,
-                state,
-            }
-        })
-        .collect()
-}
 
-/// 回合收尾自检的单个服务结果。
-enum SelfCheckOutcome {
-    Ready { ports: Vec<u16> },
-    /// 进程在运行，但就绪检查未通过（见服务配置的 health_check）
-    Unready,
-    Failed { reason: String, excerpt: Vec<String> },
-    /// 自检窗口内没等到结论（仍在启动，或状态读取失败）
-    Timeout,
-}
+// ── 子模块（审计 ARCH：mcp.rs 原 4300 行，按职责拆出） ──
+mod helpers;
+mod runtime_scene;
+mod self_check;
+mod server_handler;
+mod session;
 
-/// 一次「AI 改动后重启」的自检结果。
-struct SelfCheckReport {
-    /// 自检完成时刻（本地时间）。这是一次性快照，允许带时间戳；现场摘要则相反，
-    /// 只在状态真正变化时才变（见 `format_runtime_scene`）。
-    checked_at: String,
-    /// (service_id, service_name, outcome)，顺序 = 重启顺序
-    outcomes: Vec<(String, String, SelfCheckOutcome)>,
-    /// 命中但因未运行/构建中被跳过的服务数
-    skipped: usize,
-}
+use helpers::*;
+use runtime_scene::*;
+use self_check::*;
+pub use session::McpHandle;
+pub(crate) use session::{cleanup_stale_patch_files, start_session};
+use session::*;
 
-/// 生成下一轮注入用的自检摘要；没有任何重启结果时返回空串（不贡献上下文）。
-fn format_self_check(report: &SelfCheckReport) -> String {
-    if report.outcomes.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("## 上一轮 AI 改动后的自检（Nexus 自动注入）\n");
-    out.push_str(&format!(
-        "- 自检于 {}（一次性快照；当前状态以上方《项目现场》或 get_running 为准）\n",
-        report.checked_at
-    ));
-    for (_, name, outcome) in &report.outcomes {
-        match outcome {
-            SelfCheckOutcome::Ready { ports } => {
-                out.push_str(&format!("- 重启 {name}：已就绪"));
-                if !ports.is_empty() {
-                    let shown: Vec<String> = ports
-                        .iter()
-                        .take(RUNTIME_SCENE_MAX_PORTS)
-                        .map(u16::to_string)
-                        .collect();
-                    out.push_str(&format!("，端口 {}", shown.join("/")));
-                    if ports.len() > RUNTIME_SCENE_MAX_PORTS {
-                        out.push_str(" 等");
-                    }
-                }
-                out.push('\n');
-            }
-            SelfCheckOutcome::Unready => {
-                out.push_str(&format!("- 重启 {name}：进程在运行，但就绪检查未通过\n"));
-            }
-            SelfCheckOutcome::Failed { reason, excerpt } => {
-                out.push_str(&format!("- 重启 {name}：启动失败。{}\n", reason));
-                if !excerpt.is_empty() {
-                    out.push_str("  错误摘录：\n");
-                    for line in excerpt {
-                        out.push_str("    ");
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-            }
-            SelfCheckOutcome::Timeout => {
-                out.push_str(&format!(
-                    "- 重启 {name}：自检超时，仍未确认就绪（可能仍在构建/启动）\n"
-                ));
-            }
-        }
-    }
-    if report.skipped > 0 {
-        out.push_str(&format!(
-            "- 另有 {} 个命中的服务未重启（未运行或仍在构建中）\n",
-            report.skipped
-        ));
-    }
-    out
-}
-
-/// 自检结果 → 界面提示的一句话结论（level, title, detail）。
-fn self_check_notice(report: &SelfCheckReport) -> (&'static str, String, String) {
-    let failed: Vec<&str> = report
-        .outcomes
-        .iter()
-        .filter(|(_, _, outcome)| matches!(outcome, SelfCheckOutcome::Failed { .. }))
-        .map(|(_, name, _)| name.as_str())
-        .collect();
-    let uncertain: Vec<&str> = report
-        .outcomes
-        .iter()
-        .filter(|(_, _, outcome)| {
-            matches!(
-                outcome,
-                SelfCheckOutcome::Unready | SelfCheckOutcome::Timeout
-            )
-        })
-        .map(|(_, name, _)| name.as_str())
-        .collect();
-    let restarted: Vec<&str> = report
-        .outcomes
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect();
-    if !failed.is_empty() {
-        return (
-            "error",
-            format!("AI 改动后重启失败：{}", failed.join("、")),
-            "错误摘录已写入下一轮 AI 上下文；完整输出见该服务的日志面板。".to_string(),
-        );
-    }
-    if !uncertain.is_empty() {
-        return (
-            "warning",
-            format!("AI 改动后重启未确认就绪：{}", uncertain.join("、")),
-            "进程在运行，但就绪检查未通过或自检超时；结果已写入下一轮 AI 上下文。".to_string(),
-        );
-    }
-    (
-        "success",
-        format!("AI 改动后已重启：{}", restarted.join("、")),
-        "服务已按改动重启并就绪；结果已写入下一轮 AI 上下文。".to_string(),
-    )
-}
-
-/// 自检完成后通知界面与后台。
-fn emit_self_check(app: &tauri::AppHandle, report: &SelfCheckReport) {
-    let (level, title, detail) = self_check_notice(report);
-    let payload = json!({
+/// `ai-edit-selfcheck` 事件载荷（`json!` 内联载荷不在 contract.rs 的结构体扫描范围内——
+/// 抽成函数才能钉住字段名，前端 `AiEditSelfCheckNotice` 按这些键取值）。
+/// 留在 mcp.rs（而非 self_check 子模块）是为了让 contract.rs 能以 `crate::mcp::…` 直接引用。
+pub(crate) fn self_check_event_payload(
+    level: &str,
+    title: &str,
+    detail: &str,
+) -> serde_json::Value {
+    json!({
         "ok": level == "success",
         "level": level,
         "title": title,
         "detail": detail,
-    });
-    if let Err(e) = app.emit("ai-edit-selfcheck", payload) {
-        log::warn!("[mcp] 发送 AI 自检事件失败: {}", e);
-    }
-    // 失败时窗口可能不在前台：与崩溃通知同一条通道（点击回到主窗口）。
-    // 成功/未确认保持安静——应用内 toast 已经给出提示，每轮都弹系统通知会打扰。
-    if level == "error" {
-        if let Err(e) = crate::commands::notify::notify_if_background(app, "error", &title, &detail)
-        {
-            log::warn!("[mcp] 发送 AI 自检系统通知失败: {}", e);
-        }
-    }
-}
-
-/// 失败记录是否发生在本轮重启之后。
-///
-/// 失败表可能保留上一次的旧记录（服务已重新跑起来但失败记录还在），不能把旧结论
-/// 当成这次重启的结果。解析失败按"是本次"处理：宁可报出来，不静默漏掉。
-fn failure_after(
-    failure: &crate::core::process::FailedService,
-    started_at: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    chrono::DateTime::parse_from_rfc3339(&failure.timestamp)
-        .map(|ts| ts.with_timezone(&chrono::Utc) + chrono::Duration::seconds(5) >= started_at)
-        .unwrap_or(true)
-}
-
-/// 从状态快照得出单个服务的结论。`timed_out` = 自检窗口已到，`starting` 不再等。
-fn settled_outcome(
-    running: Option<&crate::commands::process::RunningService>,
-    failed: Option<&crate::core::process::FailedService>,
-    timed_out: bool,
-) -> SelfCheckOutcome {
-    if let Some(running) = running {
-        if running.phase == "starting" {
-            return SelfCheckOutcome::Timeout;
-        }
-        return match running.phase.as_str() {
-            "unready" => SelfCheckOutcome::Unready,
-            _ => SelfCheckOutcome::Ready {
-                ports: running.listening_ports.clone(),
-            },
-        };
-    }
-    if let Some(failed) = failed {
-        let mut reason = match failed.exit_code {
-            Some(code) => format!("退出码 {code}"),
-            None => "进程没有起来".to_string(),
-        };
-        if let Some(conflict) = &failed.port_conflict {
-            reason.push('；');
-            reason.push_str(&port_conflict_summary(conflict));
-        }
-        return SelfCheckOutcome::Failed {
-            reason,
-            excerpt: Vec::new(),
-        };
-    }
-    // 只有超时分支会走到这里（settle 分支已保证有结论）
-    debug_assert!(timed_out);
-    SelfCheckOutcome::Timeout
-}
-
-/// 等刚重启的服务落定（ready/unready/failed）；返回每个服务的结论。
-///
-/// 与 `wait_for_ready` 同语义：秒退的服务可能既不在 running 也不在 failed，
-/// 所以至少观察 2 秒再下结论；`get_running` 与界面轮询同一口径（含开机服务合并）。
-async fn wait_restarted_services(
-    app: &tauri::AppHandle,
-    project_id: &str,
-    services: &[(String, String)],
-    started_at: chrono::DateTime<chrono::Utc>,
-) -> Vec<(String, String, SelfCheckOutcome)> {
-    let begin = std::time::Instant::now();
-    let settle_at = begin + std::time::Duration::from_secs(2);
-    let deadline = begin + SELF_CHECK_TIMEOUT;
-    loop {
-        let status = match crate::commands::process::get_running(app.clone()).await {
-            Ok(status) => status,
-            Err(e) => {
-                log::warn!("[mcp] 自检读取运行状态失败: {}", e);
-                return services
-                    .iter()
-                    .map(|(id, name)| (id.clone(), name.clone(), SelfCheckOutcome::Timeout))
-                    .collect();
-            }
-        };
-        let running: HashMap<&str, &crate::commands::process::RunningService> = status
-            .running
-            .iter()
-            .filter(|r| r.project_id == project_id)
-            .map(|r| (r.service_id.as_str(), r))
-            .collect();
-        // 只认本次重启之后的新失败记录
-        let failed: HashMap<&str, &crate::core::process::FailedService> = status
-            .failed
-            .iter()
-            .filter(|f| failure_after(f, started_at))
-            .map(|f| (f.service_id.as_str(), f))
-            .collect();
-        let pending = services.iter().any(|(id, _)| match running.get(id.as_str()) {
-            Some(running) => running.phase == "starting",
-            None => !failed.contains_key(id.as_str()),
-        });
-        let now = std::time::Instant::now();
-        let timed_out = now >= deadline;
-        if (!pending && now >= settle_at) || timed_out {
-            return services
-                .iter()
-                .map(|(id, name)| {
-                    let outcome = settled_outcome(
-                        running.get(id.as_str()).copied(),
-                        failed.get(id.as_str()).copied(),
-                        timed_out,
-                    );
-                    (id.clone(), name.clone(), outcome)
-                })
-                .collect();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(SELF_CHECK_POLL_MS)).await;
-    }
-}
-
-/// 失败服务的错误摘录（自检摘要用，比工具自动附带的上限更紧）。
-async fn failure_excerpt(app: &tauri::AppHandle, service_id: &str) -> Vec<String> {
-    match crate::commands::process::get_service_logs(app.clone(), service_id.to_string()).await {
-        Ok(logs) => {
-            recent_log_excerpt(
-                &logs,
-                SELF_CHECK_LOG_MAX_LINES,
-                SELF_CHECK_LOG_MAX_BYTES,
-                SELF_CHECK_LOG_MAX_LINE_CHARS,
-            )
-            .0
-        }
-        Err(e) => {
-            log::warn!("[mcp] 读取失败服务 {} 的日志失败: {}", service_id, e);
-            Vec::new()
-        }
-    }
-}
-
-/// 把重启结果整理成自检报告：等重启服务落定，再补齐失败服务的错误摘录。
-async fn build_self_check_report(
-    app: &tauri::AppHandle,
-    project: &BoundProject,
-    restart: &Value,
-    started_at: chrono::DateTime<chrono::Utc>,
-) -> SelfCheckReport {
-    let list = |key: &str| {
-        restart
-            .get(key)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let restarted: Vec<(String, String)> = list("restarted")
-        .iter()
-        .filter_map(|item| {
-            Some((
-                item.get("id")?.as_str()?.to_string(),
-                item.get("name")?.as_str()?.to_string(),
-            ))
-        })
-        .collect();
-    let mut outcomes = if restarted.is_empty() {
-        Vec::new()
-    } else {
-        wait_restarted_services(app, &project.id, &restarted, started_at).await
-    };
-    // 重启调用本身失败（构建失败、停止失败等）：原因直接取返回的错误
-    for item in list("failed") {
-        let (Some(id), Some(name)) = (
-            item.get("id").and_then(Value::as_str),
-            item.get("name").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let reason = item
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("重启失败（原因未返回）")
-            .to_string();
-        outcomes.push((
-            id.to_string(),
-            name.to_string(),
-            SelfCheckOutcome::Failed {
-                reason,
-                excerpt: Vec::new(),
-            },
-        ));
-    }
-    // 失败服务的错误摘录：最多展开 SELF_CHECK_MAX_EXCERPTS 个（每轮成本有上限）
-    let mut excerpt_budget = SELF_CHECK_MAX_EXCERPTS;
-    for (id, _, outcome) in outcomes.iter_mut() {
-        if let SelfCheckOutcome::Failed { excerpt, .. } = outcome {
-            if excerpt_budget > 0 {
-                *excerpt = failure_excerpt(app, id).await;
-                excerpt_budget -= 1;
-            }
-        }
-    }
-    SelfCheckReport {
-        checked_at: chrono::Local::now().format("%m-%d %H:%M:%S").to_string(),
-        outcomes,
-        skipped: list("skipped").len(),
-    }
-}
-
-async fn ai_edited_handler(
-    axum::extract::State((app, project, self_check)): axum::extract::State<(
-        tauri::AppHandle,
-        Option<BoundProject>,
-        SelfCheckSlot,
-    )>,
-    axum::Json(payload): axum::Json<AiEditedPayload>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let Some(project) = project else {
-        return (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(json!({ "ok": false, "error": "当前 AI 会话没有绑定项目" })),
-        )
-            .into_response();
-    };
-    let source = payload.source.unwrap_or_else(|| "dsh-turn".to_string());
-    log::info!(
-        "[mcp] 回合结束收到 {} 个改动文件（{}）",
-        payload.changed_files.len(),
-        source
-    );
-    // 立即 202，重启在后台跑：插件是 fire-and-forget，不能被"停服务+启动"的耗时
-    // 拖住；客户端即使断开，后台任务也不会被 axum 取消掉。
-    let files = payload.changed_files;
-    let source_for_task = source.clone();
-    tauri::async_runtime::spawn(async move {
-        let started_at = chrono::Utc::now();
-        match restart_services_for_changed_files(&app, &project, &files, &source_for_task).await {
-            Ok(value) => {
-                log::info!(
-                    "[mcp] 回合结束重启结果: restarted={} skipped={} failed={}",
-                    value.get("restarted").and_then(Value::as_array).map_or(0, |a| a.len()),
-                    value.get("skipped").and_then(Value::as_array).map_or(0, |a| a.len()),
-                    value.get("failed").and_then(Value::as_array).map_or(0, |a| a.len()),
-                );
-                // 重启只是"发起"：再等服务落定，把"重启了"变成"验证过"。
-                // 结果同时写进下一轮注入摘要与界面提示。
-                let report = build_self_check_report(&app, &project, &value, started_at).await;
-                let summary = format_self_check(&report);
-                if !summary.is_empty() {
-                    log::info!(
-                        "[mcp] 回合结束自检: services={} failed={} skipped={}",
-                        report.outcomes.len(),
-                        report
-                            .outcomes
-                            .iter()
-                            .filter(|(_, _, o)| matches!(o, SelfCheckOutcome::Failed { .. }))
-                            .count(),
-                        report.skipped,
-                    );
-                    if let Ok(mut slot) = self_check.lock() {
-                        *slot = Some(summary);
-                    }
-                    emit_self_check(&app, &report);
-                }
-            }
-            Err(e) => log::warn!("[mcp] 回合结束自动重启失败: {}", e),
-        }
-    });
-    (
-        axum::http::StatusCode::ACCEPTED,
-        axum::Json(json!({ "ok": true, "accepted": true })),
-    )
-        .into_response()
-}
-
-/// MCP 服务句柄：随 `AiSession` 存放，drop 即收尾。
-pub struct McpHandle {
-    patch_path: PathBuf,
-    /// 会话级 dsh 插件文件（回合结束上报改动 / 知识库注入），与 patch 一起清理
-    plugin_paths: Vec<PathBuf>,
-    cancel: CancellationToken,
-}
-
-impl McpHandle {
-    /// 本次会话的 patch 文件路径（交给 dsh 的 `--patch`）。
-    pub fn patch_path(&self) -> &Path {
-        &self.patch_path
-    }
-}
-
-impl Drop for McpHandle {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        let paths = std::iter::once(&self.patch_path).chain(self.plugin_paths.iter());
-        for path in paths {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!(
-                    "[mcp] 清理会话文件失败（{}）: {}",
-                    path.display(),
-                    e
-                ),
-            }
-        }
-    }
-}
-
-/// 启动本次 AI 会话的 MCP 服务并生成 patch 文件。
-///
-/// 返回的句柄必须挂到 `AiSession` 上；调用方若启动 dsh 失败，句柄会随局部变量
-/// drop，服务与 patch 文件一起回收。
-pub(crate) fn start_session(
-    app: &tauri::AppHandle,
-    cwd: Option<&str>,
-) -> Result<McpHandle, String> {
-    let project = resolve_bound_project(app, cwd);
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-
-    // 先绑定端口再写 patch：端口拿到之前写出的 patch 只会指向一个不存在的服务。
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("MCP 服务绑定本机端口失败: {}", e))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("MCP 监听端口设置非阻塞失败: {}", e))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("读取 MCP 服务端口失败: {}", e))?
-        .port();
-    let (patch_path, plugin_paths) = write_patch_file(port, &token, cwd)?;
-
-    let cancel = CancellationToken::new();
-    let server_app = app.clone();
-    let server_project = project.clone();
-    let server_token = token.clone();
-    let server_cancel = cancel.clone();
-    // 句柄不参与生命周期（关停由 cancel 控制）；绑定到 `_` 前缀变量，避免
-    // clippy 把"丢弃 future"误判成漏掉 await。
-    let _server_task = tauri::async_runtime::spawn(async move {
-        // std → tokio 监听器：这里已经在 runtime 上下文里，转换失败通常意味着
-        // 端口被别的进程抢走或句柄失效；只留日志，dsh 侧会表现为"工具不可用"。
-        let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("[mcp] 转换监听端口失败: {}", e);
-                return;
-            }
-        };
-        // non_exhaustive：不能写结构体字面量，只能在 Default 上改公开字段
-        let mut config = StreamableHttpServerConfig::default();
-        config.cancellation_token = server_cancel.clone();
-        // MCP 客户端工厂与 AI 回合结束端点各拿一份克隆：两者都必须存活到会话结束。
-        let service_app = server_app.clone();
-        let service_project = server_project.clone();
-        let service: StreamableHttpService<NexusMcpServer, LocalSessionManager> =
-            StreamableHttpService::new(
-                move || Ok(NexusMcpServer::new(service_app.clone(), service_project.clone())),
-                Default::default(),
-                config,
-            );
-        // 自检结果槽位随服务存活：会话结束（或换目录重建）即丢弃
-        let ai_state = (server_app.clone(), server_project.clone(), SelfCheckSlot::default());
-        let router = axum::Router::new()
-            .nest_service("/mcp", service)
-            // dsh 插件在 `agent/turn-stopping` 时调用：AI 改完代码、回合关闭前，
-            // 由 Nexus 按改动文件重启 mode=3 服务。同一 Bearer token，只对本会话生效。
-            .route("/ai/edited", axum::routing::post(ai_edited_handler))
-            // dsh 注入插件在每次组装提示时调用：项目现场摘要 + 上一轮自检 + 知识目录
-            .route("/ai/knowledge", axum::routing::post(ai_knowledge_handler))
-            .with_state(ai_state)
-            // Bearer 校验：端口在回环上，本机其它进程理论上可访问；token 每次会话随机，
-            // 且只写进 dsh 的会话级 patch 文件。失败一律 401，不暴露任何服务信息。
-            .layer(axum::middleware::from_fn(
-                move |req: axum::extract::Request, next: axum::middleware::Next| {
-                    let expected = server_token.clone();
-                    async move {
-                        if bearer_matches(req.headers(), &expected) {
-                            next.run(req).await
-                        } else {
-                            axum::response::Response::builder()
-                                .status(axum::http::StatusCode::UNAUTHORIZED)
-                                .body(axum::body::Body::empty())
-                                .expect("静态响应构造不会失败")
-                        }
-                    }
-                },
-            ));
-        log::info!(
-            "[mcp] 工具服务已启动: http://127.0.0.1:{}/mcp（回合结束钩子: /ai/edited）",
-            port
-        );
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(async move { server_cancel.cancelled().await })
-            .await
-        {
-            log::error!("[mcp] 工具服务异常退出: {}", e);
-        }
-        log::info!("[mcp] 工具服务已停止");
-    });
-
-    log::info!(
-        "[mcp] 会话绑定项目: {}",
-        project
-            .as_ref()
-            .map(|p| format!("{} ({})", p.name, p.id))
-            .unwrap_or_else(|| "（未绑定，服务类工具将拒绝执行）".to_string())
-    );
-    Ok(McpHandle {
-        patch_path,
-        plugin_paths,
-        cancel,
     })
 }
-
-/// 生成 dsh 会话 patch 的内容（MCP 客户端 + 回合结束插件）。
-///
-/// 抽成纯函数便于单测；Cordis patch 的 `- insert:` 语法是硬要求，
-/// 少一层缩进/写错 entry 会让整个会话启动失败。
-fn build_patch_body(
-    port: u16,
-    token: &str,
-    plugin_url: &str,
-    knowledge_url: &str,
-    cwd: &str,
-) -> String {
-    let yaml = |s: &str| s.replace('\'', "''");
-    format!(
-        "# Nexus 生成（会话级 MCP 工具入口 + 回合结束重启钩子）：dsh 停止时自动删除，请勿手改。\n\
-         - insert:\n\
-         \x20   - id: mcp-nexus\n\
-         \x20     name: '@deepseek-ai/dsh-mcp-client'\n\
-         \x20     config:\n\
-         \x20       serverName: nexus\n\
-         \x20       transport: streamable-http\n\
-         \x20       url: http://127.0.0.1:{port}/mcp\n\
-         \x20       headers:\n\
-         \x20         Authorization: 'Bearer {token}'\n\
-         \x20       toolCallTimeoutMs: 600000\n\
-         \x20       failOnStartupError: false\n\
-         \x20   - id: nexus-ai-restart\n\
-         \x20     name: '{plugin_url}'\n\
-         \x20     config:\n\
-         \x20       url: http://127.0.0.1:{port}/ai/edited\n\
-         \x20       token: '{token}'\n\
-         \x20       cwd: '{cwd}'\n\
-         \x20   - id: nexus-project-knowledge\n\
-         \x20     name: '{knowledge_url}'\n\
-         \x20     config:\n\
-         \x20       url: http://127.0.0.1:{port}/ai/knowledge\n\
-         \x20       token: '{token}'\n",
-        plugin_url = yaml(plugin_url),
-        knowledge_url = yaml(knowledge_url),
-        cwd = yaml(cwd),
-    )
-}
-
-/// 生成 dsh 的会话级 patch（`--patch` 覆盖层）与会话插件文件。
-///
-/// 文件名带 pid + 随机后缀：`patchReload: live` 下固定文件名会被后启动的实例
-/// 覆盖（安装版与 dev 版并存是实测过的场景），导致旧会话热重载到新端口。
-fn write_patch_file(
-    port: u16,
-    token: &str,
-    cwd: Option<&str>,
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
-    let dir = crate::data_dir().join("ai");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("创建 MCP 配置目录失败（{}）: {}", dir.display(), e))?;
-    let nonce = uuid::Uuid::new_v4().simple();
-    let pid = std::process::id();
-    let restart_path = dir.join(format!("nexus-ai-restart-{pid}-{nonce}.js"));
-    let knowledge_path = dir.join(format!("nexus-knowledge-{pid}-{nonce}.js"));
-    let path = dir.join(format!("nexus-mcp-{pid}-{nonce}.yml"));
-
-    let write_plugin = |p: &PathBuf, source: &str| -> Result<(), String> {
-        std::fs::write(p, source)
-            .map_err(|e| format!("写入会话插件失败（{}）: {}", p.display(), e))
-    };
-    write_plugin(&restart_path, include_str!("scripts/nexus_ai_restart.js"))?;
-    if let Err(e) = write_plugin(&knowledge_path, include_str!("scripts/nexus_project_knowledge.js")) {
-        let _ = std::fs::remove_file(&restart_path);
-        return Err(e);
-    }
-
-    // Windows 路径 → file URL。插件内容里没有 import，Cordis 用原生 ESM 直接加载。
-    let to_file_url = |p: &PathBuf| {
-        format!(
-            "file:///{}",
-            p.to_string_lossy()
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .replace(' ', "%20")
-        )
-    };
-    let cwd = cwd.unwrap_or("").replace('\\', "/");
-    let body = build_patch_body(port, token, &to_file_url(&restart_path), &to_file_url(&knowledge_path), &cwd);
-    if let Err(e) = std::fs::write(&path, body) {
-        // patch 没写成，插件文件不能留下（否则下次启动清理前会多两个孤儿文件）
-        let _ = std::fs::remove_file(&restart_path);
-        let _ = std::fs::remove_file(&knowledge_path);
-        return Err(format!("写入 MCP patch 文件失败（{}）: {}", path.display(), e));
-    }
-    Ok((path, vec![restart_path, knowledge_path]))
-}
-
-/// 清理上次进程遗留的 MCP patch 文件（内含一次性 Bearer token）。
-///
-/// 正常路径由 `McpHandle::drop` 删除；进程被强杀/崩溃/开发热重启时走不到。
-/// 按文件名中的 pid 判活：**只删进程已不存在的那份**——本机可能同时跑着安装版与
-/// dev 版（实测过），另一个实例的 patch 可能正要被它自己启动的 dsh 读取。
-/// pid 被无关进程复用时只会"多留一个文件"，不会误删活实例的配置。
-#[cfg(windows)]
-pub(crate) fn cleanup_stale_patch_files() {
-    let dir = crate::data_dir().join("ai");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(rest) = name
-            .strip_prefix("nexus-mcp-")
-            .or_else(|| name.strip_prefix("nexus-ai-restart-"))
-            .or_else(|| name.strip_prefix("nexus-knowledge-"))
-        else { continue };
-        if !(name.ends_with(".yml") || name.ends_with(".js")) { continue; }
-        let Some(pid) = rest.split('-').next().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        // 句柄身份不受 pid 复用影响；查不到（进程已退出/无权限）按"已退出"处理。
-        // 这些文件只在启动时被读一次，误删活实例的文件的唯一后果是它本次 MCP 不可用
-        let owner_alive = crate::core::winproc::OwnedProcess::open(pid)
-            .map(|p| p.is_alive())
-            .unwrap_or(false);
-        if owner_alive {
-            continue;
-        }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => log::info!("[mcp] 已清理遗留会话文件: {}", name),
-            Err(e) => log::warn!(
-                "[mcp] 清理遗留会话文件失败（{}）: {}",
-                entry.path().display(),
-                e
-            ),
-        }
-    }
-}
-
-/// 会话 cwd → 所属项目。取**最长前缀**：cwd 可能是项目下的服务工作目录。
-fn resolve_bound_project(app: &tauri::AppHandle, cwd: Option<&str>) -> Option<BoundProject> {
-    let cwd = cwd?;
-    let target = normalize_path(cwd);
-    let state = app.state::<AppState>();
-    let projects: Vec<(String, String, String)> = match state.db.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare("SELECT id, name, path FROM projects")
-            .map_err(|e| format!("查询项目列表失败: {}", e))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| format!("读取项目数据失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("解析项目数据失败: {}", e))?);
-        }
-        Ok(out)
-    }) {
-        Ok(p) => p,
-        Err(e) => {
-            // 不能静默降级成"未绑定项目"：那会让服务类工具报出误导性的原因
-            log::warn!("[mcp] 解析会话所属项目失败: {}", e);
-            return None;
-        }
-    };
-    projects
-        .into_iter()
-        .filter(|(_, _, path)| {
-            let p = normalize_path(path);
-            target == p || target.starts_with(&(p + "\\"))
-        })
-        .max_by_key(|(_, _, path)| normalize_path(path).len())
-        .map(|(id, name, path)| BoundProject { id, name, path })
-}
-
-/// Windows 路径归一化：分隔符统一、大小写统一、去尾部反斜杠（`C:\` 保留）。
-fn normalize_path(s: &str) -> String {
-    let mut n = s.trim().replace('/', "\\").to_lowercase();
-    while n.len() > 3 && n.ends_with('\\') {
-        n.pop();
-    }
-    n
-}
-
-/// 一个服务的监听配置命中了哪些改动文件（只做路径匹配，不看运行态）。
-///
-/// 与文件监听共用 `ServiceWatchConfig::matches_path`：前缀、include、exclude 的
-/// 语义必须完全一致，否则「监听会触发的改动」与「AI 修改后重启的改动」会分叉。
-fn affected_files_for_watch_config(
-    watch_paths: &str,
-    watch_include: &str,
-    watch_exclude: &str,
-    changed: &[PathBuf],
-) -> Result<Vec<String>, String> {
-    let paths: Vec<String> = serde_json::from_str(watch_paths)
-        .map_err(|e| format!("监听路径配置格式错误: {}", e))?;
-    if paths.is_empty() { return Ok(Vec::new()); }
-    let include: Vec<String> = watch_include.lines()
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let exclude: Vec<String> = watch_exclude.lines()
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let cfg = crate::core::file_watcher::ServiceWatchConfig::new(
-        String::new(), String::new(), paths, include, exclude, 3,
-    );
-    Ok(changed.iter()
-        .filter(|p| cfg.matches_path(p))
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .collect())
-}
-
-/// 把改动文件映射到 mode=3 的服务并逐个重启。
-///
-/// MCP 工具 `restart_services_after_edit` 与 dsh 回合结束钩子（`/ai/edited`）共用：
-/// 匹配/跳过/重启规则只有一份。`source` 只用于日志区分是谁触发的。
-async fn restart_services_for_changed_files(
-    app: &tauri::AppHandle,
-    project: &BoundProject,
-    changed_files: &[String],
-    source: &str,
-) -> Result<Value, String> {
-    if changed_files.is_empty() {
-        return Ok(json!({
-            "ok": true,
-            "restarted": [],
-            "skipped": [],
-            "failed": [],
-            "note": "没有传入改动文件，未重启任何服务",
-        }));
-    }
-    if changed_files.len() > RESTART_AFTER_EDIT_MAX_FILES {
-        return Err(format!(
-            "changed_files 最多 {} 个（本次 {} 个）；请只传本轮实际修改的文件",
-            RESTART_AFTER_EDIT_MAX_FILES,
-            changed_files.len()
-        ));
-    }
-
-    // 绝对路径原样使用；相对路径按项目根目录解析。去重按统一分隔符的字符串。
-    let mut changed: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for raw in changed_files {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() { continue; }
-        let path = PathBuf::from(trimmed);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            Path::new(&project.path).join(path)
-        };
-        let key = path.to_string_lossy().replace('\\', "/");
-        if seen.insert(key) {
-            changed.push(path);
-        }
-    }
-    if changed.is_empty() {
-        return Ok(json!({
-            "ok": true,
-            "restarted": [],
-            "skipped": [],
-            "failed": [],
-            "note": "changed_files 里没有有效路径，未重启任何服务",
-        }));
-    }
-
-    let state = app.state::<AppState>();
-    let services = state.db.with_conn(|conn| {
-        crate::database::query_services_by_project(conn, &project.id)
-    })?;
-    let status = crate::commands::process::get_running(app.clone()).await?;
-    // starting 的服务可能正在构建；重启会杀掉构建，跳过等它先落定。
-    let phases: HashMap<String, String> = status
-        .running
-        .iter()
-        .filter(|r| r.project_id == project.id)
-        .map(|r| (r.service_id.clone(), r.phase.clone()))
-        .collect();
-
-    let mut restarted = Vec::new();
-    let mut skipped = Vec::new();
-    let mut failed = Vec::new();
-
-    for svc in services.into_iter().filter(|s| s.enabled && s.restart_mode == 3) {
-        let matched = match affected_files_for_watch_config(
-            &svc.watch_paths, &svc.watch_include, &svc.watch_exclude, &changed,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                skipped.push(json!({
-                    "id": svc.id, "name": svc.name,
-                    "reason": e,
-                }));
-                continue;
-            }
-        };
-        if matched.is_empty() { continue; }
-        let sample: Vec<String> = matched.iter()
-            .take(RESTART_AFTER_EDIT_SAMPLE_FILES).cloned().collect();
-
-        match phases.get(&svc.id).map(String::as_str) {
-            None => {
-                skipped.push(json!({
-                    "id": svc.id, "name": svc.name,
-                    "reason": "未运行（本工具只重启正在运行的服务；若刚修复了它的启动失败，请调用 restart_service）",
-                    "matched_count": matched.len(),
-                    "matched_files": sample,
-                }));
-                continue;
-            }
-            Some("starting") => {
-                skipped.push(json!({
-                    "id": svc.id, "name": svc.name,
-                    "reason": "仍在启动/构建中，已跳过以避免打断构建；可稍后再次调用",
-                    "matched_count": matched.len(),
-                    "matched_files": sample,
-                }));
-                continue;
-            }
-            Some(_) => {}
-        }
-
-        // 改代码后的重启必须重新构建（编译型服务启动跑的是产物）；
-        // 与前端「重启」（纯重启）区分，见 restart_service 的说明
-        match crate::commands::process::build_and_restart_service(app.clone(), svc.id.clone()).await {
-            Ok(()) => {
-                log::info!(
-                    "[mcp] {} 重启服务 {} ({})，命中 {} 个文件（样例 {}）",
-                    source, svc.name, svc.id, matched.len(),
-                    matched.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-                );
-                restarted.push(json!({
-                    "id": svc.id, "name": svc.name,
-                    "matched_count": matched.len(),
-                    "matched_files": sample,
-                }));
-            }
-            Err(e) => {
-                log::warn!("[mcp] {} 重启服务 {} ({}) 失败: {}", source, svc.name, svc.id, e);
-                failed.push(json!({
-                    "id": svc.id, "name": svc.name,
-                    "error": e,
-                    "matched_count": matched.len(),
-                }));
-            }
-        }
-    }
-
-    let note = if !failed.is_empty() {
-        "部分服务重启失败，详见 failed；可查看日志后修复并调用 restart_service 重试"
-    } else if !restarted.is_empty() {
-        "重启已发起；构建可能需要时间，需要确认时调用 wait_for_ready"
-    } else if !skipped.is_empty() {
-        "命中的服务都没有实际重启；详见 skipped"
-    } else {
-        "传入的文件没有命中任何开启「AI 修改后重启」的服务（检查服务的监听路径）"
-    };
-    Ok(json!({
-        "ok": failed.is_empty(),
-        "project": { "id": project.id, "name": project.name },
-        "changed_files": changed.len(),
-        "restarted": restarted,
-        "skipped": skipped,
-        "failed": failed,
-        "note": note,
-    }))
-}
-
-// ── MCP server ────────────────────────────────────────────────
 
 #[derive(Clone)]
 struct NexusMcpServer {
@@ -1472,6 +500,12 @@ struct GetProjectKnowledgeArgs {
     /// 按类别过滤；省略 = 全部
     #[serde(default)]
     kind: Option<String>,
+    /// 分页偏移（默认 0）；配合 limit 翻页读全量详情
+    #[serde(default)]
+    offset: Option<u32>,
+    /// 本次最多返回几条（默认 10，上限 50）
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1479,6 +513,11 @@ struct UpsertProjectKnowledgeArgs {
     kind: String,
     title: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyProjectKnowledgeArgs {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -1791,27 +830,41 @@ impl NexusMcpServer {
             ),
             Tool::new(
                 "get_project_knowledge",
-                "读取当前项目知识库（AI 跨会话积累的项目事实：依赖关系/启动方式/踩坑/约定，保存在 Nexus 数据库，随项目删除）。**开始处理项目任务前先调用一次**；写入前也用它查重。query 按标题/内容包含匹配，kind 按类别过滤。项目知识库的目录摘要会由 Nexus 自动注入每轮上下文，这里用于读取详情。",
+                "读取当前项目知识库（AI 跨会话积累的项目事实：依赖关系/启动方式/踩坑/约定，保存在 Nexus 数据库，随项目删除）。**开始处理项目任务前先调用一次**；写入前也用它查重。query 按标题/内容包含匹配（字面匹配，% 和 _ 不是通配符），kind 按类别过滤，offset/limit 翻页（默认 10 条，limit 上限 50）。每条带 last_verified_at 与 stale：stale=true 表示上次核实超过 30 天——先验证再依赖，确认仍成立后调用 verify_project_knowledge 刷新。项目知识库的目录摘要会由 Nexus 自动注入每轮上下文，这里用于读取详情。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "可选：按标题/内容包含匹配" },
-                        "kind": { "type": "string", "description": "可选：dependency / startup / pitfall / convention / note" }
+                        "kind": { "type": "string", "description": "可选：dependency / startup / pitfall / convention / note" },
+                        "offset": { "type": "integer", "description": "可选：分页偏移，默认 0（配合 limit 翻页读全量详情）" },
+                        "limit": { "type": "integer", "description": "可选：本次最多返回几条，默认 10，上限 50" }
                     },
                     "additionalProperties": false
                 })),
             ),
             Tool::new(
                 "upsert_project_knowledge",
-                "记录/更新一条项目知识（同一 kind+title 视为同一条事实，更新而不是重复追加）。写入要求：基于本项目的实际观察/验证，不写猜测；不重复可查的配置（命令/端口以 Nexus 数据库为准），只写推导结论与验证方法；不写密钥/凭据；标题一句话、内容简短。内容支持 Markdown（列表/代码块/链接等）。kind：dependency（依赖关系）、startup（启动顺序/方式）、pitfall（坑与处理）、convention（项目约定）、note（其它）。",
+                "记录/更新一条项目知识（同一 kind+title 视为同一条事实，更新而不是重复追加）。写入要求：基于本项目的实际观察/验证，不写猜测；不重复可查的配置（命令/端口以 Nexus 数据库为准），只写推导结论与验证方法；可记录本项目使用的本地/测试环境登录账号与密码并注明用途（密码建议放正文后续行——每轮自动注入的目录摘要只带标题与首行；get_project_knowledge 可读全文）；生产环境/高权限密钥、个人账号、云服务 AccessKey 等不要写；标题一句话、内容简短（上限：标题 ≤120 字符、内容 ≤2000 字符、每项目 100 条；更新已有 kind+title 不受条数上限影响；写入即视为本次核实）。内容支持 Markdown（列表/代码块/链接等）。kind：dependency（依赖关系）、startup（启动顺序/方式）、pitfall（坑与处理）、convention（项目约定）、note（其它）。",
                 schema(json!({
                     "type": "object",
                     "properties": {
                         "kind": { "type": "string", "description": "dependency / startup / pitfall / convention / note" },
                         "title": { "type": "string", "description": "一句话短标题（同 kind 内唯一，更新事实时复用原标题）" },
-                        "content": { "type": "string", "description": "简短结论与验证方法，支持 Markdown；不写密钥，不抄配置" }
+                        "content": { "type": "string", "description": "简短结论与验证方法，支持 Markdown；本地/测试环境登录账号密码可按需记录并注明用途（密码建议别放首行），不写生产密钥，不抄配置" }
                     },
                     "required": ["kind", "title", "content"],
+                    "additionalProperties": false
+                })),
+            ),
+            Tool::new(
+                "verify_project_knowledge",
+                "把一条项目知识的「上次核实时间」刷新为现在（不改内容）。当你本轮实际验证了某条 stale（上次核实超过 30 天）的知识仍然成立时调用；内容有变请改用 upsert_project_knowledge 更新。",
+                schema(json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "知识条目 id（get_project_knowledge 返回）" }
+                    },
+                    "required": ["id"],
                     "additionalProperties": false
                 })),
             ),
@@ -2115,11 +1168,17 @@ impl NexusMcpServer {
     }
 
     /// 在本项目内按 id 或名称解析服务；找不到/重名都返回候选，不猜。
-    fn resolve_service(&self, wanted: &str) -> Result<crate::models::Service, String> {
+    ///
+    /// 结构化错误（AppError）：找不到 → `service_not_found`、重名 → `service_ambiguous`
+    /// （调用方按 code 分支，不再 `contains("找不到服务")` 猜文案）；空输入 → `invalid_input`。
+    fn resolve_service(
+        &self,
+        wanted: &str,
+    ) -> Result<crate::models::Service, crate::error::AppError> {
         let (project, services, _) = self.project_services()?;
         let wanted = wanted.trim();
         if wanted.is_empty() {
-            return Err("service 不能为空".into());
+            return Err(crate::error::AppError::new("invalid_input", "service 不能为空"));
         }
         let matches: Vec<crate::models::Service> = services
             .into_iter()
@@ -2127,16 +1186,22 @@ impl NexusMcpServer {
             .collect();
         match matches.len() {
             1 => Ok(matches.into_iter().next().expect("长度已确认")),
-            0 => Err(format!("项目「{}」中找不到服务「{}」", project.name, wanted)),
+            0 => Err(crate::error::AppError::new(
+                "service_not_found",
+                format!("项目「{}」中找不到服务「{}」", project.name, wanted),
+            )),
             _ => {
                 let candidates: Vec<String> = matches
                     .iter()
                     .map(|s| format!("{} ({})", s.name, s.id))
                     .collect();
-                Err(format!(
-                    "服务名「{}」不唯一，请改用 id：{}",
-                    wanted,
-                    candidates.join("、")
+                Err(crate::error::AppError::new(
+                    "service_ambiguous",
+                    format!(
+                        "服务名「{}」不唯一，请改用 id：{}",
+                        wanted,
+                        candidates.join("、")
+                    ),
                 ))
             }
         }
@@ -2185,71 +1250,54 @@ impl NexusMcpServer {
         let args: ServiceArgs = parse_args(args)?;
         let service = match self.resolve_service(&args.service) {
             Ok(s) => s,
-            Err(e) if e.contains("找不到服务") => {
+            Err(e) if e.code == "service_not_found" => {
                 return Err(format!(
-                    "{e}。如果这是项目应有但未登记的服务，请先用 Nexus 添加（add_service 或 prepare_add_service），不要用终端直接跑"
+                    "{}。如果这是项目应有但未登记的服务，请先用 Nexus 添加（add_service 或 prepare_add_service），不要用终端直接跑",
+                    e.message
                 ))
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.message),
         };
-        // 与 UI 的启动前预检同一口径：端口被占时**不 spawn**，直接把占用进程交给模型。
-        // **绝不自动结束占用进程**——MCP 没有这个能力，也不该有；由用户决定怎么处理。
-        match crate::commands::process::check_service_start_conflict(
-            self.app.clone(), service.id.clone(),
-        ).await {
-            Ok(Some(conflict)) => {
-                let who = conflict.occupants.iter()
-                    .map(|o| format!("{} (PID {})", o.name, o.pid))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                log::warn!(
-                    "[mcp] 启动服务 {} ({}) 端口冲突: port={}, occupants={}",
-                    service.name, service.id, conflict.port, who
-                );
+        // 统一启动工作流（commands::service_workflow）：端口预检 → 启动 → 挂该服务监听。
+        // 与界面 startSingleService 同一条路径，不再在 MCP 里另写一遍。
+        let outcome = match crate::commands::service_workflow::start_service_flow(
+            &self.app,
+            &service.id,
+            false,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                let log_tail = self.failure_log_tail(&service).await;
+                log::warn!("[mcp] 启动服务 {} ({}) 失败: {}（已附带日志）", service.name, service.id, e);
                 return Ok(json!({
                     "ok": false,
-                    "error": format!("端口 {} 已被 {} 占用", conflict.port, who),
+                    "error": e,
                     "service": { "id": service.id, "name": service.name },
-                    "port_conflict": conflict,
-                    "note": "端口被占用，未启动。请把占用进程信息告诉用户，由用户决定停止占用进程或修改服务端口；不要反复重试，也不要尝试自行结束进程。",
+                    "log_tail": log_tail,
+                    "note": "启动失败，已自动附带该服务最近日志",
                 }));
             }
-            Ok(None) => {}
-            Err(e) => {
-                // 预检失败不阻断启动（与 UI 同口径）；真正的失败会在 wait_for_ready 里带日志
-                log::warn!("[mcp] 启动前端口预检失败（继续启动）: {}", e);
-            }
-        }
-        if let Err(e) = crate::commands::process::start_service(self.app.clone(), service.id.clone()).await {
-            let log_tail = self.failure_log_tail(&service).await;
-            log::warn!("[mcp] 启动服务 {} ({}) 失败: {}（已附带日志）", service.name, service.id, e);
+        };
+        if let Some(conflict) = &outcome.port_conflict {
+            let who = conflict.occupants.iter()
+                .map(|o| format!("{} (PID {})", o.name, o.pid))
+                .collect::<Vec<_>>()
+                .join("、");
+            log::warn!(
+                "[mcp] 启动服务 {} ({}) 端口冲突: port={}, occupants={}",
+                service.name, service.id, conflict.port, who
+            );
             return Ok(json!({
                 "ok": false,
-                "error": e,
+                "error": format!("端口 {} 已被 {} 占用", conflict.port, who),
                 "service": { "id": service.id, "name": service.name },
-                "log_tail": log_tail,
-                "note": "启动失败，已自动附带该服务最近日志",
+                "port_conflict": conflict,
+                "note": "端口被占用，未启动。请把占用进程信息告诉用户，由用户决定停止占用进程或修改服务端口；不要反复重试，也不要尝试自行结束进程。",
             }));
         }
-        // 与 UI 的 startSingleService 同口径：启动成功后挂上该服务的文件监听
-        // （restart_mode 为 1/2 且配置了监听路径才真正生效）。监听失败不回滚启动。
-        let watch_error = match crate::commands::watcher::start_watching(
-            self.app.clone(), service.project_id.clone(), Some(service.id.clone()),
-        ).await {
-            Ok(()) => None,
-            Err(e) => {
-                log::warn!("[mcp] 启动服务 {} 后挂文件监听失败: {}", service.name, e);
-                Some(e)
-            }
-        };
-        // 单服务启动最容易漏掉"项目里其他已启用服务还没起"：直接回给模型，
-        // 让它自己判断用户是不是要启动整个项目，而不是只报告这一个服务成功。
-        let other_enabled_not_running: Vec<String> = self.project_services()
-            .map(|(_, all, running_now)| all.into_iter()
-                .filter(|s| s.enabled && s.id != service.id && !running_now.contains(&s.id))
-                .map(|s| s.name)
-                .collect())
-            .unwrap_or_default();
+        let other_enabled_not_running = outcome.other_enabled_not_running;
         log::info!(
             "[mcp] 已启动服务 {} ({})（项目内其他已启用未运行 {} 个）",
             service.name, service.id, other_enabled_not_running.len()
@@ -2262,7 +1310,7 @@ impl NexusMcpServer {
         Ok(json!({
             "ok": true,
             "service": { "id": service.id, "name": service.name },
-            "watch_error": watch_error,
+            "watch_error": outcome.watch_error,
             "other_enabled_not_running": other_enabled_not_running,
             "note": note,
         }))
@@ -2270,8 +1318,8 @@ impl NexusMcpServer {
 
     async fn tool_stop_service(&self, args: Option<JsonObject>) -> Result<Value, String> {
         let args: ServiceArgs = parse_args(args)?;
-        let service = self.resolve_service(&args.service)?;
-        crate::commands::process::stop_service(self.app.clone(), service.id.clone()).await?;
+        let service = self.resolve_service(&args.service).map_err(|e| e.message)?;
+        crate::commands::service_workflow::stop_service_flow(&self.app, &service.id).await?;
         log::info!("[mcp] 已停止服务 {} ({})", service.name, service.id);
         Ok(json!({
             "ok": true,
@@ -2286,7 +1334,7 @@ impl NexusMcpServer {
     /// 删除前必须由用户确认；通用桥的 `confirm: true` 只是模型写的意图声明，不是人点的。
     async fn tool_delete_service(&self, args: Option<JsonObject>) -> Result<Value, String> {
         let args: ServiceArgs = parse_args(args)?;
-        let service = self.resolve_service(&args.service)?;
+        let service = self.resolve_service(&args.service).map_err(|e| e.message)?;
         let detail = format!(
             "删除服务\n服务：{}\n命令：{}\n工作目录：{}\n\n会先停止它的运行实例，然后删除 Nexus 记录（不删除文件）。此操作不可逆。",
             service.name, service.command, service.cwd
@@ -2313,29 +1361,36 @@ impl NexusMcpServer {
         let args: ServiceArgs = parse_args(args)?;
         let service = match self.resolve_service(&args.service) {
             Ok(s) => s,
-            Err(e) if e.contains("找不到服务") => {
+            Err(e) if e.code == "service_not_found" => {
                 return Err(format!(
-                    "{e}。如果这是项目应有但未登记的服务，请先用 Nexus 添加（add_service 或 prepare_add_service），不要用终端直接跑"
+                    "{}。如果这是项目应有但未登记的服务，请先用 Nexus 添加（add_service 或 prepare_add_service），不要用终端直接跑",
+                    e.message
                 ))
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.message),
         };
-        // AI 的「重启」是"让新代码生效"：走构建并重启（纯重启由界面按钮发起）
-        if let Err(e) = crate::commands::process::build_and_restart_service(self.app.clone(), service.id.clone()).await {
-            let log_tail = self.failure_log_tail(&service).await;
-            log::warn!("[mcp] 重启服务 {} ({}) 失败: {}（已附带日志）", service.name, service.id, e);
-            return Ok(json!({
-                "ok": false,
-                "error": e,
-                "service": { "id": service.id, "name": service.name },
-                "log_tail": log_tail,
-                "note": "重启失败，已自动附带该服务最近日志",
-            }));
-        }
+        // AI 的「重启」是"让新代码生效"：走构建并重启（纯重启由界面按钮发起）。
+        // 统一工作流：构建成功启动后补挂该服务的文件监听（原 MCP 这条路径不挂监听）。
+        let watch_error = match crate::commands::service_workflow::build_restart_service_flow(&self.app, &service.id).await {
+            Ok(w) => w,
+            Err(e) => {
+                let log_tail = self.failure_log_tail(&service).await;
+                log::warn!("[mcp] 重启服务 {} ({}) 失败: {}（已附带日志）", service.name, service.id, e);
+                return Ok(json!({
+                    "ok": false,
+                    "error": e.message,
+                    "error_code": e.code,
+                    "service": { "id": service.id, "name": service.name },
+                    "log_tail": log_tail,
+                    "note": "重启失败，已自动附带该服务最近日志",
+                }));
+            }
+        };
         log::info!("[mcp] 已重启服务 {} ({})", service.name, service.id);
         Ok(json!({
             "ok": true,
             "service": { "id": service.id, "name": service.name },
+            "watch_error": watch_error,
             "note": "重启已发起；请调用 wait_for_ready 等待就绪；若失败，日志会自动附带",
         }))
     }
@@ -2400,7 +1455,7 @@ impl NexusMcpServer {
             || args.env_set.as_ref().is_some_and(|m| !m.is_empty())
             || args.env_unset.as_ref().is_some_and(|v| !v.is_empty());
 
-        let current = self.resolve_service(&args.service)?;
+        let current = self.resolve_service(&args.service).map_err(|e| e.message)?;
         let name = match args.name {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
             Some(_) => return Err("name 不能为空".into()),
@@ -2578,26 +1633,12 @@ impl NexusMcpServer {
                 project.name
             ));
         }
-        let result =
-            crate::commands::process::start_project_services(self.app.clone(), project.id.clone()).await?;
-        let errors = result.errors;
-        let cancelled = result.cancelled;
-        // 与 UI 的 startProjectServices 同口径：项目启动后启动项目级文件监听。
-        // 启动本身已发起；监听失败只通过 watch_error 返回，不回滚。
-        // 被停止取消时不能开监听：停止已把它关掉，再开会留下"已停止仍在监听"的残留。
-        let watch_error = if cancelled {
-            None
-        } else {
-            match crate::commands::watcher::start_watching(
-                self.app.clone(), project.id.clone(), None,
-            ).await {
-                Ok(()) => None,
-                Err(e) => {
-                    log::warn!("[mcp] 启动项目 {} 后挂文件监听失败: {}", project.name, e);
-                    Some(e)
-                }
-            }
-        };
+        // 统一批量启动工作流（commands::service_workflow）：启动全部已启用服务 → 挂项目级监听。
+        let outcome =
+            crate::commands::service_workflow::start_project_flow(&self.app, &project.id).await?;
+        let errors = outcome.errors;
+        let cancelled = outcome.cancelled;
+        let watch_error = outcome.watch_error;
         // 失败时自动附带日志，覆盖两种失败形态：
         // - spawn 失败：不会进 running/failed 表，只能从 errors 的服务名前缀定位；
         // - 启动后立刻崩溃：此时可能在 get_running 的 failed 表里。
@@ -2866,16 +1907,33 @@ impl NexusMcpServer {
             .as_deref()
             .map(str::trim)
             .filter(|k| !k.is_empty());
+        if let Some(k) = kind {
+            if !crate::core::knowledge::KINDS.contains(&k) {
+                return Err(format!(
+                    "kind 必须是 {} 之一",
+                    crate::core::knowledge::KINDS.join(" / ")
+                ));
+            }
+        }
         let entries: Vec<_> = crate::core::knowledge::list(&state.db, &project.id, args.query.as_deref())?
             .into_iter()
             .filter(|e| kind.is_none_or(|k| e.kind == k))
             .collect();
         let total = entries.len();
-        // 返回有界：AI 通常是按 query/kind 查；全量留给用户界面
-        const MAX_RETURN: usize = 10;
-        let items: Vec<Value> = entries
+        // 返回有界（防止一次把 100 条 × 2000 字全塞进上下文），但必须能翻页读到全量：
+        // 默认 10 条、上限 50 条；越界 offset → 空页而不是报错。
+        const DEFAULT_LIMIT: usize = 10;
+        const MAX_LIMIT: usize = 50;
+        let offset = args.offset.unwrap_or(0) as usize;
+        let limit = args
+            .limit
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_LIMIT)
+            .clamp(1, MAX_LIMIT);
+        let (page, has_more) = crate::core::knowledge::page(&entries, offset, limit);
+        let next_offset = offset.saturating_add(page.len());
+        let items: Vec<Value> = page
             .iter()
-            .take(MAX_RETURN)
             .map(|e| {
                 json!({
                     "id": e.id,
@@ -2883,15 +1941,34 @@ impl NexusMcpServer {
                     "title": e.title,
                     "content": e.content,
                     "updated_at": e.updated_at,
+                    "last_verified_at": e.last_verified_at,
+                    "stale": crate::core::knowledge::is_stale_now(&e.last_verified_at),
                 })
             })
             .collect();
-        let note = if total > MAX_RETURN {
-            format!("共 {total} 条，仅返回最近 {MAX_RETURN} 条；用 query/kind 缩小范围")
+        let returned = page.len();
+        let note = if has_more {
+            format!(
+                "共 {total} 条，本次返回第 {}–{} 条（offset={offset}, limit={limit}）；用 offset={next_offset} 继续翻页，或用 query/kind 缩小范围",
+                offset + 1,
+                offset + returned
+            )
+        } else if offset > 0 && returned == 0 {
+            format!("共 {total} 条；offset={offset} 已越过末尾")
         } else {
             String::new()
         };
-        Ok(json!({ "ok": true, "total": total, "items": items, "note": note }))
+        Ok(json!({
+            "ok": true,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "returned": returned,
+            "has_more": has_more,
+            "next_offset": if has_more { Some(next_offset) } else { None },
+            "items": items,
+            "note": note,
+        }))
     }
 
     fn tool_upsert_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
@@ -2916,6 +1993,21 @@ impl NexusMcpServer {
         }))
     }
 
+    fn tool_verify_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
+        let project = self.require_project()?;
+        let args: VerifyProjectKnowledgeArgs = parse_args(args)?;
+        let state = self.app.state::<AppState>();
+        // verify 内含归属校验：id 不存在 / 属于别的项目都会拒绝
+        let entry = crate::core::knowledge::verify(&state.db, &project.id, &args.id)?;
+        Ok(json!({
+            "ok": true,
+            "id": entry.id,
+            "title": entry.title,
+            "last_verified_at": entry.last_verified_at,
+            "note": "已刷新核实时间（内容未变）；该条不再标「待核实」",
+        }))
+    }
+
     fn tool_delete_project_knowledge(&self, args: Option<JsonObject>) -> Result<Value, String> {
         let project = self.require_project()?;
         let args: DeleteProjectKnowledgeArgs = parse_args(args)?;
@@ -2934,531 +2026,6 @@ impl NexusMcpServer {
     }
 }
 
-impl ServerHandler for NexusMcpServer {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("nexus", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Nexus 工具服务：常用操作有语义工具（查询/启停/改配置/恢复循环）。\
-                 其余功能（服务模板、Node 版本、打开工具、开机启动、布局等）\
-                 先用 nexus_commands 查命令目录，再用 nexus_invoke 执行；\
-                 项目/服务类命令都只能操作当前会话项目（要操作其它项目，请先在 Nexus 切换项目并重开 AI 面板）；\
-                 可以只读列出全部项目，但写操作不能跨项目。\
-                 通过 nexus_invoke 执行的删除/卸载等不可逆命令必须在 params 里传 confirm: true；\
-                 语义 delete_service 自带用户确认，不需要 confirm。\
-                 启动/管理优先走 Nexus，不要用终端直接跑服务：\
-                 用户说“启动项目/服务”时，先 list_services + get_running 查现状；已在运行的不重复启动。\
-                 目标服务不在服务列表：不要直接在 shell 起进程（Nexus 看不到、停不掉、没有日志/端口/重启管理）。\
-                 先通过 Nexus 添加：用户要现在跑 → nexus_invoke add_service（会弹确认，需完整字段）；\
-                 配置需要用户检查/修改 → prepare_add_service；启动命令/工作目录不确定时先查项目结构或问用户，\
-                 不要用项目根/上级目录顶替（服务在 D:\\a\\b 就填 D:\\a\\b），也不要猜一个命令直接跑。\
-                 创建后必须立即 start_service/start_project，wait_for_ready 并读日志验证运行——添加完就结束等于没完成；\
-                 验证失败/日志显示依赖缺失时按下面的依赖流程处理。\
-                 服务已存在但 enabled=false：直接 start_service，或 update_service 打开 enabled；不要重复创建。\
-                 新增服务名在当前项目内保持唯一（重名会让按名称解析失败）；先查 list_services 避免重复登记。\
-                 中间件端口已被外部进程占用：先报告占用进程，不要重复启动或擅自结束外部进程；是否交给 Nexus 管理由用户决定。\
-                 一次性构建/测试命令用终端或 run_tool_command；长期运行的服务必须建成 Nexus 服务。\
-                 为测试/诊断临时添加的服务：名字加「临时-」前缀；测试完成后（无论成功失败）用 delete_service 删除\
-                 （会弹用户确认；只删 Nexus 记录，不删文件），并在回复里说明新增/删除了哪些服务；\
-                 用户明确要保留的除外。不要删除用户已有服务。\
-                 启动流程：用户说“启动项目”→ 用 start_project（全部已启用），不要逐个 start_service；\
-                 用户说“启动某个服务”→ 先 list_services，若项目还有其他已启用服务未运行且该服务依赖它们\
-                 （中间件/注册中心/网关等），先一并启动或启动项目；不确定就问用户。\
-                 start_project 的 not_enabled / start_service 的 other_enabled_not_running 是提示：这些服务没起；\
-                 该起就起，不要只报告一个服务成功。\
-                 启动/重启后必须 wait_for_ready，并检查 running/failed/failed_logs；进程活着不等于业务可用；\
-                 日志里出现连接拒绝/端口/找不到依赖时，先按真实证据识别依赖（配置里的连接串、docker-compose、\
-                 日志里的 host 与端口），不要猜：\
-                 依赖已登记或已在运行 → 不重复添加；已由系统服务/容器/远程提供 → 只确认连通性并在回复里说明，\
-                 不要重复启动，也不要擅自结束外部进程。\
-                 依赖缺失且属于本机可管理的服务 → 先向用户说明「缺什么、判断依据、建议配置」，**征得同意后**再 add_service；\
-                 添加后配 health_check（TCP/日志关键字）并用 sort_index 排在依赖方之前，启动并 wait_for_ready 验证就绪，\
-                 再重启/验证主服务。远程依赖只在报告里给地址，不要当作本地服务添加。不要用 shell 起依赖。\
-                 汇报时说明：启动了哪些、哪些未启用/跳过/失败/未就绪，以及日志里的关键错误。\
-                 项目启动顺序：用 sort_index 把被依赖的服务排在前面；确实会被后续服务连接/需要的服务配 health_check（TCP/日志）\
-                 并保持 health_required=true（默认），start_project 会等它就绪再起后面的服务。\
-                 health_required 判定（它只决定「启动完本服务后，是否等它再启动排在它后面的服务」）：\
-                 后面有服务在启动/早期运行会连接或需要它（数据库/Redis/MQ/注册中心/被调用的后端 API）→ true；\
-                 后面没有服务依赖它（前端、独立工具、互不调用的服务）→ false，让后面的服务立即继续以节省时间\
-                 （例：后端排在前面而前端不依赖后端起服务 → 后端设 false，两者几乎同时拉起）；\
-                 不要把真依赖设成 false，否则依赖方会在它未就绪时启动；本服务是最后一个时该开关不影响启动节奏。\
-                 false 不关闭检查本身：ready/unready 状态与自动重启探测照常使用；\
-                 没有 health_check 时只按顺序 spawn，不保证依赖已就绪。\
-                 代码修改完成后（本轮结束前），如果改动过任何文件，必须调用 \
-                 restart_services_after_edit 并传入本轮修改文件的绝对路径；没有改文件就不要调用。\
-                 人工改代码不需要你调用它。\
-                 新建/从模板添加服务时，每个选项都要按项目实际情况判断，不要照抄默认值或模板值：\
-                 先读项目里的启动入口（package.json scripts、pom.xml/build.gradle、Dockerfile、\
-                 docker-compose、README）分清哪些是源码服务、哪些是中间件/基础设施，再逐项配置。\
-                 ① restart_mode：代码会被你修改、改完需要重启的服务传 3（仅 AI 修改后重启）；\
-                 中间件/基础设施/不需要重启的传 0。\
-                 ② show_file_tree：源码型服务（前端/后端代码工程）传 true；\
-                 中间件/基础设施、构建/脚本服务传 false。\
-                 ③ open_enabled：只有浏览器可访问的前端/门户才开并给 open_port；\
-                 后端 API、中间件、构建/脚本服务保持关闭（false/0）；省略 open_enabled 按关闭处理。\
-                 服务属性选择：command 写启动命令；编译型/产物型服务（启动命令直接跑 jar/dist/exe/静态目录）\
-                 把构建写进 build_command（重启时先停服务再构建、成功才启动；启动/开机启动/崩溃恢复都不构建），\
-                 不要再把构建塞进 command 导致重复构建；开发服务器（npm run dev 等）不需要 build_command；\
-                 cwd 必须是服务实际所在目录，判定规则（通用）：\
-                 从启动命令引用的相对路径/脚本/模块（jar、启动脚本、--prefix、模块名）反推必需目录；\
-                 父级若有工作区/多模块配置（workspaces、多模块构建文件、go.work）或启动脚本/README 表明应从上层启动或构建，则取上层；\
-                 最终取能让启动命令、相对路径与构建产物成立的**最小自洽目录**——既不能用项目根/上级目录顶替，也不能用缺少运行所需配置的子目录顶替；\
-                 不确定时先读 README/启动脚本/构建配置或实际启动验证一次，最后才问用户；\
-                 watch_paths 只放源码（1/2 模式监听、3 模式匹配 AI 改动）；\
-                 watch_include/exclude 按文件名/目录名，别写 ** 复杂 glob；\
-                 env 用 env_set/env_unset，且不要把密钥回显到回复/日志；\
-                 enabled 控制是否跟随 start_project；\
-                 health_check 给有明确就绪标志（端口/日志关键字）的服务，并按“后面是否有服务依赖它”决定 health_required；\
-                 crash_restart 默认开；\
-                 tool_commands 放构建/清理/安装，不放启动命令；boot_* 只给需要登录自启的服务。\
-                 项目管理：path 用已存在的工作区根；改路径不会自动改服务 cwd/watch_paths；\
-                 duplicate 会复制服务与打开工具绑定，delete 只删 Nexus 记录不删文件。\
-                 先根据日志定位原因：代码或依赖问题用你自己的文件/命令工具修复；\
-                 服务配置问题优先用语义 update_service（已覆盖命令/监听/模式/工具命令/开机启动等，增量修改）；\
-                 只有改服务顺序（reorder_services）或绑定打开工具（set_service_open_tool）等语义工具未覆盖的操作才用 nexus_invoke。\
-                 修改后调用 restart_service 重试；最多重试 3 次，无法解决就如实报告，不要无限循环。\
-                 添加服务可直接用 nexus_invoke 调 add_service，也可用 prepare_add_service 打开预填面板；\
-                 从模板添加（add_service_from_template）时显式传 restartMode/openEnabled/showFileTree，\
-                 覆盖模板里不符合当前项目的值。\
-                 AI 规则（全局，保存在 Nexus 数据库，dsh 启动会话时加载）：\
-                 用户要求查看/修改规则时用 get_ai_rules / update_ai_rules；\
-                 本轮发生失败/返工/被纠正、且判断该失败以后还会再出现时，用 append_ai_rule \
-                 追加一行「遇到 X 就做 Y」（trigger 写触发场景）；不确定就只修当前问题。\
-                 规则修改对新启动的会话生效；不要直接编辑 ~/.dsh/AGENTS.md（管理块会被覆盖）；不要把密钥写进规则。\
-                 项目知识库（项目级，随项目删除；上下文已自动注入全部条目标题，最近 12 条带一句结论）：\
-                 开始处理项目任务前先 get_project_knowledge 读一次；写入前先查重（同一 kind+title 会更新而不是重复新增）。\
-                 只记录基于本项目实际观察/验证的事实（依赖关系、启动顺序、踩坑、项目约定）；不写猜测，\
-                 不重复可查的配置（命令/端口以 Nexus 数据库为准），不写密钥/凭据。\
-                 发现条目过时/错误用 upsert_project_knowledge 纠正；确需删除时用 delete_project_knowledge（confirm: true）。\
-                 上限 100 条：写入返回「项目知识已达上限」时不要放弃、也不要随机删除——先 get_project_knowledge 读全量，\
-                 按四类清理后重试：① 命令/端口/字段这类代码与配置里能直接查到的；② 已完成任务的过程性记录；\
-                 ③ 被新结论取代的（合并进新条目）；④ 其实跨项目成立的（迁到 AI 规则）。\
-                 删除不可逆：先把候选清单告诉用户，优先合并/改写而不是删除，不要动 source=user 的条目。\
-                 写入位置判定（AI 规则与项目知识库不要混用）：\
-                 ① 换个项目/会话仍然成立的**做法或偏好**（遇到 X 就做 Y、用户习惯、通用教训）→ AI 规则（append_ai_rule）；\
-                 ② 只对这个项目成立的**事实**（服务依赖、启动顺序、项目约定、本项目踩过的坑）→ 项目知识库；\
-                 ③ 既像事实又跨项目的（如「本机 MySQL 在 3307」）：先问用户想记在哪，用户不指定时记为项目知识库（不污染全局）；\
-                 ④ 不确定、或只是本次临时结论 → 不写，先解决问题。\
-                 run_tool_command 可能长时间运行；若超时，命令可能仍在后台跑，不要立即重跑，先查日志。",
-            )
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(Self::tools()))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        Self::tools().into_iter().find(|t| t.name.as_ref() == name)
-    }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, McpError> {
-        let name = request.name.to_string();
-        let started = std::time::Instant::now();
-        let result = match name.as_str() {
-            "nexus_commands" => self.tool_nexus_commands(),
-            "nexus_invoke" => self.tool_nexus_invoke(request.arguments).await,
-            "list_projects" => self.tool_list_projects(),
-            "list_services" => self.tool_list_services(),
-            "get_running" => self.tool_get_running().await,
-            "wait_for_ready" => self.tool_wait_for_ready(request.arguments).await,
-            "get_service_logs" => self.tool_get_service_logs(request.arguments).await,
-            "start_service" => self.tool_start_service(request.arguments).await,
-            "stop_service" => self.tool_stop_service(request.arguments).await,
-            "delete_service" => self.tool_delete_service(request.arguments).await,
-            "restart_service" => self.tool_restart_service(request.arguments).await,
-            "restart_services_after_edit" => self.tool_restart_services_after_edit(request.arguments).await,
-            "update_service" => self.tool_update_service(request.arguments).await,
-            "start_project" => self.tool_start_project().await,
-            "stop_project" => self.tool_stop_project().await,
-            "prepare_add_service" => self.tool_prepare_add_service(request.arguments).await,
-            "get_ai_rules" => self.tool_get_ai_rules(),
-            "update_ai_rules" => self.tool_update_ai_rules(request.arguments).await,
-            "append_ai_rule" => self.tool_append_ai_rule(request.arguments).await,
-            "get_project_knowledge" => self.tool_get_project_knowledge(request.arguments),
-            "upsert_project_knowledge" => self.tool_upsert_project_knowledge(request.arguments),
-            "delete_project_knowledge" => self.tool_delete_project_knowledge(request.arguments),
-            _ => return Err(McpError::method_not_found::<CallToolRequestMethod>()),
-        };
-        log::info!(
-            "[mcp] {} 完成（{}ms）{}",
-            name,
-            started.elapsed().as_millis(),
-            match &result {
-                Ok(_) => String::new(),
-                Err(e) => format!("，失败: {}", e),
-            }
-        );
-        match result {
-            // `ok:false`（例如项目批量启动里有服务失败）也要让客户端把它标成错误：
-            // 只放在 text 里的话，模型容易读成"完成了"。
-            Ok(value) => {
-                // MCP 要求 structuredContent 是对象；任何工具误返回数组/标量时兜底包一层
-                let value = if value.is_object() {
-                    value
-                } else {
-                    json!({ "result": value })
-                };
-                let failed = value.get("ok").and_then(Value::as_bool) == Some(false);
-                Ok(if failed {
-                    CallToolResult::structured_error(value)
-                } else {
-                    CallToolResult::structured(value)
-                }
-                .into())
-            }
-            // 工具级失败：模型必须能读到原因（协议错误会被客户端渲染成"内部错误"）
-            Err(e) => Ok(CallToolResult::structured_error(json!({
-                "ok": false,
-                "error": e,
-            }))
-            .into()),
-        }
-    }
-}
-
-// ── 辅助 ──────────────────────────────────────────────────────
-
-/// 请求是否带着本次会话的 Bearer token。
-///
-/// 端点在回环地址上，本机其它进程也可能连到；token 每次会话随机，只写进 dsh 的
-/// 会话级 patch 文件。任何缺失/格式不符/值不匹配都一律拒绝，不暴露服务信息。
-fn bearer_matches(headers: &axum::http::HeaderMap, expected: &str) -> bool {
-    let Some(token) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    // 常量时间比较：回环上的时序攻击不现实（token 是每会话 64 hex 随机串），
-    // 但比较凭据没有理由在第一个不同的字节就返回。长度不等直接失败不泄漏内容。
-    let a = token.as_bytes();
-    let b = expected.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn schema(value: Value) -> JsonObject {
-    value.as_object().cloned().unwrap_or_default()
-}
-
-/// 单服务写工具的公共参数 schema。
-fn service_arg_schema(description: &str) -> JsonObject {
-    schema(json!({
-        "type": "object",
-        "properties": {
-            "service": { "type": "string", "description": description }
-        },
-        "required": ["service"],
-        "additionalProperties": false
-    }))
-}
-
-/// 环境变量名校验：空、含空白/等号/控制字符都会让 dotenv 解析歧义。
-fn validate_env_key(key: &str) -> Result<(), String> {
-    if key.is_empty()
-        || key.contains('=')
-        || key.chars().any(|c| c.is_whitespace() || c == '\0')
-    {
-        return Err(format!(
-            "环境变量名不合法（不能为空、不能含空白或等号）: {:?}",
-            key
-        ));
-    }
-    Ok(())
-}
-
-/// 把环境变量序列化回配置字符串。
-///
-/// 默认 dotenv（`KEY=VALUE` 每行，界面可读）；值里含换行时改用解析器同样支持的
-/// JSON 对象格式，避免换行把一行拆成两行、下次解析直接报错。
-fn render_env_vars(env: &[(String, String)]) -> String {
-    if env.iter().any(|(_, v)| v.contains('\n') || v.contains('\r')) {
-        let obj: serde_json::Map<String, Value> = env
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
-        return Value::Object(obj).to_string();
-    }
-    env.iter()
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn parse_args<T: serde::de::DeserializeOwned>(args: Option<JsonObject>) -> Result<T, String> {
-    serde_json::from_value(Value::Object(args.unwrap_or_default()))
-        .map_err(|e| format!("参数不合法: {}", e))
-}
-
-/// 日志快照 → 模型可读文本（手动 `get_service_logs`）。
-fn format_logs(
-    service: &crate::models::Service,
-    logs: &[std::sync::Arc<crate::core::logpipe::LogLine>],
-    max_lines: usize,
-) -> Value {
-    let total = logs.len();
-    let (lines, truncated) =
-        recent_log_lines(logs, max_lines, LOG_TOOL_MAX_BYTES, LOG_TOOL_MAX_LINE_CHARS);
-    json!({
-        "ok": true,
-        "service": { "id": service.id, "name": service.name },
-        "lines": lines,
-        "total_lines": total,
-        "truncated": truncated,
-    })
-}
-
-/// 取最近日志（从**最新**往前累计，保证截掉的是最老的行；单行过长再按字符截）。
-///
-/// 返回 `(lines, truncated)`；`truncated` 同时覆盖"丢了老行"和"单行被截断"两种形态。
-fn recent_log_lines(
-    logs: &[std::sync::Arc<crate::core::logpipe::LogLine>],
-    max_lines: usize,
-    max_bytes: usize,
-    max_line_chars: usize,
-) -> (Vec<String>, bool) {
-    let total = logs.len();
-    let window_start = total.saturating_sub(max_lines);
-    let mut kept_rev: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    let mut line_clipped = false;
-    for line in logs[window_start..].iter().rev() {
-        let (rendered, clipped) = render_log_line(line, max_line_chars);
-        line_clipped |= clipped;
-        if bytes + rendered.len() > max_bytes && !kept_rev.is_empty() {
-            break;
-        }
-        bytes += rendered.len() + 1;
-        kept_rev.push(rendered);
-    }
-    kept_rev.reverse();
-    let truncated = window_start > 0 || kept_rev.len() < total - window_start || line_clipped;
-    (kept_rev, truncated)
-}
-
-/// 渲染一行日志（去 ANSI + 按字符截断 + 统一前缀），并报告是否发生了单行截断。
-fn render_log_line(
-    line: &crate::core::logpipe::LogLine,
-    max_line_chars: usize,
-) -> (String, bool) {
-    let text = strip_ansi(&line.text);
-    let (text, clipped) = if text.chars().count() > max_line_chars {
-        let clipped: String = text.chars().take(max_line_chars).collect();
-        (format!("{}…[本行已截断]", clipped), true)
-    } else {
-        (text, false)
-    };
-    (format!("[{}] {} {}", line.timestamp, line.stream, text), clipped)
-}
-
-/// 错误摘录里每条错误行前/后各带几行上下文。
-const AUTO_LOG_CONTEXT_LINES: usize = 2;
-
-/// 该行是否"像错误"（启发式，只用于失败日志摘录）。
-///
-/// 与前端日志面板（`src/utils/logFilter.ts`）同一口径：只认日志级别词、常见异常头与
-/// Nexus 自己写的失败标记。宁可漏判（退回尾部），也不把正文里的普通单词误判成错误——
-/// 摘录的代价是漏掉上下文，误判的代价是让模型盯着一行无关日志。
-fn is_error_log_line(line: &crate::core::logpipe::LogLine) -> bool {
-    let text = strip_ansi(&line.text);
-    // Nexus 自己的生命周期标记（`system` 流）：失败服务的日志靠它们解释原因
-    if line.stream == "system" {
-        return ["启动失败", "进程已退出", "退出码", "命令失败", "跟随失败", "无法唤醒", "构建失败", "端口"]
-            .iter()
-            .any(|marker| text.contains(marker));
-    }
-    const WORDS: &[&str] = &["error", "failed", "failure", "fatal", "panic", "critical", "severe"];
-    const SUBSTRINGS: &[&str] = &[
-        "exception",
-        "traceback",
-        "caused by",
-        "address already in use",
-        "eaddrinuse",
-        "outofmemory",
-        "stack trace",
-        "connection refused",
-        "unhandled",
-        "segmentation fault",
-    ];
-    const ZH: &[&str] = &["错误", "异常", "失败", "拒绝", "无法", "超时"];
-    WORDS.iter().any(|word| contains_ascii_word_ci(&text, word))
-        || SUBSTRINGS.iter().any(|sub| contains_ascii_ci(&text, sub))
-        || ZH.iter().any(|word| text.contains(word))
-}
-
-/// ASCII 大小写不敏感的子串匹配（非 ASCII 字节原样比较）。
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    haystack.to_ascii_lowercase().contains(needle)
-}
-
-/// ASCII 大小写不敏感的"整词"匹配：前后不能紧挨字母/数字/下划线。
-/// 避免把 `errors=0`、`terror` 这类正文词当成 ERROR 级别。
-fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
-    let lower = haystack.to_ascii_lowercase();
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find(needle) {
-        let start = from + pos;
-        let end = start + needle.len();
-        let boundary = |c: char| !c.is_ascii_alphanumeric() && c != '_';
-        let before_ok = lower[..start].chars().next_back().is_none_or(boundary);
-        let after_ok = lower[end..].chars().next().is_none_or(boundary);
-        if before_ok && after_ok {
-            return true;
-        }
-        // 从下一个字符继续找（不能停在匹配起点，否则重叠匹配会漏）
-        from = start + lower[start..].chars().next().map_or(1, char::len_utf8);
-        if from >= lower.len() {
-            break;
-        }
-    }
-    false
-}
-
-/// 失败日志摘录：**优先**错误行 ± 上下文，没有错误行时退回最近 `max_lines` 行。
-///
-/// 为什么不是只取尾部：长日志里根因通常早于失败的尾部（真正的异常第一现场，
-/// 后面是级联报错与退出码）。窗口之间/前后的省略都用 `…` 行明确标出，不静默丢行。
-///
-/// 返回 `(lines, truncated, mode)`：`mode` 是 `"excerpt"` 或 `"tail"`，让模型知道
-/// 这份日志是摘录还是完整尾部（两者都用 `truncated` 表达"有内容没显示"）。
-fn recent_log_excerpt(
-    logs: &[std::sync::Arc<crate::core::logpipe::LogLine>],
-    max_lines: usize,
-    max_bytes: usize,
-    max_line_chars: usize,
-) -> (Vec<String>, bool, &'static str) {
-    let total = logs.len();
-    if total == 0 {
-        return (Vec::new(), false, "tail");
-    }
-    let hits: Vec<usize> = logs
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| is_error_log_line(line))
-        .map(|(i, _)| i)
-        .collect();
-    if hits.is_empty() {
-        let (lines, truncated) = recent_log_lines(logs, max_lines, max_bytes, max_line_chars);
-        return (lines, truncated, "tail");
-    }
-
-    // 合并重叠/相邻窗口，避免多个相邻错误把同一段上下文重复输出
-    let mut windows: Vec<(usize, usize)> = Vec::new();
-    for &hit in &hits {
-        let start = hit.saturating_sub(AUTO_LOG_CONTEXT_LINES);
-        let end = (hit + AUTO_LOG_CONTEXT_LINES).min(total - 1);
-        match windows.last_mut() {
-            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
-            _ => windows.push((start, end)),
-        }
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    let mut omitted = false;
-    let mut line_clipped = false;
-    let mut next_expected = 0usize;
-    'windows: for (start, end) in windows {
-        if start > next_expected {
-            let count = start - next_expected;
-            let marker = if out.is_empty() {
-                format!("…（前 {} 行未摘录）", count)
-            } else {
-                format!("…（省略 {} 行）", count)
-            };
-            // 省略标记本身也占一行/一段字节：预算连它都放不下时直接收尾
-            if out.len() >= max_lines || (bytes + marker.len() + 1 > max_bytes && !out.is_empty()) {
-                omitted = true;
-                break;
-            }
-            bytes += marker.len() + 1;
-            out.push(marker);
-            omitted = true;
-        }
-        for (index, line) in logs.iter().enumerate().take(end + 1).skip(start) {
-            if out.len() >= max_lines {
-                omitted = true;
-                break 'windows;
-            }
-            let (rendered, clipped) = render_log_line(line, max_line_chars);
-            if bytes + rendered.len() > max_bytes && !out.is_empty() {
-                omitted = true;
-                break 'windows;
-            }
-            bytes += rendered.len() + 1;
-            out.push(rendered);
-            line_clipped |= clipped;
-            next_expected = index + 1;
-        }
-    }
-    if next_expected < total {
-        let count = total - next_expected;
-        let marker = format!("…（其后 {} 行未摘录）", count);
-        if out.len() < max_lines && bytes + marker.len() < max_bytes {
-            out.push(marker);
-        }
-        omitted = true;
-    }
-    (out, omitted || line_clipped, "excerpt")
-}
-
-/// 去掉 ANSI 转义序列（CSI 与常见双字符序列；OSC 也按终止符跳过）。
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                // CSI：参数字节 + 终止字节 0x40..=0x7E
-                for c2 in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&c2) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                // OSC：以 BEL 或 ESC \ 结束
-                while let Some(c2) = chars.next() {
-                    if c2 == '\u{07}' {
-                        break;
-                    }
-                    if c2 == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            // 双字符转义（ESC + 一个字符）：第一个字符本身丢弃
-            Some(other) if !other.is_ascii_alphabetic() && other != '(' && other != ')' => {
-                chars.next();
-            }
-            Some(_) => {}
-            None => {}
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -4307,5 +2874,32 @@ mod tests {
             !bearer_matches(&axum::http::HeaderMap::new(), "abc123"),
             "缺 Authorization 必须拒绝"
         );
+    }
+
+    /// 「本轮注入查看」与 /ai/knowledge 必须用同一套拼接：空段省略、段间空行。
+    #[test]
+    fn injected_context_joins_parts_and_omits_empty_ones() {
+        assert_eq!(compose_injected_context("", "", ""), "");
+        assert_eq!(compose_injected_context("场景", "", "知识"), "场景\n\n知识");
+        assert_eq!(compose_injected_context("", "自检", ""), "自检");
+        assert_eq!(compose_injected_context("a", "b", "c"), "a\n\nb\n\nc");
+    }
+
+    /// 「本轮注入」的规则版本概要：默认播种即有版本；改规则后版本前移。
+    #[test]
+    fn rule_version_preview_tracks_history_and_sync_state() {
+        let conn = rusqlite::Connection::open_in_memory().expect("内存库");
+        crate::database::init_schema(&conn).expect("建表");
+        let db = crate::database::Database::from_connection(conn);
+        let first = rule_version_preview(&db).expect("规则版本概要");
+        assert!(first.content_chars > 0, "默认规则应已播种");
+        let first_version = first.version_id.expect("首次播种应有一条历史快照");
+        assert!(!first.version_created_at.is_empty());
+        assert_eq!(first.updated_at.len(), 19, "UTC YYYY-MM-DD HH:MM:SS");
+        // 保存一条新规则 → 历史版本前移（内容 / 更新时间变）
+        crate::database::ai_rules::save_content(&db, "新规则一\n新规则二", "测试", "user").unwrap();
+        let second = rule_version_preview(&db).expect("规则版本概要");
+        assert_eq!(second.version_id, Some(first_version + 1), "保存后版本 +1");
+        assert_eq!(second.content_chars, "新规则一\n新规则二".chars().count());
     }
 }

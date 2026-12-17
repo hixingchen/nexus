@@ -17,56 +17,26 @@ pub const KEY_MCP_CONFIRM: &str = "mcp_confirm";
 
 /// 读一个布局键（非布局模块共用的入口；不存在返回 `None`，读库失败如实返回）。
 pub fn read_layout_value(db: &crate::database::Database, key: &str) -> Result<Option<String>, String> {
-    db.with_conn(|conn| read_layout_value_from_conn(conn, key))
+    db.with_conn(|conn| crate::database::layout::read_value(conn, key))
 }
 
+/// 布局模块测试用的内存连接入口（SQL 已迁到 `database::layout`）。
+#[cfg(test)]
 fn read_layout_value_from_conn(conn: &Connection, key: &str) -> Result<Option<String>, String> {
-    match conn.query_row(
-        "SELECT value FROM layout WHERE key = ?1",
-        [key],
-        |r| r.get::<_, String>(0),
-    ) {
-        Ok(v) => Ok(Some(v)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(format!("读取布局项 '{}' 失败: {}", key, e)),
-    }
+    crate::database::layout::read_value(conn, key)
 }
 
 /// 保存布局键值对（批量）
 #[tauri::command]
 pub fn save_layout(state: State<AppState>, items: HashMap<String, String>) -> Result<(), String> {
-    state.db.with_conn_mut(|conn| {
-        // 事务：避免逐条自动提交（多次 fsync），中途失败时整体回滚。
-        // 用 rusqlite 事务而非手写 BEGIN/COMMIT：出错时由 Drop 自动 ROLLBACK
-        // （手写版在 COMMIT 失败时会把连接留在未提交事务里，后续语句全部报错）
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {}", e))?;
-        {
-            let mut stmt = tx.prepare("INSERT OR REPLACE INTO layout (key, value) VALUES (?1, ?2)")
-                .map_err(|e| format!("准备布局保存语句失败: {}", e))?;
-            for (k, v) in &items {
-                stmt.execute(rusqlite::params![k, v]).map_err(|e| format!("保存布局项 '{}' 失败: {}", k, e))?;
-            }
-        }
-        tx.commit().map_err(|e| format!("提交事务失败: {}", e))
-    })
+    // SQL / 事务在 database::layout（仓储层）
+    crate::database::layout::save_items(&state.db, &items)
 }
 
 /// 加载布局（返回所有键值对）
 #[tauri::command]
 pub fn load_layout(state: State<AppState>) -> Result<HashMap<String, String>, String> {
-    state.db.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT key, value FROM layout")
-            .map_err(|e| format!("查询布局数据失败: {}", e))?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>("key")?, row.get::<_, String>("value")?))
-        }).map_err(|e| format!("读取布局数据失败: {}", e))?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let (k, v) = r.map_err(|e| format!("解析布局数据失败: {}", e))?;
-            map.insert(k, v);
-        }
-        Ok(map)
-    })
+    crate::database::layout::load_all(&state.db)
 }
 
 /// 布局表中**重置时要保留**的键。它们的共同点：**不是"面板几何"**，清掉会让人莫名其妙。
@@ -104,16 +74,7 @@ const KEEP_ON_RESET: &[&str] = &[
 /// 恢复默认布局的**纯逻辑**（单独成函数才测得到，`State<AppState>` 在单测里造不出来）：
 /// 清掉除 [`KEEP_ON_RESET`] 以外的全部布局键，返回删除的行数。
 pub(crate) fn clear_layout(conn: &Connection) -> Result<usize, String> {
-    // 占位符按清单长度现生成，而不是写死 `?1`/`?2`：清单加一项却忘了改 SQL，结果是
-    // **那一项没被保留下来**（清库照常成功，没有报错，只在用户下次看设置时才发现被重置了）。
-    // 拼进 SQL 的只有 `?N` 这种编译期常量，值仍然走参数绑定。
-    let placeholders = (1..=KEEP_ON_RESET.len())
-        .map(|i| format!("?{}", i))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("DELETE FROM layout WHERE key NOT IN ({})", placeholders);
-    conn.execute(&sql, rusqlite::params_from_iter(KEEP_ON_RESET.iter()))
-        .map_err(|e| format!("清除布局数据失败: {}", e))
+    crate::database::layout::clear_except(conn, KEEP_ON_RESET)
 }
 
 /// 恢复默认布局：把布局表清回"从没设置过"的状态。

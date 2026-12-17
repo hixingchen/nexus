@@ -222,6 +222,11 @@ export interface ProjectKnowledgeEntry {
   source: string;
   created_at: string;
   updated_at: string;
+  /**
+   * 上次核实时间（UTC `YYYY-MM-DD HH:MM:SS`）；超过 30 天未核实 → 「待核实」。
+   * `updated_at` 只在内容变过时动，`verify` 只刷新这个字段。
+   */
+  last_verified_at: string;
 }
 
 /** 知识库导入结果（与后端 `KnowledgeImportResult` 对应） */
@@ -238,6 +243,12 @@ export const knowledgeApi = {
   /** 传 id = 按条目编辑（允许改标题，不会新增）；不传 = 新增（按 kind+title 去重） */
   upsert: (projectId: string, kind: string, title: string, content: string, id?: string) =>
     invoke<ProjectKnowledgeEntry>('upsert_project_knowledge', { projectId, kind, title, content, id }),
+  /** 标记「刚核实」：只刷新 last_verified_at（不改内容） */
+  verify: (projectId: string, id: string) =>
+    invoke<ProjectKnowledgeEntry>('verify_project_knowledge', { projectId, id }),
+  /** 预览每轮注入给 AI 的目录摘要（与 /ai/knowledge 同一个 context_digest） */
+  previewDigest: (projectId: string) =>
+    invoke<string>('preview_project_knowledge_digest', { projectId }),
   remove: (id: string) => invoke<void>('delete_project_knowledge', { id }),
   /** 导出为 zip（path 来自系统保存对话框）；返回导出条数 */
   exportZip: (projectId: string, path: string) =>
@@ -623,34 +634,55 @@ interface ProcessStatus {
   failed: FailedService[];
 }
 
-export const processApi = {
-  /** 启动单个服务（传 service_id） */
-  start: (serviceId: string) =>
-    invoke<void>('start_service', { serviceId }),
+/** 单服务启动工作流的结果（后端 start_service_workflow） */
+export interface StartServiceOutcome {
+  started: boolean;
+  port_conflict: PortConflict | null;
+  watch_error: string | null;
+  other_enabled_not_running: string[];
+}
 
-  /** 停止单个服务 */
+/** 项目批量启动工作流的结果（后端 start_project_workflow） */
+export interface StartProjectOutcome {
+  errors: string[];
+  cancelled: boolean;
+  watch_error: string | null;
+}
+
+export const processApi = {
+  /**
+   * 启动单个服务（统一工作流：启动 → 成功后挂该服务文件监听；`prechecked=true` 跳过预检）。
+   *
+   * 端口冲突弹框由调用方先做（checkStartConflict → 用户确认）；确认后传 prechecked=true。
+   */
+  start: (serviceId: string) =>
+    invoke<StartServiceOutcome>('start_service_workflow', { serviceId, prechecked: true }),
+
+  /** 停止单个服务（统一工作流：停进程 → 移除该服务文件监听） */
   stop: (serviceId: string) =>
-    invoke<void>('stop_service', { serviceId }),
+    invoke<void>('stop_service_workflow', { serviceId }),
 
   /**
    * 重启单个服务。
    *
    * **纯重启**：停止 + 启动，不执行构建（构建是显式动作，见 buildAndRestart）。
+   * 统一工作流：成功后补挂该服务文件监听（返回 watch_error）。
    */
   restart: (serviceId: string) =>
-    invoke<void>('restart_service', { serviceId }),
+    invoke<string | null>('restart_service_workflow', { serviceId }),
 
   /**
    * 构建并重启：先停止服务 → 构建（输出进服务日志）→ 成功才启动；运行中/未运行都可用。
    * 构建失败时服务保持停止，错误文本里带输出尾部。
    * 模式 1/2 的文件变更重启走这里（"让新代码生效"的重启必须重建产物）。
+   * 统一工作流：成功后补挂该服务文件监听（返回 watch_error）。
    */
   buildAndRestart: (serviceId: string) =>
-    invoke<void>('build_and_restart_service', { serviceId }),
+    invoke<string | null>('build_restart_service_workflow', { serviceId }),
 
-  /** 构建并启动（仅未运行且配置了构建命令的服务）：先构建，成功才启动 */
+  /** 构建并启动（仅未运行且配置了构建命令的服务）：先构建，成功才启动；成功挂监听 */
   buildAndStart: (serviceId: string) =>
-    invoke<void>('build_and_start_service', { serviceId }),
+    invoke<string | null>('build_start_service_workflow', { serviceId }),
 
   /**
    * 启动前端口冲突预检：配置了 open_port 用它，否则用上次实际监听的端口。
@@ -670,9 +702,9 @@ export const processApi = {
   openPortOccupant: (port: number, pid: number) =>
     invoke<void>('open_port_occupant', { port, pid }),
 
-  /** 一键启动项目所有已启用服务；cancelled = 被「全部停止」中断（后续服务未启动） */
+  /** 一键启动项目所有已启用服务（统一工作流：含项目级文件监听）；cancelled = 被「全部停止」中断 */
   startProject: (projectId: string) =>
-    invoke<{ errors: string[]; cancelled: boolean }>('start_project_services', { projectId }),
+    invoke<StartProjectOutcome>('start_project_workflow', { projectId }),
 
   /** 停止项目所有服务（同时取消进行中的「全部启动」）；返回逐个服务的失败清单（空 = 全部成功） */
   stopProject: (projectId: string) =>

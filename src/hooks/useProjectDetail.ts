@@ -80,6 +80,11 @@ export function useProjectDetail(projectId: string) {
 
   // 请求序号：项目切换时旧请求的响应被丢弃，避免错项目数据
   const loadSeqRef = useRef(0);
+  // 当前项目 id 的权威值。仅靠 loadSeqRef 不够：旧项目动作（如「全部启动」await 完成）
+  // 拿的是**旧闭包里的 load**，回来时才会发起 load(A) —— 它的 seq 反而是最大的。
+  // 所以必须在发起请求前、以及响应落地前都对照当前项目 id。
+  const currentProjectIdRef = useRef(projectId);
+  currentProjectIdRef.current = projectId;
   // running 首次加载成功后才允许 pruneInactive，避免挂载瞬间误清日志
   const runningLoadedRef = useRef(false);
 
@@ -93,10 +98,14 @@ export function useProjectDetail(projectId: string) {
   // ── 数据加载 ──────────────────────────────────────────────
 
   const load = useCallback(async (refreshStatus = true) => {
+    // 旧项目的在途动作拿着旧 load 回来：直接放弃（也不能占 seq，否则会把当前项目
+    // 在途的 load 挤成「过期响应」被丢弃）
+    if (currentProjectIdRef.current !== projectId) return;
     const seq = ++loadSeqRef.current;
     try {
       const d = await projectApi.getDetail(projectId);
       if (seq !== loadSeqRef.current) return; // 已被更新的请求取代，丢弃过期响应
+      if (currentProjectIdRef.current !== projectId) return; // 等待期间已切到别的项目
       // 并行刷新打开工具绑定（服务增删后右键"用 XX 打开"显示才准）
       useToolStore.getState().loadProject(projectId).catch((e) => reportError('加载项目工具绑定失败', e));
       // 同步左侧展开列表缓存：右侧增删改后左侧保持展开的项目即时一致
@@ -124,6 +133,7 @@ export function useProjectDetail(projectId: string) {
       if (useRunningStore.getState().loaded) runningLoadedRef.current = true;
     } catch (e) {
       if (seq !== loadSeqRef.current) return;
+      if (currentProjectIdRef.current !== projectId) return; // 切走后旧项目的失败不得盖到新项目上
       // 失败也要保持"无详情"：否则 load 失败后界面继续显示上一个项目并可对其操作。
       // 缓存里那一份也一并丢弃——读失败说明这份数据不可信，留着它就会把 UX-17 的
       // 失败态（持久的失败原因 + 重试）盖成"看起来一切正常"
@@ -141,6 +151,7 @@ export function useProjectDetail(projectId: string) {
     // 上一个项目的加载失败态也要一并清掉，否则它会盖在新项目头上。
     setLoadError(null);
     setDetailState(prev => (prev?.projectId === projectId ? prev : null));
+    setLoading({}); // 上一个项目的「全部启动」等 loading 标记不能禁掉当前项目的按钮
     load();
     setEditingService(null);
     setViewingLog(null);

@@ -176,7 +176,9 @@ export function LogViewer({ serviceKey, serviceName: serviceNameProp, fill, onCl
   }, [isRunning, serviceKey, syncLogsFromBackend]);
 
   // 开机启动器拉起的服务不经过 service-log-batch（它不在 Nexus 进程表里），
-  // 面板打开期间按 1 秒轮询日志文件尾部；setLogs 按快照整份替换，不会重复。
+  // 面板打开期间轮询日志文件尾部；setLogs 按快照整份替换，不会重复。
+  // 审计：每轮要读盘/解码 ≤2MB 并重建 2000 行，1s 一轮的浪费明显 → 放宽到 2s。
+  // （要更快可改后端增量尾读；当前先降频率。）
   useEffect(() => {
     if (!forcePoll && (!isRunning || !isBootRunning)) return;
     const timer = setInterval(() => {
@@ -184,7 +186,7 @@ export function LogViewer({ serviceKey, serviceName: serviceNameProp, fill, onCl
       pollInFlightRef.current = true;
       // 轮询不是“新会话初始快照”：不重置暂停期间的“新增 N 行”计数
       void syncLogsFromBackend(false).finally(() => { pollInFlightRef.current = false; });
-    }, 1000);
+    }, 2000);
     return () => clearInterval(timer);
   }, [isRunning, isBootRunning, forcePoll, syncLogsFromBackend]);
 

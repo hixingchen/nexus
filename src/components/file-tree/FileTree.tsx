@@ -388,8 +388,12 @@ const Entry = memo(function Entry({
         if (expandable && open) { ev.preventDefault(); setOpen(false); break; }
         // 收起状态的目录行与文件行：回到父行。否则键盘一旦走进行下面的子树，
         // 就只能靠 Tab 一寸寸退出去（那里每一行都是 Tab 停靠点）
-        const parent = ev.currentTarget.parentElement?.closest<HTMLElement>('[role="treeitem"]');
-        if (parent) { ev.preventDefault(); parent.focus(); }
+        // DOM 结构是「entry wrapper 里先放本行、再放子级 wrapper」：父行是 wrapper
+        // 的兄弟节点而不是祖先（旧实现的 parentElement.closest 永远返回 null）。
+        const entryWrapper = ev.currentTarget.parentElement;
+        const parentRow = entryWrapper?.parentElement
+          ?.querySelector<HTMLElement>(':scope > [role="treeitem"]');
+        if (parentRow) { ev.preventDefault(); parentRow.focus(); }
         break;
       }
       default:

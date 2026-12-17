@@ -2,7 +2,7 @@
 # Nexus Linux 服务端安装脚本。
 #
 # 默认按当前身份选择模式：root 装系统级（服务器推荐），普通用户装用户级（桌面）。
-# 系统级不写 --run-as 时由 systemd 以 root 运行；建议指定一个非 root 用户降权。
+# 系统级不写 --run-as 时：经 sudo 调用默认降权到 $SUDO_USER；直接 root 登录执行才以 root 运行。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +15,7 @@ usage() {
 
   --system        安装到 /usr/local/bin、/etc/nexus、/var/lib/nexus（需要 root）
   --user          安装到 ~/.local/bin、~/.config/nexus、~/.nexus（桌面场景）
-  --run-as <用户> 系统级：runner 以该用户身份运行服务；不写则以 root 运行（不推荐）
+  --run-as <用户> 系统级：runner 以该用户身份运行服务；不写则经 sudo 调用时默认用 $SUDO_USER（直接 root 执行才以 root 运行，不推荐）
   -h, --help      显示本帮助
 
 不指定 --system/--user 时：root 用系统级，其它用户用用户级。

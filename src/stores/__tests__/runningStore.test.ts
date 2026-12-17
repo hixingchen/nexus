@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 
 import { useRunningStore } from '../runningStore.ts';
 import { sameRunningStatus } from '../../utils/runningStatus.ts';
+import { processApi, type RunningService } from '../../services/service.ts';
+
+type ProcessStatus = Awaited<ReturnType<typeof processApi.getRunning>>;
 
 /**
  * 运行状态 store 的**等价判据**（`sameStatus`）。
@@ -96,4 +99,96 @@ test('显式停止信号：seq 单调递增并带上本次停掉的服务', () =
   const sig = useRunningStore.getState().stopSignal;
   assert.equal(sig.seq, before + 1, '每次显式停止都应递增序号（打开日志时快照它来判断"是不是新停止"）');
   assert.deepEqual(sig.serviceIds, ['s1']);
+});
+
+// ── 编排层（refresh / 代际号 / refreshIfStale）────────────────────────
+//
+// 审计：此前只有纯判据 sameRunningStatus 有测试，refresh 的并发编排（代际号丢弃过期响应、
+// 内容未变不写入、失败保留旧状态、refreshIfStale 的新鲜期）完全没测。这里替换
+// processApi.getRunning（同一对象方法）来驱动真实的 store.refresh()。
+
+const origGetRunning = processApi.getRunning;
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function runningOne(id: string): RunningService {
+  return { service_id: id, project_id: 'p1', followed_log: null, source: 'local', phase: 'ready' };
+}
+
+function status(...ids: string[]): ProcessStatus {
+  return { running: ids.map(runningOne), failed: [] };
+}
+
+test('编排：晚到的旧响应不得覆盖更新的刷新（代际号）', async () => {
+  reset();
+  const d1 = deferred<ProcessStatus>();
+  const d2 = deferred<ProcessStatus>();
+  let calls = 0;
+  processApi.getRunning = () => (++calls === 1 ? d1.promise : d2.promise);
+  try {
+    const p1 = useRunningStore.getState().refresh();
+    const p2 = useRunningStore.getState().refresh();
+    d2.resolve(status('new'));
+    await p2;
+    assert.equal(useRunningStore.getState().running[0]?.service_id, 'new');
+    d1.resolve(status('old'));
+    await p1;
+    assert.equal(
+      useRunningStore.getState().running[0]?.service_id,
+      'new',
+      '更早发出、更晚返回的响应必须被代际号丢弃',
+    );
+  } finally {
+    processApi.getRunning = origGetRunning;
+  }
+});
+
+test('编排：内容未变时 refresh 不写入（数组引用不变）', async () => {
+  reset();
+  useRunningStore.setState({ running: [runningOne('s1')], failed: [], loaded: true });
+  const before = useRunningStore.getState().running;
+  processApi.getRunning = async () => status('s1');
+  try {
+    await useRunningStore.getState().refresh();
+    assert.equal(useRunningStore.getState().running, before, '内容相同不得换引用触发全量重渲');
+  } finally {
+    processApi.getRunning = origGetRunning;
+  }
+});
+
+test('编排：refresh 失败保留旧状态且不抛出', async () => {
+  reset();
+  useRunningStore.setState({ running: [runningOne('keep')], failed: [], loaded: true });
+  const before = useRunningStore.getState().running;
+  processApi.getRunning = async () => { throw new Error('boom'); };
+  const origErr = console.error;
+  console.error = () => {};
+  try {
+    await useRunningStore.getState().refresh();
+    assert.equal(useRunningStore.getState().running, before, '失败时旧状态必须原样保留');
+  } finally {
+    console.error = origErr;
+    processApi.getRunning = origGetRunning;
+  }
+});
+
+test('编排：refreshIfStale 在新鲜期内不再打后端，过期后重新拉取', async () => {
+  reset();
+  let calls = 0;
+  processApi.getRunning = async () => { calls += 1; return status('s1'); };
+  try {
+    await useRunningStore.getState().refresh();
+    assert.equal(calls, 1);
+    await useRunningStore.getState().refreshIfStale(60_000);
+    assert.equal(calls, 1, '新鲜期内跳过');
+    await useRunningStore.getState().refreshIfStale(0);
+    assert.equal(calls, 2, '过期后重新拉取');
+  } finally {
+    processApi.getRunning = origGetRunning;
+  }
 });

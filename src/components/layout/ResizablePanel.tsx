@@ -145,7 +145,30 @@ export function ResizablePanel({
           它渲染成 null 时仍占着第 2 个 index，右槽因此不会被 React 当成"新位置"重建 */}
       {!collapsed && (
         <div
-          className={`flex-shrink-0 bg-nexus-border hover:bg-nexus-accent transition-colors ${
+          role="separator"
+          aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
+          aria-label={isHorizontal ? '调整左侧栏宽度' : '调整上下分栏高度'}
+          aria-valuenow={Math.round(size)}
+          aria-valuemin={minWidth}
+          aria-valuemax={maxWidth}
+          tabIndex={0}
+          // 审计：分隔条原先纯鼠标。补齐键盘调整（方向键 ±10，Shift ±40，Home/End 到两端）
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 40 : 10;
+            let next: number | null = null;
+            if (e.key === 'ArrowLeft' && isHorizontal) next = size - step;
+            else if (e.key === 'ArrowRight' && isHorizontal) next = size + step;
+            else if (e.key === 'ArrowUp' && !isHorizontal) next = size - step;
+            else if (e.key === 'ArrowDown' && !isHorizontal) next = size + step;
+            else if (e.key === 'Home') next = minWidth;
+            else if (e.key === 'End') next = maxWidth;
+            if (next === null) return;
+            e.preventDefault();
+            const clamped = Math.max(minWidth, Math.min(maxWidth, next));
+            setSize(clamped);
+            onResize?.(clamped);
+          }}
+          className={`flex-shrink-0 bg-nexus-border hover:bg-nexus-accent transition-colors focus-visible:outline-none focus-visible:bg-nexus-accent ${
             isHorizontal ? 'w-[3px] cursor-col-resize' : 'h-[3px] cursor-row-resize'
           } ${isDragging ? 'bg-nexus-accent' : ''}`}
           onMouseDown={handleMouseDown}

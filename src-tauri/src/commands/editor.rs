@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tauri::State;
+use tauri::{Manager, State};
 use crate::AppState;
 
 // 平台分支约定（ARCH-10）：本应用只打包 Windows（`tauri.conf.json` 的 `bundle.targets`
@@ -355,43 +355,40 @@ pub async fn read_file(state: State<'_, AppState>, path: String) -> Result<ReadF
     if meta.len() > MAX_READ_SIZE {
         return Err(format!("文件过大（{:.1} MB），超过 50 MB 查看上限", meta.len() as f64 / (1024.0 * 1024.0)));
     }
-    // 从已复核的句柄读：路径在复核后即使被换成链接也影响不到这次读取
-    let bytes = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        // 上限 +1 字节：读满上限说明文件在 metadata 与 read 之间变大了，交由调用方按需拒绝
-        let mut buf = Vec::new();
-        file.take(MAX_READ_SIZE + 1).read_to_end(&mut buf).map(|_| buf)
-    })
-    .await
-    .map_err(|e| format!("读取文件任务失败: {}", e))?
-    .map_err(|e| format!("无法读取文件: {}", e))?;
-    // metadata 与 read 之间存在 TOCTOU（文件在两者之间变大）：读入后按实际长度复核一次
-    if bytes.len() as u64 > MAX_READ_SIZE {
-        return Err(format!("文件过大（{:.1} MB），超过 50 MB 查看上限", bytes.len() as f64 / (1024.0 * 1024.0)));
-    }
     let modified = meta.modified().ok().map(file_modified_millis);
-
-    // 二进制嗅探：前 8KB 含 NUL 字节即视为二进制（与 git 同策略），
-    // 前端收到 is_binary 后改用系统默认程序打开，不进入编辑器
-    let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
-    if is_binary {
-        return Ok(ReadFileResponse {
-            content: String::new(),
-            is_binary: true,
-            size: meta.len(),
-            line_ending: "lf".into(),
-            encoding: "utf8".into(),
-            modified,
-        });
-    }
-
-    // 先 UTF-8 严格解码，失败回退 GB18030（GBK 超集，覆盖 Windows 中文环境老项目的 GBK 文件）
-    let (content, encoding) = decode_text(&bytes);
-    let line_ending = detect_line_ending(&bytes);
+    // 读 + 长度复核 + 二进制嗅探 + 解码 + 换行扫描全部放进 blocking：
+    // 审计——旧实现只把 read 包进 spawn_blocking，50MB 文件的 UTF-8 校验/整份拷贝/
+    // 3 遍换行扫描全留在 tokio worker 上（worker 数 = CPU 数，会拖慢其它 async 命令）。
+    let (is_binary, content, encoding, line_ending) = tokio::task::spawn_blocking(
+        move || -> Result<(bool, String, &'static str, &'static str), String> {
+            use std::io::Read;
+            // 上限 +1 字节：读满上限说明文件在 metadata 与 read 之间变大了 → 拒绝
+            let mut bytes = Vec::new();
+            file.take(MAX_READ_SIZE + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("无法读取文件: {}", e))?;
+            if bytes.len() as u64 > MAX_READ_SIZE {
+                return Err(format!(
+                    "文件过大（{:.1} MB），超过 50 MB 查看上限",
+                    bytes.len() as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            // 二进制嗅探：前 8KB 含 NUL 字节即视为二进制（与 git 同策略）
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                return Ok((true, String::new(), "utf8", "lf"));
+            }
+            // 先 UTF-8 严格解码，失败回退 GB18030（GBK 超集）
+            let (content, encoding) = decode_text(&bytes);
+            let line_ending = detect_line_ending(&bytes);
+            Ok((false, content, encoding, line_ending))
+        },
+    )
+    .await
+    .map_err(|e| format!("读取文件任务失败: {}", e))??;
 
     Ok(ReadFileResponse {
         content,
-        is_binary: false,
+        is_binary,
         size: meta.len(),
         line_ending: line_ending.into(),
         encoding: encoding.into(),
@@ -415,7 +412,7 @@ pub async fn write_file(
     content: String,
     encoding: Option<String>,
     expected_modified: Option<u64>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<u64>, crate::error::AppError> {
     // 目标不存在时按父目录校验（支持新建文件），校验内部不跨 await 持锁
     state.paths.check_write_path_allowed(&state.db, &path)?;
     // 解码有损（既非合法 UTF-8 也非合法 GB18030）的文件拒绝写回：内容里的替换字符 U+FFFD
@@ -426,7 +423,7 @@ pub async fn write_file(
         );
     }
     if (content.len() as u64) > MAX_WRITE_SIZE {
-        return Err(format!("文件过大（{:.1} MB），超过 10 MB 上限", content.len() as f64 / (1024.0 * 1024.0)));
+        return Err(format!("文件过大（{:.1} MB），超过 10 MB 上限", content.len() as f64 / (1024.0 * 1024.0)).into());
     }
     // 句柄级复核（SEC-4）：把"要写哪个对象"从路径字符串换成内核解析出的真实路径。
     // 已存在 → 打开它并按句柄复核；不存在（新建）→ 按句柄复核父目录再用真实父目录拼目标。
@@ -436,7 +433,7 @@ pub async fn write_file(
             Ok((_f, real)) => real,
             Err(e) => {
                 if exists {
-                    return Err(e); // 存在但复核不通过：拒绝，不当作"新建"
+                    return Err(e.into()); // 存在但复核不通过：拒绝，不当作"新建"
                 }
                 let p = std::path::Path::new(&path);
                 let parent = p.parent().ok_or_else(|| "访问被拒绝".to_string())?;
@@ -446,21 +443,37 @@ pub async fn write_file(
             }
         }
     };
+    // 审计（S-09）：父目录句柄必须在**写临时文件之前**拿到并一直持有到 rename 完成。
+    // 旧实现在 tokio::fs::write(tmp) 之后才校验父目录：窗口内目录被换成指向白名单外的
+    // 联接点时，临时文件会先落到外部目录，随后校验失败直接 return，连清理都做不到。
+    let parent = target.parent().map(|p| p.to_path_buf());
+    let _parent_guard = match &parent {
+        Some(parent) => {
+            let (guard, real) = state
+                .paths
+                .open_verified_dir(&state.db, &parent.to_string_lossy())?;
+            if real.as_path() != parent.as_path() {
+                return Err("目标目录在保存期间发生变化，已取消写入".into());
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     if let Some(expected) = expected_modified {
         match tokio::fs::metadata(&target).await {
             Ok(m) => match m.modified() {
                 Ok(actual) if file_modified_millis(actual) != expected => {
-                    return Err("文件已被外部修改，请重新加载后再保存（已取消本次写入）".into());
+                    return Err(crate::error::AppError::new("file_conflict", "文件已被外部修改，请重新加载后再保存（已取消本次写入）"));
                 }
                 // modified() 失败：拿不到可比对的时间戳，保守拒绝而不是放行
-                Err(e) => return Err(format!("无法读取文件修改时间，已取消写入: {}", e)),
+                Err(e) => return Err(format!("无法读取文件修改时间，已取消写入: {}", e).into()),
                 _ => {}
             },
             // 目标不存在（新建）：无冲突可言。其余 IO 错误保守拒绝——
             // 原实现把 stat 失败与"文件不存在"都压成 None 并照写，会在文件被锁定/
             // 权限不足时静默跳过冲突检测。
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("无法检查文件状态，已取消写入: {}", e)),
+            Err(e) => return Err(format!("无法检查文件状态，已取消写入: {}", e).into()),
         }
     }
     let data: Vec<u8> = match encoding.as_deref() {
@@ -482,22 +495,9 @@ pub async fn write_file(
         uuid::Uuid::new_v4()
     ));
     tokio::fs::write(&tmp, &data).await.map_err(|e| format!("无法写入文件: {}", e))?;
-    // 持有父目录句柄（不共享 DELETE）直到 rename 完成：期间该目录不能被重命名/删除，
-    // 也就不能在校验后把父目录换成指向白名单外的联接点。这比“再校验一次”更强——
-    // 窗口不再是“校验到使用之间”，而是整个写入期间都被锁住。
-    let _parent_guard = if let Some(parent) = p.parent() {
-        let (guard, real) = state.paths.open_verified_dir(&state.db, &parent.to_string_lossy())?;
-        if real.as_path() != parent {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err("目标目录在保存期间发生变化，已取消写入".into());
-        }
-        Some(guard)
-    } else {
-        None
-    };
     if let Err(e) = tokio::fs::rename(&tmp, p).await {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("无法写入文件: {}", e));
+        return Err(format!("无法写入文件: {}", e).into());
     }
     // 回读新 mtime 供前端更新其冲突检测基线（读失败不视为写入失败）
     Ok(tokio::fs::metadata(p).await.ok().and_then(|m| m.modified().ok()).map(file_modified_millis))
@@ -605,8 +605,14 @@ const MAX_IMAGE_SIZE: u64 = 8 * 1024 * 1024;
 #[tauri::command]
 pub async fn read_image_data(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let bytes = read_file_limited(&state, &path, MAX_IMAGE_SIZE, "图片").await?;
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    Ok(STANDARD.encode(&bytes))
+    // base64 编码是纯 CPU（8MB → ~10.7MB 字符串），与 read_file_base64 同口径放 blocking，
+    // 不占 tokio worker（审计：旧实现直接在 async worker 上 encode）
+    tokio::task::spawn_blocking(move || {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        STANDARD.encode(&bytes)
+    })
+    .await
+    .map_err(|e| format!("图片编码任务失败: {}", e))
 }
 
 /// 文档内嵌预览的大小上限（PDF / DOCX）。
@@ -694,17 +700,24 @@ pub struct HexPage {
 
 /// 分页读取二进制内容（hex 视图按需加载，大文件不整体进内存/IPC）
 #[tauri::command]
-pub async fn read_hex_page(state: State<'_, AppState>, path: String, offset: u64, rows: u32) -> Result<HexPage, String> {
-    // 句柄级校验（SEC-4）：打开并复核真实目标后从同一句柄定位读取
-    let (mut file, _real) = state.paths.open_verified_file(&state.db, &path)?;
-    let rows = rows.clamp(1, 1024);
-    let total_size = file.metadata().map_err(|e| format!("无法读取文件: {}", e))?.len();
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(offset)).map_err(|e| format!("无法读取文件: {}", e))?;
-    let mut bytes = vec![0u8; rows as usize * 16];
-    let n = file.read(&mut bytes).map_err(|e| format!("无法读取文件: {}", e))?;
-    bytes.truncate(n);
-    Ok(HexPage { offset, bytes, total_size })
+pub async fn read_hex_page(app: tauri::AppHandle, path: String, offset: u64, rows: u32) -> Result<HexPage, String> {
+    // 审计：整段（DB 查询 + canonicalize + 打开句柄 + seek/read）原先直接跑在 async worker 上。
+    // 与 read_file_base64 同口径整段搬进 spawn_blocking。
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // 句柄级校验（SEC-4）：打开并复核真实目标后从同一句柄定位读取
+        let (mut file, _real) = state.paths.open_verified_file(&state.db, &path)?;
+        let rows = rows.clamp(1, 1024);
+        let total_size = file.metadata().map_err(|e| format!("无法读取文件: {}", e))?.len();
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset)).map_err(|e| format!("无法读取文件: {}", e))?;
+        let mut bytes = vec![0u8; rows as usize * 16];
+        let n = file.read(&mut bytes).map_err(|e| format!("无法读取文件: {}", e))?;
+        bytes.truncate(n);
+        Ok(HexPage { offset, bytes, total_size })
+    })
+    .await
+    .map_err(|e| format!("读取 hex 分页任务失败: {}", e))?
 }
 
 /// 读取 .class 文件为字节码视图文本（javap 风格，只读）

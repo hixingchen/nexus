@@ -92,10 +92,18 @@ export function TitleBar({ projectName }: TitleBarProps) {
     let unlisten: (() => void) | null = null;
     // 最大化状态查询失败不影响使用（保持默认 false），但必须消费掉 rejection——
     // 裸 .then 会抛未处理的 rejection，且窗口尺寸变化后状态会一直不同步
+    let maxQueued = false;
     const syncMaximized = () => {
-      appWindow.isMaximized().then(v => { if (!disposed) setIsMaximized(v); })
-        // 只留控制台：影响面是标题栏图标的最大化/还原外观，弹 toast 属噪音
-        .catch(e => console.error('查询窗口最大化状态失败:', e));
+      // 审计：resize 事件按帧派发，每个事件都发一次 isMaximized IPC 没必要——合并到一帧一次
+      if (maxQueued) return;
+      maxQueued = true;
+      requestAnimationFrame(() => {
+        maxQueued = false;
+        if (disposed) return;
+        appWindow.isMaximized().then(v => { if (!disposed) setIsMaximized(v); })
+          // 只留控制台：影响面是标题栏图标的最大化/还原外观，弹 toast 属噪音
+          .catch(e => console.error('查询窗口最大化状态失败:', e));
+      });
     };
     syncMaximized();
     appWindow.onResized(syncMaximized)
@@ -407,4 +415,3 @@ function CheckUpdateItem({ onDone }: { onDone: () => void }) {
     </button>
   );
 }
-

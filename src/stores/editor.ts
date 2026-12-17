@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { notify } from '../utils/notify';
-import { reportError } from '../utils/error';
+import { errorCode, reportError } from '../utils/error';
 import { getExtension } from '../utils/path';
 import { isMarkdownFile } from '../utils/markdown';
 import { toMessage } from '../utils/message';
@@ -787,8 +787,9 @@ async function saveTabCore(id: string, withToast: boolean): Promise<boolean> {
     return true;
   } catch (e) {
     // 冲突单独提示：这是"文件被别的工具改过"，用户需要重新加载而不是反复重试
-    const msg = String(e);
-    if (msg.includes('已被外部修改')) {
+    // 结构化错误 file_conflict（code 为主）；旧式字符串错误保留文案兜底（迁移期两端都认）。
+    const conflict = errorCode(e) === 'file_conflict' || toMessage(e).includes('已被外部修改');
+    if (conflict) {
       // duration 显式给 8s：冲突提示比普通警告更需要被读完，而 warning 的按级默认是 6s
       reportError('保存文件失败', e, {
         variant: 'warning',
@@ -821,6 +822,8 @@ async function saveTabCore(id: string, withToast: boolean): Promise<boolean> {
  * 落库（不是当时的 activeTabId），因此即便 flush 发生在切换标签之后也不会记到别的标签头上。
  */
 let pendingEdit: { tabId: string; take: () => string | null } | null = null;
+/** 端口代数：`clearPendingEditSource` 递增。flush 只在代数未变时才把端口放回，防止注销后复活 */
+let pendingEditEpoch = 0;
 
 /** 由编辑器登记"未写回的编辑"（同一时刻只有一个活动编辑器，故用单槽） */
 export function setPendingEditSource(tabId: string, take: () => string | null): void {
@@ -830,6 +833,7 @@ export function setPendingEditSource(tabId: string, take: () => string | null): 
 /** 撤销登记（编辑器销毁且已结算后调用） */
 export function clearPendingEditSource(): void {
   pendingEdit = null;
+  pendingEditEpoch += 1;
 }
 
 /**
@@ -853,6 +857,7 @@ export function clearPendingEditSource(): void {
 export function flushPendingEdits(): void {
   const p = pendingEdit;
   if (!p) return;
+  const epoch = pendingEditEpoch;
   // 先清槽再物化：`take()` 期间的任何重入都只看得到空槽，不会重复落库
   pendingEdit = null;
   const text = p.take();
@@ -862,6 +867,12 @@ export function flushPendingEdits(): void {
     return;
   }
   applyDraft(p.tabId, text, useEditorStore.setState, useEditorStore.getState);
+  // P0（审计发现）：**取到内容 ≠ 端口作废**。编辑器只在挂载 effect 里登记一次端口
+  // （CodeViewer.tsx 的 setPendingEditSource），若这里把端口吃掉，>256KB 的文档在第一次
+  // 200ms 合帧之后，后续编辑只会更新 pendingStateRef、永远进不了 store → fileContent /
+  // dirtyIds 停在旧值，Ctrl+S 用旧内容覆盖磁盘。端口只能由 clearPendingEditSource 注销；
+  // 用 epoch 防「取内容期间被注销又被放回」。
+  if (pendingEdit === null && pendingEditEpoch === epoch) pendingEdit = p;
 }
 
 /**

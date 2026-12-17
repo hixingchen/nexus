@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
-import { toMessage } from '../message.ts';
+import { toMessage, errorCode } from '../message.ts';
 
 /**
  * toMessage 是用户看到的所有错误文案的唯一起点（error.ts / clipboard.ts /
@@ -30,8 +30,28 @@ test('空字符串原样返回（空串是 falsy，`msg || fallback` 挡不住�
   assert.equal(toMessage(''), '');
 });
 
-test('普通对象走 String()，落到 "[object Object]"：这是本函数的失明区，不会去读 e.message', () => {
-  assert.equal(toMessage({ message: '看起来像 Error' }), '[object Object]');
+test('结构化后端错误 {code,message} 取 message（不再落到 [object Object]）', () => {
+  assert.equal(
+    toMessage({ code: 'project_not_found', message: '项目不存在' }),
+    '项目不存在',
+  );
+});
+
+test('普通对象（没有字符串 message）仍走 String()，落到 "[object Object]"', () => {
+  assert.equal(toMessage({ message: 123 }), '[object Object]');
+  assert.equal(toMessage({ foo: 'bar' }), '[object Object]');
+});
+
+test('errorCode 只认对象上的字符串 code；旧式字符串错误 / Error 返回 undefined', () => {
+  assert.equal(
+    errorCode({ code: 'build_cancelled', message: '已取消构建与启动' }),
+    'build_cancelled',
+  );
+  assert.equal(errorCode(new Error('x')), undefined);
+  assert.equal(errorCode('纯字符串错误'), undefined);
+  assert.equal(errorCode({ code: 123 }), undefined);
+  assert.equal(errorCode(null), undefined);
+  assert.equal(errorCode(undefined), undefined);
 });
 
 test('null / undefined 不抛异常，返回字面量文本（catch(e) 里 e 可能是任何东西）', () => {
@@ -54,10 +74,12 @@ test('自定义 toString 生效（后端偶尔抛带 toString 的类实例）', 
   assert.equal(toMessage({ toString: () => '自定义文案' }), '自定义文案');
 });
 
-test('跨 realm 的 Error 过不了 instanceof，退化为 "Error: xxx"：文案没丢，但前缀会多出来', () => {
+test('跨 realm 的 Error 过不了 instanceof，但取 message 仍拿得到原文（不再带 "Error: " 前缀）', () => {
   // 子 WebView / iframe / vm 里抛出的 Error 与宿主不是同一个构造函数，
   // 这类错误正是"错误归一化"最容易被忽略的输入。
+  // 现在 toMessage 也认"带字符串 message 的对象"（结构化后端错误 {code,message} 同形状），
+  // 所以跨 realm Error 与普通 Error 得到同样的干净文案。
   const foreign = vm.runInNewContext('new Error("跨 realm")');
   assert.equal(foreign instanceof Error, false, '前提：跨 realm 的 Error 确实过不了 instanceof');
-  assert.equal(toMessage(foreign), 'Error: 跨 realm');
+  assert.equal(toMessage(foreign), '跨 realm');
 });

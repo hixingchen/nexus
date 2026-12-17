@@ -21,19 +21,7 @@ use crate::models::{OpenTool, ServiceOpenToolBinding};
 /// 工具列表（rowid 序 = 添加顺序）
 #[tauri::command]
 pub fn list_open_tools(state: State<AppState>) -> Result<Vec<OpenTool>, String> {
-    state.db.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT id, name, command, executable, args FROM open_tools ORDER BY rowid")
-            .map_err(|e| format!("查询打开工具失败: {}", e))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(OpenTool {
-                id: row.get("id")?, name: row.get("name")?, command: row.get("command")?,
-                executable: row.get("executable")?, args: row.get("args")?,
-            })
-        }).map_err(|e| format!("查询打开工具失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows { out.push(r.map_err(|e| format!("解析打开工具失败: {}", e))?); }
-        Ok(out)
-    })
+    crate::database::tools::list_open_tools(&state.db)
 }
 
 #[derive(Deserialize)]
@@ -59,21 +47,14 @@ pub fn save_open_tool(state: State<AppState>, params: SaveOpenToolParams) -> Res
     }
 
     if let Some(id) = params.id.filter(|s| !s.trim().is_empty()) {
-        let affected = state.db.with_conn(|conn| {
-            conn.execute("UPDATE open_tools SET name=?1, command='', executable=?2, args=?3 WHERE id=?4",
-                rusqlite::params![name, executable, args, id])
-                .map_err(|e| format!("更新打开工具失败: {}", e))
-        })?;
+        let affected =
+            crate::database::tools::update_open_tool(&state.db, &id, &name, &executable, &args)?;
         if affected == 0 { return Err("工具不存在或已被删除".into()); }
         return Ok(OpenTool { id, name, command: String::new(), executable, args });
     }
 
     let id = uuid::Uuid::new_v4().to_string();
-    state.db.with_conn(|conn| {
-        conn.execute("INSERT INTO open_tools (id, name, command, executable, args) VALUES (?1,?2,'',?3,?4)",
-            rusqlite::params![id, name, executable, args])
-            .map_err(|e| format!("添加打开工具失败: {}", e))
-    })?;
+    crate::database::tools::insert_open_tool(&state.db, &id, &name, &executable, &args)?;
     Ok(OpenTool { id, name, command: String::new(), executable, args })
 }
 
@@ -97,46 +78,17 @@ pub fn get_open_tool_usage(state: State<AppState>, id: String) -> Result<OpenToo
     open_tool_usage(&state.db, id.trim())
 }
 
-/// 上面那条命令的 DB 部分（抽出来以便测试）
+/// 上面那条命令的 DB 部分（抽出来以便测试；SQL 在 database::tools）。
 pub(crate) fn open_tool_usage(db: &crate::database::Database, id: &str) -> Result<OpenToolUsage, String> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT p.name, s.name FROM service_open_tools b \
-             JOIN services s ON s.id = b.service_id \
-             JOIN projects p ON p.id = s.project_id \
-             WHERE b.tool_id = ?1 ORDER BY p.name, s.name"
-        ).map_err(|e| format!("查询工具绑定失败: {}", e))?;
-        let services: Vec<String> = stmt
-            .query_map([&id], |row| Ok(format!("{} / {}", row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| format!("查询工具绑定失败: {}", e))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("查询工具绑定失败: {}", e))?;
-        drop(stmt);
-        let mut stmt = conn.prepare("SELECT name FROM service_templates WHERE open_tool_id=?1 ORDER BY name")
-            .map_err(|e| format!("查询模板引用失败: {}", e))?;
-        let templates: Vec<String> = stmt
-            .query_map([&id], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("查询模板引用失败: {}", e))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("查询模板引用失败: {}", e))?;
-        Ok(OpenToolUsage { services, templates })
-    })
+    let (services, templates) = crate::database::tools::open_tool_usage(db, id)?;
+    Ok(OpenToolUsage { services, templates })
 }
 
 /// 删除工具（service_open_tools 级联清理绑定；模板上的引用一并清空）
 #[tauri::command]
 pub fn delete_open_tool(state: State<AppState>, id: String) -> Result<(), String> {
     if id.trim().is_empty() { return Err("工具ID不能为空".into()); }
-    state.db.with_conn_mut(|conn| {
-        // 两条语句必须原子：工具已删、模板引用清理失败会留下指向不存在 id 的悬空引用，
-        // 而 service_templates.open_tool_id 没有外键兜底。
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {}", e))?;
-        tx.execute("DELETE FROM open_tools WHERE id=?1", [&id])
-            .map_err(|e| format!("删除打开工具失败: {}", e))?;
-        tx.execute("UPDATE service_templates SET open_tool_id='' WHERE open_tool_id=?1", [&id])
-            .map_err(|e| format!("清理模板工具引用失败: {}", e))?;
-        tx.commit().map_err(|e| format!("提交事务失败: {}", e))
-    })
+    crate::database::tools::delete_open_tool(&state.db, &id)
 }
 
 // ─── 服务绑定 ───────────────────────────────────────────────
@@ -149,21 +101,8 @@ pub fn set_service_open_tool(
     tool_id: Option<String>,
 ) -> Result<(), String> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
-    state.db.with_conn(|conn| {
-        let tid = tool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        match tid {
-            Some(tid) => {
-                conn.execute("INSERT OR REPLACE INTO service_open_tools (service_id, tool_id) VALUES (?1,?2)",
-                    rusqlite::params![service_id, tid])
-                    .map_err(|e| format!("绑定打开工具失败: {}", e))?;
-            }
-            None => {
-                conn.execute("DELETE FROM service_open_tools WHERE service_id=?1", [&service_id])
-                    .map_err(|e| format!("解除打开工具绑定失败: {}", e))?;
-            }
-        }
-        Ok(())
-    })
+    let tid = tool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    crate::database::tools::set_service_open_tool(&state.db, &service_id, tid.as_deref())
 }
 
 /// 项目下所有服务的工具绑定（仅已绑定的；前端与工具库合并渲染名称）
@@ -173,28 +112,12 @@ pub fn list_service_open_tool_bindings(state: State<AppState>, project_id: Strin
     list_bindings_for_project(&state.db, &project_id)
 }
 
-/// 上面那条命令的 DB 部分（抽出来以便测试）。
-///
-/// **`AS service_id` 这个别名不是装饰**：SQLite 对 `s.id` 给出的结果列名是短名 `id`，
-/// 于是按列名取值的 `row.get("service_id")` 会返回 `InvalidColumnName`。原实现漏了别名，
-/// 后果是"项目下任何一条服务绑定了打开工具，这个命令就整体失败"——前端拿不到绑定，
-/// 右键菜单里「用 XX 打开」全空，而错误只在控制台里（直到本轮把这类失败升级成可见提示
-/// 才暴露）。**改这条 SQL 时别把别名删掉**，下方回归测试会立刻红。
+/// 上面那条命令的 DB 部分（抽出来以便测试）。SQL 与 `AS service_id` 别名说明见 database::tools。
 pub(crate) fn list_bindings_for_project(
     db: &crate::database::Database,
     project_id: &str,
 ) -> Result<Vec<ServiceOpenToolBinding>, String> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT s.id AS service_id, b.tool_id FROM service_open_tools b JOIN services s ON s.id = b.service_id WHERE s.project_id=?1"
-        ).map_err(|e| format!("查询服务工具绑定失败: {}", e))?;
-        let rows = stmt.query_map([project_id], |row| {
-            Ok(ServiceOpenToolBinding { service_id: row.get("service_id")?, tool_id: row.get("tool_id")? })
-        }).map_err(|e| format!("查询服务工具绑定失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows { out.push(r.map_err(|e| format!("解析服务工具绑定失败: {}", e))?); }
-        Ok(out)
-    })
+    crate::database::tools::list_bindings_for_project(db, project_id)
 }
 
 // ─── 打开 ───────────────────────────────────────────────────
@@ -203,26 +126,13 @@ pub(crate) fn list_bindings_for_project(
 #[tauri::command]
 pub fn open_service_with_tool(state: State<AppState>, service_id: String) -> Result<(), String> {
     if service_id.trim().is_empty() { return Err("服务ID不能为空".into()); }
-    let (name, cwd, tool_id) = state.db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT s.name, s.cwd, b.tool_id FROM services s LEFT JOIN service_open_tools b ON b.service_id = s.id WHERE s.id=?1",
-            [&service_id],
-            |r| Ok((r.get::<_, String>("name")?, r.get::<_, String>("cwd")?, r.get::<_, Option<String>>("tool_id")?)),
-        )
-        .map_err(|e| format!("服务不存在: {}", e))
-    })?;
+    let (name, cwd, tool_id) = crate::database::tools::service_open_target(&state.db, &service_id)?;
     if cwd.trim().is_empty() {
         return Err(format!("服务「{}」未配置工作目录，无法用工具打开", name));
     }
     let tid = tool_id.ok_or_else(|| format!("服务「{}」未绑定打开工具，请在服务设置的「打开方式」中选择", name))?;
-    let (tool_name, legacy_command, executable, args) = state.db.with_conn(|conn| {
-        conn.query_row("SELECT name, command, executable, args FROM open_tools WHERE id=?1", [&tid],
-            |r| Ok((
-                r.get::<_, String>("name")?, r.get::<_, String>("command")?,
-                r.get::<_, String>("executable")?, r.get::<_, String>("args")?,
-            )))
-            .map_err(|e| format!("打开工具不存在或已被删除: {}", e))
-    })?;
+    let (tool_name, legacy_command, executable, args) =
+        crate::database::tools::open_tool_row(&state.db, &tid)?;
 
     if !executable.trim().is_empty() {
         // 新模型：executable + args 参数化启动
@@ -236,6 +146,13 @@ pub fn open_service_with_tool(state: State<AppState>, service_id: String) -> Res
     }
     log::info!("[nexus] 用工具打开服务: {} ({}) -> {}", name, tool_name, cwd);
     Ok(())
+}
+
+/// 供 MCP 确认框使用：查出某服务绑定的外部工具（名称、可执行文件、参数）。
+///
+/// 确认框必须让用户看到**将启动哪个程序**——只显示 serviceId 等于让用户盲批。
+pub fn open_tool_for_service(state: &AppState, service_id: &str) -> Option<(String, String, String)> {
+    crate::database::tools::open_tool_for_service(&state.db, service_id)
 }
 
 /// 分离启动外部命令（cmd /C）
@@ -573,16 +490,8 @@ fn detect_and_add_open_tools_inner(
     state: &AppState,
     scan_root: Option<&Path>,
 ) -> Result<DetectedToolsResult, String> {
-    let existing: Vec<(String, String)> = state.db.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT name, executable FROM open_tools")
-            .map_err(|e| format!("查询打开工具失败: {}", e))?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }).map_err(|e| format!("查询打开工具失败: {}", e))?;
-        let mut out = Vec::new();
-        for row in rows { out.push(row.map_err(|e| format!("解析打开工具失败: {}", e))?); }
-        Ok(out)
-    })?;
+    let existing: Vec<(String, String)> =
+        crate::database::tools::open_tool_names_and_paths(&state.db)?;
     let mut names: HashSet<String> = existing.iter()
         .map(|(name, _)| name.trim().to_lowercase())
         .collect();
@@ -618,18 +527,11 @@ fn detect_and_add_open_tools_inner(
     }
 
     if !inserts.is_empty() {
-        state.db.with_conn_mut(|conn| {
-            let tx = conn.transaction().map_err(|e| format!("开启事务失败: {}", e))?;
-            for (id, name, executable) in &inserts {
-                // Windows Terminal 的目录参数必须用 -d；其他工具接受“路径作为最后一个参数”
-                let args = if *name == "Windows Terminal" { "-d {path}" } else { "" };
-                tx.execute(
-                    "INSERT INTO open_tools (id, name, command, executable, args) VALUES (?1,?2,'',?3,?4)",
-                    rusqlite::params![id, name, executable, args],
-                ).map_err(|e| format!("添加识别到的工具「{}」失败: {}", name, e))?;
-            }
-            tx.commit().map_err(|e| format!("提交工具识别结果失败: {}", e))
-        })?;
+        let rows: Vec<(String, String, String)> = inserts
+            .iter()
+            .map(|(id, name, executable)| (id.clone(), name.to_string(), executable.clone()))
+            .collect();
+        crate::database::tools::insert_detected_tools(&state.db, &rows)?;
     }
 
     let added = inserts.into_iter().map(|(id, name, executable)| OpenTool {
@@ -1427,4 +1329,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
-

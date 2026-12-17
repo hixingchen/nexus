@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import { processApi, type Service } from '../services/service';
 import { buildRestartSingleService, buildStartSingleService, startSingleService, stopSingleService } from '../stores/serviceActions';
-import { reportError, toMessage } from '../utils/error';
+import { errorCode, reportError, toMessage } from '../utils/error';
 import { notify } from '../utils/notify';
 import { usePortConflictStore } from '../stores/portConflict';
 
@@ -127,11 +127,12 @@ export function useServiceActions(onDone: () => void) {
       }
       onDone();
     } catch (err: unknown) {
-      // 用户主动「停止构建」时后端以错误形式返回"已取消构建与启动"（见 process.rs 的
+      // 用户主动「停止构建」时后端以结构化错误 build_cancelled 返回（见 process.rs 的
       // epoch 检查）。那不是失败，是用户要的结果——弹红色错误框会让人以为停止出了错。
-      // 文案依赖后端；两边任何一方改这句都要同步。
+      // 主判据是 code（不再靠中文文案）；旧式字符串错误保留文案兜底（迁移期两端都认）。
       const isBuildAction = action === 'buildStart' || action === 'buildRestart';
-      if (isBuildAction && toMessage(err).includes('已取消构建与启动')) {
+      const cancelled = errorCode(err) === 'build_cancelled' || toMessage(err).includes('已取消构建与启动');
+      if (isBuildAction && cancelled) {
         notify({ title: '已停止构建', description: '构建已取消，服务保持停止' });
       } else {
         const label = action === 'start' ? '启动' : action === 'stop' ? '停止'

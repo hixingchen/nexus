@@ -631,33 +631,87 @@ fn parse_annotations(data: &[u8], pool: &[Option<CpEntry>], reg: &mut TypeRegist
     Ok(out)
 }
 
-/// 注解 → @Type(...)；value 成员的 "value=" 前缀省略（对齐 IDE）
-fn render_annotation(reg: &TypeRegistry, a: &Annotation) -> String {
-    let pairs = a
-        .pairs
-        .iter()
-        .map(|(name, v)| {
-            let val = render_element_value(reg, v);
-            if name == "value" { val } else { format!("{}={}", name, val) }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("@{}({})", reg.display(&a.ty), pairs)
+/// 注解 → @Type(...)；value 成员的 "value=" 前缀省略（对齐 IDE）。
+///
+/// **必须带字节预算**：annotation 里一个 u16 就能声明 65535 个元素的数组，每个元素又可以
+/// 引用同一个 64KB 的 Utf8 常量——旧实现先 `collect::<Vec<_>>().join` 把整条注解物化，
+/// 且类级注解循环没有预算检查，约 262KB 输入即可产出数百 MB 文本（分配失败 = abort）。
+/// 现在每个子值只拿到「剩余预算」，超了就在原地截断并返回 `true`。
+fn render_annotation_capped(reg: &TypeRegistry, a: &Annotation, cap: usize) -> (String, bool) {
+    let mut out = String::new();
+    out.push('@');
+    out.push_str(&reg.display(&a.ty));
+    out.push('(');
+    let mut truncated = false;
+    for (i, (name, v)) in a.pairs.iter().enumerate() {
+        if i > 0 {
+            if out.len() + 2 > cap { truncated = true; break; }
+            out.push_str(", ");
+        }
+        if name != "value" {
+            out.push_str(name);
+            out.push('=');
+        }
+        if out.len() >= cap { truncated = true; break; }
+        let (val, cut) = render_element_value_capped(reg, v, cap.saturating_sub(out.len()));
+        out.push_str(&val);
+        if cut { truncated = true; break; }
+    }
+    if truncated { out.push('…'); }
+    out.push(')');
+    (out, truncated)
 }
 
-fn render_element_value(reg: &TypeRegistry, v: &ElementValue) -> String {
+fn render_element_value_capped(reg: &TypeRegistry, v: &ElementValue, cap: usize) -> (String, bool) {
+    let clip = |mut s: String| -> (String, bool) {
+        if s.len() <= cap { return (s, false); }
+        let mut end = cap;
+        while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+        s.truncate(end);
+        s.push('…');
+        (s, true)
+    };
     match v {
-        ElementValue::Int(i) => i.to_string(),
-        ElementValue::Bool(b) => if *b { "true".into() } else { "false".into() },
-        ElementValue::Double(d) => format!("{}", d),
-        ElementValue::Float(f) => format!("{}f", f),
-        ElementValue::Long(l) => format!("{}L", l),
-        ElementValue::Str(s) => format!("\"{}\"", clip_display(&s.replace('"', "\\\""))),
-        ElementValue::Enum { ty, cnst } => format!("{}.{}", reg.display(ty), cnst),
-        ElementValue::Class { ty } => format!("{}.class", reg.display(ty)),
-        ElementValue::Ann(a) => render_annotation(reg, a),
-        ElementValue::Array(vs) => format!("{{{}}}", vs.iter().map(|v| render_element_value(reg, v)).collect::<Vec<_>>().join(", ")),
+        ElementValue::Int(i) => (i.to_string(), false),
+        ElementValue::Bool(b) => (if *b { "true".into() } else { "false".into() }, false),
+        ElementValue::Double(d) => (format!("{}", d), false),
+        ElementValue::Float(f) => (format!("{}f", f), false),
+        ElementValue::Long(l) => (format!("{}L", l), false),
+        ElementValue::Str(s) => clip(format!("\"{}\"", clip_display(&s.replace('"', "\\\"")))),
+        ElementValue::Enum { ty, cnst } => clip(format!("{}.{}", reg.display(ty), cnst)),
+        ElementValue::Class { ty } => clip(format!("{}.class", reg.display(ty))),
+        ElementValue::Ann(a) => render_annotation_capped(reg, a, cap),
+        ElementValue::Array(vs) => {
+            let mut out = String::from("{");
+            let mut truncated = false;
+            for (i, item) in vs.iter().enumerate() {
+                if i > 0 {
+                    if out.len() + 2 > cap { truncated = true; break; }
+                    out.push_str(", ");
+                }
+                if out.len() >= cap { truncated = true; break; }
+                let (s, cut) = render_element_value_capped(reg, item, cap.saturating_sub(out.len()));
+                out.push_str(&s);
+                if cut { truncated = true; break; }
+            }
+            if truncated { out.push('…'); }
+            out.push('}');
+            (out, truncated)
+        }
     }
+}
+
+/// 带剩余预算渲染注解，并把「被截断」并入调用方的截断标记。
+fn render_annotation_within(reg: &TypeRegistry, a: &Annotation, remaining: usize, truncated: &mut bool) -> String {
+    let (s, cut) = render_annotation_capped(reg, a, remaining);
+    if cut { *truncated = true; }
+    s
+}
+
+fn render_element_value_within(reg: &TypeRegistry, v: &ElementValue, remaining: usize, truncated: &mut bool) -> String {
+    let (s, cut) = render_element_value_capped(reg, v, remaining);
+    if cut { *truncated = true; }
+    s
 }
 
 /* ---- 指令反汇编 ---- */
@@ -1318,8 +1372,13 @@ pub fn disassemble_class(bytes: &[u8]) -> Result<String, String> {
         writeln!(out).unwrap();
     }
 
+    let mut out_truncated = false;
     for a in &class_annos {
-        writeln!(out, "{}", render_annotation(&reg, a)).unwrap();
+        if out.len() >= MAX_OUTPUT_BYTES { out_truncated = true; break; }
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+        let s = render_annotation_within(&reg, a, remaining, &mut out_truncated);
+        writeln!(out, "{}", s).unwrap();
+        if out_truncated { break; }
     }
 
     if is_annotation {
@@ -1344,12 +1403,14 @@ pub fn disassemble_class(bytes: &[u8]) -> Result<String, String> {
         writeln!(out, "{} {{", decl).unwrap();
     }
 
-    let mut out_truncated = false;
     for (f_access, name_idx, desc_idx, const_val, annos) in &fields {
         if out.len() >= MAX_OUTPUT_BYTES { out_truncated = true; break; }
         for a in annos {
             if out.len() >= MAX_OUTPUT_BYTES { out_truncated = true; break; }
-            writeln!(out, "  {}", render_annotation(&reg, a)).unwrap();
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+            let s = render_annotation_within(&reg, a, remaining, &mut out_truncated);
+            writeln!(out, "  {}", s).unwrap();
+            if out_truncated { break; }
         }
         let flags_str = field_flags(*f_access).join(" ").to_lowercase().replace("acc_", "");
         let prefix = if flags_str.is_empty() { String::new() } else { format!("{} ", flags_str) };
@@ -1374,9 +1435,15 @@ pub fn disassemble_class(bytes: &[u8]) -> Result<String, String> {
             // 注解成员：Java 风格一行（public abstract 是默认修饰，省略对齐 IDE）
             for a in &info.annotations {
                 if out.len() >= MAX_OUTPUT_BYTES { out_truncated = true; break; }
-                writeln!(out, "  {}", render_annotation(&reg, a)).unwrap();
+                let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+                let s = render_annotation_within(&reg, a, remaining, &mut out_truncated);
+                writeln!(out, "  {}", s).unwrap();
+                if out_truncated { break; }
             }
-            let default_str = info.default_value.as_ref().map(|d| format!(" default {}", render_element_value(&reg, d))).unwrap_or_default();
+            let default_str = info.default_value.as_ref().map(|d| {
+                let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+                format!(" default {}", render_element_value_within(&reg, d, remaining, &mut out_truncated))
+            }).unwrap_or_default();
             writeln!(out, "  {} {}({}){};", ret, display_name, params.join(", "), default_str).unwrap();
             continue;
         }
@@ -1384,7 +1451,10 @@ pub fn disassemble_class(bytes: &[u8]) -> Result<String, String> {
         writeln!(out).unwrap();
         for a in &info.annotations {
             if out.len() >= MAX_OUTPUT_BYTES { out_truncated = true; break; }
-            writeln!(out, "  {}", render_annotation(&reg, a)).unwrap();
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+            let s = render_annotation_within(&reg, a, remaining, &mut out_truncated);
+            writeln!(out, "  {}", s).unwrap();
+            if out_truncated { break; }
         }
         let flags_str = method_flags(*m_access).join(" ").to_lowercase().replace("acc_", "");
         let sig = format!("{}({})", display_name, params.join(", "));
@@ -1858,5 +1928,34 @@ mod tests {
             let _ = disassemble_class(&full[..cut]);
         }
         let _ = disassemble_class(&[]);
+    }
+
+    /// 审计回归：65535 元素的注解数组曾绕过 8MB 输出预算（每元素 4KB → 约 270MB 文本，
+    /// `collect::<Vec<_>>().join` 还会让峰值翻倍）。渲染必须按预算逐项截断。
+    #[test]
+    fn test_annotation_array_cannot_bypass_output_budget() {
+        let reg = TypeRegistry::new();
+        // 每个元素 256 字符 → 未截断约 65535×258 ≈ 16.9MB，超过 8MB 总预算
+        let elem = "x".repeat(256);
+        let a = Annotation {
+            ty: "pkg/Big".into(),
+            pairs: vec![(
+                "value".into(),
+                ElementValue::Array((0..65_535u32).map(|_| ElementValue::Str(elem.clone())).collect()),
+            )],
+        };
+        let (small, cut) = render_annotation_capped(&reg, &a, 4096);
+        assert!(cut, "必须触发截断");
+        assert!(
+            small.len() <= 4096 + 16,
+            "预算外放行：cap=4096，实际 {} B（未截断时约 {} B）",
+            small.len(),
+            65_535 * 258
+        );
+        assert!(small.ends_with("…)"), "截断应发生在数组内部并闭合语法，实际尾部：{:?}", &small[small.len().saturating_sub(20)..]);
+
+        let (full, cut2) = render_annotation_capped(&reg, &a, MAX_OUTPUT_BYTES);
+        assert!(cut2);
+        assert!(full.len() <= MAX_OUTPUT_BYTES + 16);
     }
 }

@@ -1041,7 +1041,13 @@ fn spawn_web_command(
                         }
                     }
                     if !line.trim().is_empty() {
-                        log::debug!("[ai#{}] stdout: {}", pid, line.trim());
+                        // 凭据红线（与 stderr 同口径）：stdout 后续行也可能带 `?token=…` 的会话 URL，
+                        // 开 RUST_LOG=debug 时会落盘 → 先过脱敏（审计 S-12）
+                        log::debug!(
+                            "[ai#{}] stdout: {}",
+                            pid,
+                            crate::core::process::mask_command(line.trim())
+                        );
                     }
                 }
                 if !found {

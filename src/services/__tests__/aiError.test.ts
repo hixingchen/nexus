@@ -31,6 +31,14 @@ test('对象形态：step_index 为 null（与具体步骤无关的失败）不�
   assert.equal(got.raw, '', '空原话要留空串，界面据此不显示"查看原始输出"');
 });
 
+test('结构化后端错误 {code,message}（AppError）：summary 取 message、code 透传（ai_cancelled）', () => {
+  const got = toAiError({ code: 'ai_cancelled', message: '已取消：会话被更新的请求取代' });
+  assert.equal(got.kind, 'other');
+  assert.equal(got.code, 'ai_cancelled');
+  assert.equal(got.summary, '已取消：会话被更新的请求取代');
+  assert.equal(got.raw, '');
+});
+
 test('字符串形态：运行时没准备（给「准备运行时」按钮的那一支）', () => {
   const got = toAiError('ai_runtime_missing::还没准备过，点下面的按钮下载一次即可。');
   assert.equal(got.kind, 'runtime_missing');

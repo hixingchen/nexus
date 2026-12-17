@@ -234,14 +234,32 @@ const NEEDS_USER_CONFIRM: &[&str] = &[
     "use_node_version",
     "set_nvm_mirrors",
     "run_nvm_installer",
+    // 2026-12-15 审计：这些不可逆 / 全局工具链操作原先只有模型可写的 confirm:true，
+    // 被提示注入的 AI 可无弹窗卸载 Node/开机启动器、删模板/打开工具。
+    "uninstall_node_version",
+    "uninstall_boot_runner",
+    "delete_service_template",
+    "delete_open_tool",
+    // 导出会覆盖白名单内已存在的文件（可跨项目），需要用户看过目标路径再允许
+    "export_service_templates",
 ];
 
-/// AI 自身安全边界的布局键：MCP 桥拒绝写入，只能由用户在「设置 > AI 运行时」里改。
+/// MCP 桥允许写进布局表的键：**白名单**，只放行「面板几何 / 字号」这类无安全含义的键。
 ///
-/// 目前只有「AI 高危操作是否弹窗确认」——如果 AI 能改它，就能先关掉确认再执行，
-/// 整个闸门等于不存在。
-fn protected_layout_key(key: &str) -> bool {
-    key == crate::commands::layout::KEY_MCP_CONFIRM
+/// 2026-12-15 审计：旧实现只黑名单 `mcp_confirm`，于是 AI 可以无确认改 `npm_registry`
+/// （之后安装/升级 AI 运行时执行攻击者 npm 包）、伪造 `dsh_update_*` 更新提示、改
+/// `close_to_tray` / `selected_project_id` 等行为偏好。安全与行为设置只能由用户在设置界面改。
+const MCP_WRITABLE_LAYOUT_KEYS: &[&str] = &[
+    "left_panel_width",
+    "left_panel_collapsed",
+    "service_panel_collapsed",
+    "right_panel_top_height",
+    "ai_panel_width",
+    "editor_font_size",
+];
+
+fn mcp_writable_layout_key(key: &str) -> bool {
+    MCP_WRITABLE_LAYOUT_KEYS.contains(&key)
 }
 
 /// 项目/服务域命令的「目标项目」；`None` = 全局域命令（不参与绑定项目校验）。
@@ -295,12 +313,81 @@ fn target_project_id(
     })
 }
 
+/// 文件类 MCP 命令的边界：路径必须落在绑定项目目录或其服务 cwd 内。
+///
+/// 2026-12-15 审计：`read_class_file` / `decompile_class` / `list_jar` / `read_jar_entry`
+/// 等走的是全局文件白名单（所有项目 + 服务 cwd 的并集），于是绑定项目 A 的 AI 只要
+/// 列出项目 B 的路径就能读 B 的 jar/class 资源。这里把这类命令收回到当前项目。
+fn check_file_command_scope(
+    state: &AppState,
+    command: &str,
+    params: &Value,
+    bound_project: Option<&str>,
+) -> Result<(), String> {
+    const FILE_COMMANDS: &[&str] = &[
+        "read_class_file",
+        "decompile_class",
+        "list_jar",
+        "read_jar_entry",
+        "open_terminal",
+        "open_in_explorer",
+        "open_path_with_default_app",
+    ];
+    if !FILE_COMMANDS.contains(&command) {
+        return Ok(());
+    }
+    let Some(raw) = params.get("path").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(bound) = bound_project else {
+        return Err(
+            "当前 AI 会话没有绑定项目，文件类命令不可用（请在 Nexus 里选中项目后重开 AI 面板）"
+                .into(),
+        );
+    };
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let project_path: Option<String> = crate::database::projects::project_path(&state.db, bound);
+    if let Some(p) = project_path {
+        if let Ok(c) = std::fs::canonicalize(p.trim()) {
+            roots.push(c);
+        }
+    }
+    let cwds: Vec<String> =
+        crate::database::services::service_cwds_for_project(&state.db, bound);
+    for c in cwds {
+        if let Ok(c) = std::fs::canonicalize(c.trim()) {
+            roots.push(c);
+        }
+    }
+    match std::fs::canonicalize(raw) {
+        Ok(canon) => {
+            if roots.iter().any(|root| canon.starts_with(root)) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "权限边界：路径不在当前绑定项目（{bound}）的目录内，已拒绝：{raw}"
+                ))
+            }
+        }
+        // 路径不存在/不可解析：交给下游命令给出具体错误
+        Err(_) => Ok(()),
+    }
+}
+
 /// 服务配置里除 command/cwd 之外、同样能提权或持久化的字段。
 ///
 /// 确认框如果只显示主命令，用户就不知道这一次还顺带写入了"工具命令"（之后可由
 /// run_tool_command 执行）或"开机启动"（提权持久化）——这些不是同一件事，必须说出来。
 fn extra_risk_notes(params: &Value) -> String {
     let mut out = String::new();
+    // 环境变量只列**键名**（值可能是密钥）：只报「N 项」会让用户批准自己没看到的内容——
+    // 例如 NODE_OPTIONS=--require C:\proj\evil.js 能让一条看似无害的 npm start 执行任意代码。
+    if let Some(env) = params.get("envVars").and_then(Value::as_str) {
+        let keys = env_var_keys(env);
+        if !keys.is_empty() {
+            out.push_str(&format!("\n环境变量键：{}（值不展开）", keys.join(", ")));
+        }
+    }
     if let Some(commands) = params.get("toolCommands").and_then(Value::as_str) {
         let commands = commands.trim();
         if !commands.is_empty() && commands != "[]" {
@@ -316,6 +403,26 @@ fn extra_risk_notes(params: &Value) -> String {
         out.push_str(&format!("\n开机启动：开（{mode}）"));
     }
     out
+}
+
+/// 从 dotenv 或 JSON 形式的环境变量文本里提取**键名**（值可能是密钥，确认框不展示）。
+fn env_var_keys(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            return map.keys().cloned().collect();
+        }
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_string()))
+        .filter(|k| !k.is_empty())
+        .collect()
 }
 
 /// 弹窗文案：人话 + 关键参数。
@@ -440,6 +547,15 @@ fn confirm_prompt(
             s("npmMirror")
         ),
         "run_nvm_installer" => "运行 nvm 安装器（会弹出系统级安装/UAC 窗口）".to_string(),
+        "delete_service_template" => format!("删除服务模板（不可逆）\n模板 id：{}", s("id")),
+        "delete_open_tool" => format!("删除外部打开工具（不可逆）\n工具 id：{}", s("id")),
+        "uninstall_node_version" => format!("卸载 Node 版本：{}", s("version")),
+        "uninstall_boot_runner" => format!("卸载开机启动器（不可逆）\nmode：{}", s("mode")),
+        "export_service_templates" => format!(
+            "导出服务模板到文件（会覆盖已存在的同名文件）\n路径：{}\n模板 id：{}",
+            s("path"),
+            params.get("ids").map(|v| v.to_string()).unwrap_or_else(|| "（全部）".into())
+        ),
         _ => {
             let text: String = params.to_string().chars().take(800).collect();
             format!("参数：{}", text)
@@ -599,6 +715,8 @@ pub async fn invoke(
             ));
         }
     }
+    // ①b 文件类命令：即使路径在全局白名单里，也必须落在当前绑定项目内
+    check_file_command_scope(&state, command, params, bound_project)?;
 
     // 创建服务的开关先校验：非法值不该先弹确认框再报错。
     // add_service 必须显式给出 restartMode/showFileTree（不能无脑套默认值）；
@@ -629,6 +747,14 @@ pub async fn invoke(
 
     // ② 能执行代码 / 改系统级持久化的命令：必须用户在界面点「允许一次」
     if NEEDS_USER_CONFIRM.contains(&command) {
+        // 模板确认的 TOCTOU 防护（审计 S-04）：确认框展示的是此刻的模板；等用户点允许
+        // 期间模板可能被 update/import 改掉（MCP 是并发的）。确认前取指纹，允许后复核。
+        let template_fp_before = if command == "add_service_from_template" {
+            let tid = params.get("templateId").and_then(Value::as_str).unwrap_or("");
+            crate::commands::service::template_fingerprint(&state.db, tid).ok()
+        } else {
+            None
+        };
         let (title, mut detail) =
             confirm_prompt(command, params, |id| template_summary(&state, id));
         // 工具命令的实际内容在服务配置里，confirm_prompt 拿不到：补一次查询，
@@ -641,7 +767,33 @@ pub async fn invoke(
                 None => detail.push_str("\n\n（读取工具命令内容失败；执行分支会再校验一次）"),
             }
         }
+        // 打开工具确认原先只显示 serviceId —— 用户看不到将启动哪个程序。
+        if command == "open_service_with_tool" {
+            let service_id = params.get("serviceId").and_then(Value::as_str).unwrap_or("");
+            match crate::commands::tools::open_tool_for_service(&state, service_id) {
+                Some((name, executable, args)) => detail.push_str(&format!(
+                    "\n\n将启动：{}（{} {}）",
+                    name, executable, args
+                )),
+                None => detail.push_str("\n\n（未找到该服务绑定的打开工具；执行分支会再校验一次）"),
+            }
+        }
+        // 模板的 env / 工具命令 / 绑定工具同样会改变「实际执行什么」，必须展示（值不展开）。
+        if command == "add_service_from_template" {
+            let template_id = params.get("templateId").and_then(Value::as_str).unwrap_or("");
+            detail.push_str(&template_risk_notes(&state, template_id));
+        }
         crate::commands::mcp_confirm::ask(app, &title, &detail).await?;
+        if command == "add_service_from_template" {
+            let tid = params.get("templateId").and_then(Value::as_str).unwrap_or("");
+            let after = crate::commands::service::template_fingerprint(&state.db, tid).ok();
+            if template_fp_before.is_some() && template_fp_before != after {
+                return Err(
+                    "模板在确认期间被修改（可能被 AI 或其它入口更新）。出于安全考虑已取消本次创建，请重新发起。"
+                        .into(),
+                );
+            }
+        }
     }
     let s = |key: &str| -> Result<String, String> {
         params
@@ -694,7 +846,11 @@ pub async fn invoke(
         // ── 项目 ──
         "get_projects" => to_value(crate::commands::project::get_projects(state)?),
         "get_project_detail" => {
-            to_value(crate::commands::project::get_project_detail(state, s("projectId")?)?)
+            // 该命令返回结构化错误（AppError）；通用桥的错误类型是 String → 取 message 保持文案一致
+            to_value(
+                crate::commands::project::get_project_detail(state, s("projectId")?)
+                    .map_err(|e| e.message)?,
+            )
         }
         "add_project" => to_value(crate::commands::project::add_project(state, s("name")?, s("path")?)?),
         "update_project" => to_value(crate::commands::project::update_project(
@@ -711,9 +867,9 @@ pub async fn invoke(
         // ── 服务 ──
         "get_services" => to_value(crate::commands::service::get_services(state, s("projectId")?)?),
         "add_service" => to_value(crate::commands::service::add_service(
-            state,
+            app.clone(),
             from_params(params)?,
-        )?),
+        ).await?),
         "update_service" => {
             to_value(crate::commands::service::update_service(app.clone(), from_params(params)?).await?)
         }
@@ -970,13 +1126,13 @@ pub async fn invoke(
             let items: HashMap<String, String> = from_params(
                 params.get("items").ok_or_else(|| "缺少 items 对象".to_string())?,
             )?;
-            // AI 不能改自己的安全设置：否则它可以先关掉确认闸门、再执行任意命令，
-            // 闸门就只是个装饰。只能由用户在 AI 面板头部切换。
-            if items.keys().any(|key| protected_layout_key(key)) {
-                return Err(
-                    "「AI 操作确认」开关只能由用户在「设置 > AI 运行时」里修改，AI 不能修改"
-                        .into(),
-                );
+            // AI 只能改面板几何 / 字号；安全设置（确认开关、npm 源）、更新提示缓存、
+            // 托盘行为等一律只能由用户在设置界面改。
+            if let Some(key) = items.keys().find(|key| !mcp_writable_layout_key(key)) {
+                return Err(format!(
+                    "布局键「{}」只能由用户在设置界面修改，AI 不能通过 save_layout 写入（可写的只有面板几何/字号）",
+                    key
+                ));
             }
             crate::commands::layout::save_layout(state, items)?;
             Ok(json!({ "ok": true }))
@@ -1032,17 +1188,8 @@ fn mutation_kind(command: &str) -> Option<&'static str> {
 
 /// 服务里某条工具命令的实际命令行（确认框要让用户看到"将执行什么"）。
 fn tool_command_text(state: &AppState, service_id: &str, command_id: &str) -> Option<String> {
-    let json: String = state
-        .db
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT tool_commands FROM services WHERE id=?1",
-                [service_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("查询服务失败: {}", e))
-        })
-        .ok()?;
+    let json: String =
+        crate::database::services::service_tool_commands(&state.db, service_id)?;
     let commands: Vec<crate::models::ToolCommand> = serde_json::from_str(&json).ok()?;
     commands
         .into_iter()
@@ -1058,32 +1205,40 @@ fn template_summary(
     state: &AppState,
     template_id: &str,
 ) -> Option<(String, String, String, String, i64)> {
-    state
-        .db
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT name, command, cwd, build_command, build_timeout_secs \
-                 FROM service_templates WHERE id=?1",
-                [template_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .map_err(|e| format!("查询模板失败: {}", e))
-        })
-        .ok()
+    crate::database::templates::template_build_summary(&state.db, template_id)
+}
+
+/// 模板里会改变「实际执行什么」的字段（环境变量键、工具命令、绑定打开工具）——确认框要看到。
+///
+/// 2026-12-15 审计：`add_service_from_template` 的确认框只展示主命令/cwd/构建命令，
+/// 模板里的 env（如 NODE_OPTIONS=--require evil.js）、工具命令与绑定工具全部隐藏。
+fn template_risk_notes(state: &AppState, template_id: &str) -> String {
+    let row: Option<(String, String, String)> =
+        crate::database::templates::template_risk_row(&state.db, template_id);
+    let Some((env, tools, tool_id)) = row else { return String::new() };
+    let mut out = String::new();
+    let keys = env_var_keys(&env);
+    if !keys.is_empty() {
+        out.push_str(&format!("\n模板环境变量键：{}（值不展开）", keys.join(", ")));
+    }
+    let tools = tools.trim();
+    if !tools.is_empty() && tools != "[]" {
+        let shown: String = tools.chars().take(300).collect();
+        out.push_str(&format!("\n模板工具命令：{}", shown));
+    }
+    let tool_id = tool_id.trim();
+    if !tool_id.is_empty() {
+        let tool: Option<(String, String, String)> =
+            crate::database::tools::open_tool_display(&state.db, tool_id);
+        if let Some((name, exe, args)) = tool {
+            out.push_str(&format!("\n模板绑定的打开工具：{}（{} {}）", name, exe, args));
+        }
+    }
+    out
 }
 
 fn service_project_id(state: &AppState, service_id: &str) -> Option<String> {
-    state
-        .db
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT project_id FROM services WHERE id=?1",
-                [service_id],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| format!("查询服务所属项目失败: {}", e))
-        })
-        .ok()
+    crate::database::services::service_project_id(&state.db, service_id)
 }
 
 fn from_params<T: DeserializeOwned>(value: &Value) -> Result<T, String> {
@@ -1196,12 +1351,17 @@ mod tests {
         assert!(detail.contains("2 项"), "应只报环境变量条数: {}", detail);
     }
 
-    /// AI 不能通过 save_layout 改自己的确认开关
+    /// AI 不能通过 save_layout 改安全设置 / 行为偏好（白名单之外的一律拒绝）
     #[test]
     fn ai_cannot_change_its_own_confirm_setting() {
-        assert!(protected_layout_key(crate::commands::layout::KEY_MCP_CONFIRM));
-        assert!(!protected_layout_key("ai_panel_width"));
-        assert!(!protected_layout_key("selected_project_id"));
+        assert!(!mcp_writable_layout_key(crate::commands::layout::KEY_MCP_CONFIRM));
+        assert!(!mcp_writable_layout_key(crate::commands::layout::KEY_NPM_REGISTRY));
+        assert!(!mcp_writable_layout_key("dsh_update_latest"));
+        assert!(!mcp_writable_layout_key("dsh_update_outdated"));
+        assert!(!mcp_writable_layout_key("close_to_tray"));
+        assert!(!mcp_writable_layout_key("selected_project_id"));
+        assert!(mcp_writable_layout_key("ai_panel_width"));
+        assert!(mcp_writable_layout_key("left_panel_width"));
     }
 
     /// 顺带写入的"工具命令 / 开机启动"也要在确认框里说出来（不是只看主命令）
@@ -1211,7 +1371,7 @@ mod tests {
             "name": "svc",
             "command": "python app.py",
             "cwd": "D:/x",
-            "envVars": "SECRET=x",
+            "envVars": "SECRET=topsecret-value",
             "bootEnabled": true,
             "bootCredentialMode": "password",
             "toolCommands": "[{\"name\":\"run\",\"command\":\"yarn build\"}]",
@@ -1222,7 +1382,9 @@ mod tests {
         let (_, detail) = confirm_prompt("add_service", &params, |_| None);
         assert!(detail.contains("开机启动：开（password）"), "{}", detail);
         assert!(detail.contains("yarn build"), "工具命令也要展示: {}", detail);
-        assert!(!detail.contains("SECRET"), "环境变量值不能进确认框: {}", detail);
+        // 只展示键名（用户要能看出 NODE_OPTIONS 这类可提权的变量），值绝不展开
+        assert!(detail.contains("环境变量键：SECRET"), "环境变量键名要展示: {}", detail);
+        assert!(!detail.contains("topsecret-value"), "环境变量值不能进确认框: {}", detail);
         assert!(detail.contains("重启模式：3（仅 AI 修改后重启）"), "{}", detail);
         assert!(detail.contains("浏览器打开：开（端口 8080）"), "{}", detail);
     }
@@ -1411,5 +1573,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 审计：`mutation_kind` 的字符串取值与前端 `NexusDataChanged.kind` 联合类型靠人工对齐。
+    /// 改了 / 删了某个域，这里的映射与「恰好 8 个取值」的断言会先红。
+    #[test]
+    fn mutation_kind_matches_frontend_union() {
+        let pairs: &[(&str, &str)] = &[
+            ("add_service", "services"),
+            ("update_service", "services"),
+            ("delete_service", "services"),
+            ("reorder_services", "services"),
+            ("add_service_from_template", "services"),
+            ("save_service_as_template", "templates"),
+            ("create_service_template", "templates"),
+            ("update_service_template", "templates"),
+            ("delete_service_template", "templates"),
+            ("reorder_service_templates", "templates"),
+            ("import_service_templates", "templates"),
+            ("add_project", "projects"),
+            ("update_project", "projects"),
+            ("delete_project", "projects"),
+            ("duplicate_project", "projects"),
+            ("toggle_pin_project", "projects"),
+            ("save_open_tool", "tools"),
+            ("delete_open_tool", "tools"),
+            ("detect_and_add_open_tools", "tools"),
+            ("set_service_open_tool", "tools"),
+            ("set_service_boot_enabled", "boot"),
+            ("install_boot_runner", "boot"),
+            ("uninstall_boot_runner", "boot"),
+            ("start_boot_runner", "boot"),
+            ("stop_boot_runner", "boot"),
+            ("install_node_version", "node"),
+            ("uninstall_node_version", "node"),
+            ("use_node_version", "node"),
+            ("set_nvm_mirrors", "node"),
+            ("run_nvm_installer", "node"),
+            ("set_autostart_enabled", "autostart"),
+            ("save_layout", "layout"),
+            ("reset_layout", "layout"),
+        ];
+        for (cmd, want) in pairs {
+            assert_eq!(mutation_kind(cmd), Some(*want), "命令 {cmd} 的变更域不对");
+        }
+        // 只读命令不得触发界面刷新
+        assert_eq!(mutation_kind("get_services"), None);
+        assert_eq!(mutation_kind("get_running"), None);
+        // 覆盖前端联合类型的全部 8 个取值
+        let mut kinds: Vec<&str> = pairs.iter().map(|(_, k)| *k).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(
+            kinds,
+            vec!["autostart", "boot", "layout", "node", "projects", "services", "templates", "tools"]
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod commands;
 mod core;
 mod database;
+mod error;
 pub mod logger;
 mod mcp;
 mod mcp_commands;
@@ -36,17 +37,17 @@ pub struct AppState {
     pub file_watcher: FileWatcher,
     /// 文件访问白名单：状态（项目根 / 已确认目录 / 解析缓存）与规则同住一处。
     ///
-    /// 为什么收成一个字段：这三项此前是三个独立字段，而 39 个命令都能拿到 `AppState`——
-    /// "哪些代码能改白名单"在类型上给不出答案，只能 grep 字段名。见 `commands::paths`。
-    pub paths: crate::commands::paths::PathAllowlist,
+    /// 为什么收成一个字段：这三项此前是三个独立字段，而所有注册命令都能拿到 `AppState`——
+    /// "哪些代码能改白名单"在类型上给不出答案，只能 grep 字段名。见 `core::paths`。
+    pub paths: crate::core::paths::PathAllowlist,
     /// 工具命令运行表（run_id → pid/启动时间）。
     ///
     /// 为什么由 `AppState` 持有而不是进程全局 static（ARCH-25）：静态表让命令体只能从
     /// "全进程唯一的那张表"取数——同一测试二进制里的用例互相干扰，而"stop 按 run_id 终止
-    /// 进程树"这条路径每一段都有失败史却没有一段测试。见 `commands::process::ToolCmdTable`。
-    pub tool_cmds: crate::commands::process::ToolCmdTable,
+    /// 进程树"这条路径每一段都有失败史却没有一段测试。见 `core::tool_cmd_table::ToolCmdTable`。
+    pub tool_cmds: crate::core::tool_cmd_table::ToolCmdTable,
     /// 项目批量启动的取消控制：「全部停止」可中断仍在排队启动的服务。
-    pub project_start: crate::commands::process::ProjectStartControl,
+    pub project_start: crate::core::start_control::ProjectStartControl,
     /// 搜索代数：每次发起内容搜索递增，正在跑的旧搜索据此尽早退出
     /// （Arc 是为了能把它克隆进 spawn_blocking 的闭包）
     pub search_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -59,6 +60,10 @@ pub struct AppState {
     /// 工具服务起不来**不能阻塞 dsh 启动**（仍可正常聊天），但也不能静默：
     /// 前端按这个原因显示「AI 操作能力不可用」。
     pub mcp_error: std::sync::Mutex<Option<String>>,
+    /// 当前 AI 会话的「本轮注入」状态：会话绑定项目 + 自检结果槽位（与 `/ai/knowledge`
+    /// 共享同一个 Arc）。只供查看入口读取；会话开始/停止时由 `mcp::start_session` /
+    /// `commands::ai::stop_current_session` 维护。
+    pub ai_injection: std::sync::Mutex<Option<crate::mcp::AiInjectionSlot>>,
     /// 通过快捷方式/文件夹拖入打开、等待前端消费的目录。
     ///
     /// 路径只由后端采集（OS 拖放事件 / argv），前端只能消费，不能传任意路径。
@@ -252,6 +257,27 @@ fn navigation_allowed(url: &tauri::Url) -> bool {
     )
 }
 
+/// 主窗口（label = "main"）的导航白名单：自身来源 + dev server（恰好 1420 端口）。
+///
+/// 审计 S-11：`navigation_allowed` 的「环回任意端口」对主窗口过宽——主窗口被导航到
+/// 本机其它服务页面即可做界面伪装。AI 子 WebView 由 `commands::ai::panel_navigation_allowed`
+/// 按 dsh 自己的端口收紧（创建面板时记录）。
+fn main_navigation_allowed(url: &tauri::Url) -> bool {
+    if url.scheme() == "about" || url.scheme() == "tauri" {
+        return true;
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str() {
+        // 打包态自身来源（Windows）
+        Some("tauri.localhost") => true,
+        // dev 的 Vite 固定 1420；环回其它端口一律不放行
+        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]") => url.port() == Some(1420),
+        _ => false,
+    }
+}
+
 /// 导航守卫插件：对**所有** webview 生效（主窗口 + AI 子 WebView）。
 ///
 /// 为什么用插件而不是给主窗口加 builder 参数：`on_navigation` 在 tauri 2.11 只有 builder
@@ -266,11 +292,18 @@ impl<R: tauri::Runtime> tauri::plugin::Plugin<R> for NavigationGuard {
     }
 
     fn on_navigation(&mut self, webview: &tauri::Webview<R>, url: &tauri::Url) -> bool {
-        let ok = navigation_allowed(url);
+        let label = webview.label();
+        let ok = if label == "main" {
+            main_navigation_allowed(url)
+        } else if label.starts_with("ai-panel-") {
+            crate::commands::ai::panel_navigation_allowed(url)
+        } else {
+            navigation_allowed(url)
+        };
         if !ok {
             log::warn!(
                 "[nexus] 已拦截 webview 导航（{} → {}）：只允许留在自身协议与环回地址上",
-                webview.label(), url
+                label, url
             );
         }
         ok
@@ -384,12 +417,13 @@ pub fn run() {
             db,
             process_mgr,
             file_watcher: FileWatcher::new(),
-            paths: crate::commands::paths::PathAllowlist::new(),
-            tool_cmds: crate::commands::process::ToolCmdTable::new(),
-            project_start: crate::commands::process::ProjectStartControl::default(),
+            paths: crate::core::paths::PathAllowlist::new(),
+            tool_cmds: crate::core::tool_cmd_table::ToolCmdTable::new(),
+            project_start: crate::core::start_control::ProjectStartControl::default(),
             ai: std::sync::Mutex::new(None),
             ai_epoch: std::sync::atomic::AtomicU64::new(0),
             mcp_error: std::sync::Mutex::new(None),
+            ai_injection: std::sync::Mutex::new(None),
             search_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // 冷启动（快捷方式/桌面拖入）：文件夹作为 argv 传入，前端 ready 后消费
             pending_open_paths: std::sync::Mutex::new(crate::commands::app::dirs_from_args(
@@ -453,6 +487,13 @@ pub fn run() {
             commands::process::get_service_logs,
             commands::process::run_tool_command,
             commands::process::stop_tool_command,
+            // 服务启停编排的单一入口（审计 ARCH-7②：预检/启动/挂监听不再在 前端/MCP 各写一遍）
+            commands::service_workflow::start_service_workflow,
+            commands::service_workflow::start_project_workflow,
+            commands::service_workflow::stop_service_workflow,
+            commands::service_workflow::build_restart_service_workflow,
+            commands::service_workflow::build_start_service_workflow,
+            commands::service_workflow::restart_service_workflow,
             commands::watcher::start_watching,
             commands::watcher::stop_watching,
             commands::tools::list_open_tools,
@@ -471,6 +512,7 @@ pub fn run() {
             commands::ai::ai_status,
             commands::ai::ai_start,
             commands::ai::ai_stop,
+            commands::ai::get_ai_injection_preview,
             commands::ai::ai_check_update,
             commands::ai::ai_upgrade_dsh,
             commands::ai::ai_runtime_status,
@@ -493,6 +535,8 @@ pub fn run() {
             commands::ai_rules::restore_ai_rules,
             commands::knowledge::list_project_knowledge,
             commands::knowledge::upsert_project_knowledge,
+            commands::knowledge::verify_project_knowledge,
+            commands::knowledge::preview_project_knowledge_digest,
             commands::knowledge::delete_project_knowledge,
             commands::knowledge::export_project_knowledge,
             commands::knowledge::import_project_knowledge,
@@ -656,7 +700,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod navigation_guard_tests {
-    use super::navigation_allowed;
+    use super::{main_navigation_allowed, navigation_allowed};
 
     /// 守卫放过什么、拦住什么——这条规则写错的两个方向都有代价：
     /// 太松 = 没有守卫；太严 = dev 的 Vite 刷新或 AI 面板直接被拦成白屏。
@@ -683,5 +727,21 @@ mod navigation_guard_tests {
         // 欺骗性写法：环回不是 host，或协议不是 http(s)
         assert!(!navigation_allowed(&url("https://127.0.0.1.evil.com/")));
         assert!(!navigation_allowed(&url("file:///C:/Windows/System32/calc.exe")));
+    }
+
+    /// 审计 S-11：主窗口不放行环回任意端口（旧口径会把本机任意服务页面导航进主窗口）
+    #[test]
+    fn test_main_window_navigation_is_limited_to_dev_port_and_own_origin() {
+        let url = |s: &str| s.parse::<tauri::Url>().expect("URL 解析");
+        assert!(main_navigation_allowed(&url("http://tauri.localhost/")));
+        assert!(main_navigation_allowed(&url("tauri://localhost/index.html")));
+        assert!(main_navigation_allowed(&url("about:blank")));
+        assert!(main_navigation_allowed(&url("http://localhost:1420/")));
+        assert!(main_navigation_allowed(&url("http://127.0.0.1:1420/")));
+        assert!(main_navigation_allowed(&url("http://[::1]:1420/")));
+        assert!(!main_navigation_allowed(&url("http://127.0.0.1:49152/?token=x")));
+        assert!(!main_navigation_allowed(&url("http://localhost:8080/")));
+        assert!(!main_navigation_allowed(&url("http://[::1]:1421/")));
+        assert!(!main_navigation_allowed(&url("https://example.com/")));
     }
 }

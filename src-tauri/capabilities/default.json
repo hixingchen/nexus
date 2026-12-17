@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "默认权限配置：只保留前端实际调用的项（逐项核对过 src/ 的调用点）。少一项会让对应功能在运行时报错，多一项则无谓扩大 webview 被攻陷后的可达面。dialog 只给 allow-open（SEC-24）：前端只调 open（选文件），而 dialog:default 还会带进 allow-save 与 allow-message——后者允许被攻陷的 webview 弹出原生消息框，那正是 SEC-17 想消灭的「伪造系统级对话框、把信任锚降级为诱导点击」；导出用的保存对话框现在由 Rust 侧弹（SEC-19 的 pick_save_file），前端本就不需要 allow-save。",
+  "description": "默认权限配置：只保留前端实际调用的项（逐项核对过 src/ 的调用点）。少一项会让对应功能在运行时报错，多一项则无谓扩大 webview 被攻陷后的可达面。2026-12-16 审计：选可执行文件的对话框也改由 Rust 侧弹（pick_open_file 的 pickExecutable 用途），前端已无任何 plugin-dialog 调用 → 移除 dialog:allow-open。原生对话框的标题/过滤器全部由后端决定（SEC-17），被攻陷的 webview 无法再伪造任意标题的系统级选择框。",
   "windows": ["*"],
   "permissions": [
     "core:default",
@@ -15,7 +15,6 @@
     "core:webview:allow-set-webview-position",
     "core:webview:allow-set-webview-size",
     "core:webview:allow-webview-close",
-    "shell:default",
-    "dialog:allow-open"
+    "shell:default"
   ]
 }

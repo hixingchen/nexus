@@ -17,6 +17,7 @@ pub mod process;
 pub mod project;
 pub mod search;
 pub mod service;
+pub mod service_workflow;
 pub mod template_io;
 pub mod tools;
 pub mod watcher;

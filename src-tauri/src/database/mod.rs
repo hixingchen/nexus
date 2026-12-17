@@ -3,6 +3,19 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use crate::models::Service;
 
+pub mod watch;
+mod migrate;
+pub mod services;
+pub mod layout;
+pub mod roots;
+pub mod ai_rules;
+pub mod knowledge;
+pub mod projects;
+pub mod templates;
+pub mod boot;
+pub mod tools;
+pub mod service_store;
+
 /// 数据库放在数据目录下（默认 `~/.nexus/`，可用 `NEXUS_DATA_DIR` 覆盖，见 `crate::data_dir`），
 /// 避免 Tauri dev watcher 检测到项目目录中的文件变化导致无限重启
 fn db_path() -> Result<PathBuf, String> {
@@ -130,16 +143,28 @@ impl Database {
     pub fn with_conn_mut<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
         f(&mut self.lock_conn())
     }
+
+    /// 在**一个事务**里执行一组写操作：闭包返回 Err 时自动回滚（Transaction Drop），
+    /// 成功才提交。统一入口避免各命令各写一遍「take 锁 → transaction → commit」而漏掉提交。
+    ///
+    /// 与 `with_conn_mut` 同一约束：事务闭包里**不能再查库**（同线程重入会被 `lock_conn`
+    /// 判为死锁）——需要的前置查询必须在进入前做完。
+    pub fn with_transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.lock_conn();
+        let tx = guard.transaction().map_err(|e| format!("开启事务失败: {}", e))?;
+        let out = f(&tx)?;
+        tx.commit().map_err(|e| format!("提交事务失败: {}", e))?;
+        Ok(out)
+    }
 }
 
-/// 当前 schema 版本号（仅记录用途，**不是迁移开关**）。
+/// 建表 + 迁移（`pub(crate)`：命令层的 SQL 路径测试要自己搭一个内存库，见 commands/service.rs 的 tests）。
 ///
-/// 历史教训：版本号不匹配曾触发删表重建——用户升级即清空全部项目/服务配置。
-/// 表结构变更一律走下方 MIGRATION_COLUMNS 增量 ALTER（幂等加列），
-/// 任何旧版本数据库都能原地升级，禁止再引入 DROP 任何用户表。
-const SCHEMA_VERSION: i32 = 17;
-
-/// 建表 + 迁移（`pub(crate)`：命令层的 SQL 路径测试要自己搭一个内存库，见 commands/service.rs 的 tests）
+/// 结构迁移本身在 `database::migrate`（版本化、有序、事务内应用）；这里只管连接级 PRAGMA
+/// 与数据播种（AI 规则默认值）。
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     // `synchronous=NORMAL`（PERF-32）：WAL 下默认是 FULL——每次提交都 fsync。本项目是配置库，
     // 写路径全是用户交互触发（不是热路径），而 WAL + NORMAL 是 SQLite 官方推荐的组合：
@@ -148,169 +173,10 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
         .map_err(|e| format!("初始化数据库 PRAGMA 失败: {}", e))?;
 
-    // 读取旧版本号（仅日志用；老库由 CREATE IF NOT EXISTS + 增量加列原地升级）
-    let current: i32 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
-        [], |r| r.get(0)
-    ).unwrap_or(0);
-
-    let version: i32 = if current > 0 {
-        conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap_or(0)
-    } else {
-        0
-    };
-
-    if version > 0 && version != SCHEMA_VERSION {
-        log::warn!("schema 版本不兼容 (db={}, code={})，原地增量迁移，不删除任何数据", version, SCHEMA_VERSION);
-    }
-
-    conn.execute_batch("
-        CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS layout (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS projects (
-            id TEXT PRIMARY KEY, name TEXT NOT NULL,
-            path TEXT NOT NULL DEFAULT '',
-            pinned INTEGER NOT NULL DEFAULT 0,
-            sort_index INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS services (
-            id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-            name TEXT NOT NULL, command TEXT NOT NULL DEFAULT '',
-            cwd TEXT NOT NULL DEFAULT '',
-            watch_paths TEXT NOT NULL DEFAULT '[]',
-            watch_include TEXT NOT NULL DEFAULT '*',
-            watch_exclude TEXT NOT NULL DEFAULT 'node_modules\n.git\ndist\ntarget\n__pycache__\n.next\nbuild\ncoverage\n*.log',
-            env_vars TEXT NOT NULL DEFAULT '{}',
-            restart_mode INTEGER NOT NULL DEFAULT 0,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            show_file_tree INTEGER NOT NULL DEFAULT 1,
-            -- 服务卡片的「打开」按钮：默认关；open_port=0 表示自动取唯一监听端口
-            open_enabled INTEGER NOT NULL DEFAULT 0,
-            open_port INTEGER NOT NULL DEFAULT 0,
-            sort_index INTEGER NOT NULL DEFAULT 0,
-            tool_commands TEXT NOT NULL DEFAULT '[]',
-            -- 重启前构建：只在重启路径执行（启动/开机/崩溃恢复不构建）；空串 = 不构建
-            build_command TEXT NOT NULL DEFAULT '',
-            build_timeout_secs INTEGER NOT NULL DEFAULT 600,
-            -- 开机启动：独立于 enabled/sort_index，仅由 boot_enabled 决定
-            boot_enabled INTEGER NOT NULL DEFAULT 0,
-            boot_order INTEGER NOT NULL DEFAULT 0,
-            boot_check TEXT NOT NULL DEFAULT '',
-            boot_required INTEGER NOT NULL DEFAULT 0,
-            boot_credential_mode TEXT NOT NULL DEFAULT 's4u',
-            -- 本地服务的就绪检查（JSON，空串 = 进程存活即就绪）；与 boot_check 同形状
-            health_check TEXT NOT NULL DEFAULT '',
-            -- 就绪检查未通过时是否阻塞「全部启动」的后续服务（默认阻断）
-            health_required INTEGER NOT NULL DEFAULT 1,
-            -- 稳定运行后崩溃是否自动重启（默认开）；本地服务与开机启动器共用
-            crash_restart INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        -- 服务模板库：跨项目复用的服务配置（独立于项目，不随项目删除）
-        CREATE TABLE IF NOT EXISTS service_templates (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL, command TEXT NOT NULL DEFAULT '',
-            cwd TEXT NOT NULL DEFAULT '',
-            watch_paths TEXT NOT NULL DEFAULT '[]',
-            watch_include TEXT NOT NULL DEFAULT '*',
-            watch_exclude TEXT NOT NULL DEFAULT 'node_modules\n.git\ndist\ntarget\n__pycache__\n.next\nbuild\ncoverage\n*.log',
-            env_vars TEXT NOT NULL DEFAULT '{}',
-            restart_mode INTEGER NOT NULL DEFAULT 0,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            show_file_tree INTEGER NOT NULL DEFAULT 1,
-            -- 从模板添加服务时一并复制的「打开」配置
-            open_enabled INTEGER NOT NULL DEFAULT 0,
-            open_port INTEGER NOT NULL DEFAULT 0,
-            sort_index INTEGER NOT NULL DEFAULT 0,
-            tool_commands TEXT NOT NULL DEFAULT '[]',
-            -- 重启前构建：从模板添加服务时复制
-            build_command TEXT NOT NULL DEFAULT '',
-            build_timeout_secs INTEGER NOT NULL DEFAULT 600,
-            -- 模板携带的默认打开工具（从模板添加服务时复制为服务绑定；工具被删时由命令清空）
-            open_tool_id TEXT NOT NULL DEFAULT '',
-            -- 从模板添加服务时一并复制的崩溃自动重启开关（默认开）
-            crash_restart INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        -- 外部打开工具库（服务右键「用 XX 打开」）：executable 为可执行程序路径，
-        -- args 为参数模板（{path} 参数化注入，不经过 shell——避免引号/元字符地狱）。
-        -- command 为旧版整串命令（已废弃，仅兼容历史行：executable 为空时按旧格式执行）
-        CREATE TABLE IF NOT EXISTS open_tools (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            command TEXT NOT NULL DEFAULT '',
-            executable TEXT NOT NULL DEFAULT '',
-            args TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        -- 服务 ↔ 打开工具绑定：删除任一侧记录时级联清理
-        CREATE TABLE IF NOT EXISTS service_open_tools (
-            service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
-            tool_id TEXT NOT NULL REFERENCES open_tools(id) ON DELETE CASCADE
-        );
-        -- AI 规则（全局、单行）：数据库是唯一事实源；启动 dsh 前同步到其全局指令文件。
-        -- auto_optimize=1 时 AI 经验追加（append_ai_rule）不弹确认，但仍记历史可回滚。
-        CREATE TABLE IF NOT EXISTS ai_rules (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            content TEXT NOT NULL DEFAULT '',
-            auto_optimize INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-            last_synced_at TEXT NOT NULL DEFAULT '',
-            last_sync_error TEXT NOT NULL DEFAULT ''
-        );
-        -- 规则版本历史：AI 自动追加/用户手改/恢复默认都留快照，便于回滚
-        CREATE TABLE IF NOT EXISTS ai_rules_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content TEXT NOT NULL,
-            reason TEXT NOT NULL DEFAULT '',
-            source TEXT NOT NULL DEFAULT 'user',
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        -- 项目知识库：AI 跨会话积累的**项目事实**（依赖关系、启动方式、踩坑、约定）。
-        -- 随项目删除级联（项目没了，知识不再有意义）；同 (kind, title) 唯一——
-        -- AI 用 upsert 更新事实而不是重复追加（重复条目会让注入摘要互相矛盾）。
-        CREATE TABLE IF NOT EXISTS project_knowledge (
-            id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL DEFAULT 'note',
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-            UNIQUE(project_id, kind, title)
-        );
-        CREATE INDEX IF NOT EXISTS idx_project_knowledge_project ON project_knowledge(project_id);
-        -- 服务按项目过滤是主查询路径（列表/运行状态/启动全部），缺索引时全表扫描
-        CREATE INDEX IF NOT EXISTS idx_services_project_id ON services(project_id);
-        -- 反向查询（某工具被哪些服务绑定）：删除工具前查引用、绑定列表展示都走此列
-        CREATE INDEX IF NOT EXISTS idx_service_open_tools_tool_id ON service_open_tools(tool_id);
-    ").map_err(|e| format!("创建数据库表失败: {}", e))?;
-
-    // 项目名唯一索引兜底（add/update 已做代码层查重；此处防未来新写入路径漏查）。
-    // 历史数据若已有重名项目则建索引失败——降级为警告，绝不阻塞启动
-    if let Err(e) = conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_name ON projects(name)") {
-        log::warn!("[nexus] 创建项目名唯一索引失败（可能已有重名项目，建议手动清理）: {}", e);
-    }
+    crate::database::migrate::migrate(conn)?;
 
     // AI 规则：空库首次播种内置默认值。已有行绝不覆盖——用户的修改优先于升级默认值。
     seed_ai_rules(conn)?;
-
-    // 增量迁移：老库逐列补齐（幂等——列已存在直接跳过；新库 CREATE 已带全部列）。
-    // 新增表结构字段时两条缺一不可：① 上方 CREATE TABLE 加列 ② 此处追加一行
-    for (table, column, decl) in MIGRATION_COLUMNS {
-        ensure_column(conn, table, column, decl)?;
-    }
-
-    // 使用参数化查询写入 schema 版本
-    conn.execute(
-        "INSERT OR REPLACE INTO schema_version (rowid, version) VALUES (1, ?1)",
-        [SCHEMA_VERSION],
-    ).map_err(|e| format!("写入 schema 版本失败: {}", e))?;
 
     Ok(())
 }
@@ -340,55 +206,7 @@ fn seed_ai_rules(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// 历史上各版本逐步新增的列。老库缺列时 ALTER TABLE 补上（含默认值，旧行无副作用），
-/// 新库创建时已含、跳过。覆盖全部历史版本 → 任意旧库首次打开即原地升级为当前结构
-const MIGRATION_COLUMNS: &[(&str, &str, &str)] = &[
-    ("projects", "pinned", "INTEGER NOT NULL DEFAULT 0"),
-    ("projects", "sort_index", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "watch_paths", "TEXT NOT NULL DEFAULT '[]'"),
-    ("services", "watch_include", "TEXT NOT NULL DEFAULT '*'"),
-    ("services", "watch_exclude", "TEXT NOT NULL DEFAULT 'node_modules\n.git\ndist\ntarget\n__pycache__\n.next\nbuild\ncoverage\n*.log'"),
-    ("services", "env_vars", "TEXT NOT NULL DEFAULT '{}'"),
-    ("services", "restart_mode", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "enabled", "INTEGER NOT NULL DEFAULT 1"),
-    ("services", "show_file_tree", "INTEGER NOT NULL DEFAULT 1"),
-    ("services", "open_enabled", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "open_port", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "sort_index", "INTEGER NOT NULL DEFAULT 0"),
-    ("service_templates", "open_enabled", "INTEGER NOT NULL DEFAULT 0"),
-    ("service_templates", "open_port", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "tool_commands", "TEXT NOT NULL DEFAULT '[]'"),
-    ("services", "build_command", "TEXT NOT NULL DEFAULT ''"),
-    ("services", "build_timeout_secs", "INTEGER NOT NULL DEFAULT 600"),
-    ("services", "boot_enabled", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "boot_order", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "boot_check", "TEXT NOT NULL DEFAULT ''"),
-    ("services", "boot_required", "INTEGER NOT NULL DEFAULT 0"),
-    ("services", "boot_credential_mode", "TEXT NOT NULL DEFAULT 's4u'"),
-    ("services", "health_check", "TEXT NOT NULL DEFAULT ''"),
-    ("services", "health_required", "INTEGER NOT NULL DEFAULT 1"),
-    ("services", "crash_restart", "INTEGER NOT NULL DEFAULT 1"),
-    ("open_tools", "executable", "TEXT NOT NULL DEFAULT ''"),
-    ("open_tools", "args", "TEXT NOT NULL DEFAULT ''"),
-    ("service_templates", "open_tool_id", "TEXT NOT NULL DEFAULT ''"),
-    ("service_templates", "crash_restart", "INTEGER NOT NULL DEFAULT 1"),
-    ("service_templates", "build_command", "TEXT NOT NULL DEFAULT ''"),
-    ("service_templates", "build_timeout_secs", "INTEGER NOT NULL DEFAULT 600"),
-];
 
-/// 幂等加列：列已存在则跳过（pragma_table_info 表值函数）
-fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
-    let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name=?2",
-        rusqlite::params![table, column],
-        |r| r.get(0),
-    ).unwrap_or(false);
-    if exists { return Ok(()); }
-    conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl))
-        .map_err(|e| format!("迁移数据库（加列 {}.{}）失败: {}", table, column, e))?;
-    log::info!("[nexus] 数据库迁移: {}.{} 已添加", table, column);
-    Ok(())
-}
 
 /// services 表的共享列清单：SELECT（读侧）与两处 INSERT（写侧）**共用这一份**。
 ///
@@ -414,7 +232,7 @@ pub const SERVICE_UPDATABLE_COLUMNS: &str =
 
 /// `service_templates` 的列清单——**唯一来源**（ARCH-20）。
 ///
-/// 为什么必须有（照 `SERVICE_COLUMNS` 的形状）：这 14 列此前在 `commands/service.rs` 里
+/// 为什么必须有（照 `SERVICE_COLUMNS` 的形状）：这些列此前在 `commands/service.rs` 里
 /// 手写了**三处生产 INSERT**（服务「另存为模板」/ 模板库「新建」/ 导入），加一列要三处同改，
 /// 而**漏一处不是编译错误**——症状是"同一个字段在不同入口有时写进去、有时没有"。
 /// 读侧的 SELECT 也各写各的（`collect_export_templates` / `get_service_templates` 等）。
@@ -500,6 +318,51 @@ mod tests {
 
     fn db_wrapper() -> Database {
         Database::from_connection(in_memory())
+    }
+
+    /// `with_transaction`：成功提交；闭包返回 Err 时必须回滚（不留半截写入）。
+    #[test]
+    fn test_with_transaction_commits_and_rolls_back() {
+        let conn = in_memory();
+        init_schema(&conn).expect("建表");
+        let db = Database::from_connection(conn);
+        db.with_transaction(|tx| {
+            tx.execute("INSERT INTO layout (key, value) VALUES ('k1','v1')", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .expect("应提交");
+        let got: String = db
+            .with_conn(|c| {
+                c.query_row("SELECT value FROM layout WHERE key='k1'", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(got, "v1");
+
+        let err = db
+            .with_transaction(|tx| -> Result<(), String> {
+                tx.execute("INSERT INTO layout (key, value) VALUES ('k2','v2')", [])
+                    .map_err(|e| e.to_string())?;
+                Err("boom".into())
+            })
+            .unwrap_err();
+        assert_eq!(err, "boom");
+        let n: i64 = db
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM layout WHERE key='k2'", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(n, 0, "闭包 Err 必须回滚");
+        // 锁与 owner 必须已释放：后续查询照常（不 panic 也不死锁）
+        let cnt: i64 = db
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM layout", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(cnt, 1);
     }
 
     /// CQ-26：`conn_owner` 必须表达"**此刻**谁持锁"，而不是"最近一次取到锁的是谁"。
@@ -695,7 +558,63 @@ mod tests {
         }
         // 版本号更新到当前
         let v: i32 = conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(v, migrate::SCHEMA_VERSION);
+    }
+
+    /// 审计：`migrate::MIGRATION_COLUMNS` 必须让「任意旧库」升级后的列集合覆盖全新库的全部列。
+    ///
+    /// 旧测试只抽查了 11 个 services 列——以后新增一列只改 CREATE TABLE 却漏了
+    /// migrate::MIGRATION_COLUMNS 时测试仍绿，老用户升级后报 `no such column`。这里拿全新的
+    /// schema 做全集对照：fresh 的每一张表、每一列，升级后的旧库都必须有。
+    #[test]
+    fn test_upgraded_old_db_has_every_column_of_fresh_schema() {
+        let fresh = in_memory();
+        init_schema(&fresh).unwrap();
+
+        let old = in_memory();
+        old.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL);
+             CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                path TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             CREATE TABLE services (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                name TEXT NOT NULL, command TEXT NOT NULL DEFAULT '',
+                cwd TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             INSERT INTO schema_version (rowid, version) VALUES (1, 3);
+             INSERT INTO projects (id, name, path) VALUES ('p1', '老项目', 'C:/old');
+             INSERT INTO services (id, project_id, name) VALUES ('s1', 'p1', '老服务');",
+        )
+        .unwrap();
+        init_schema(&old).unwrap();
+
+        fn columns(conn: &rusqlite::Connection, table: &str) -> std::collections::BTreeSet<String> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table)).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        }
+        let mut stmt = fresh
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        for t in tables {
+            let want = columns(&fresh, &t);
+            let got = columns(&old, &t);
+            let missing: Vec<&String> = want.difference(&got).collect();
+            assert!(
+                missing.is_empty(),
+                "表 {t} 升级后缺列（migrate::MIGRATION_COLUMNS 漏了？）: {:?}",
+                missing
+            );
+        }
     }
 
     /// 服务行映射逐字段回归：列名取值把我们从一个"换序即静默错列"的结构里挪了出来，
@@ -739,7 +658,7 @@ mod tests {
     /// 共享列清单必须覆盖 `services` 的**全部**列，且 UPDATE 清单必须是它的子集。
     ///
     /// 为什么值得一条测试：`SERVICE_COLUMNS` 现在是读侧 SELECT 与写侧两处 INSERT 的唯一来源，
-    /// 而"给表加列"（CREATE TABLE + MIGRATION_COLUMNS 各改一行）与"更新这份清单"是两处独立编辑。
+    /// 而"给表加列"（CREATE TABLE + migrate::MIGRATION_COLUMNS 各改一行）与"更新这份清单"是两处独立编辑。
     /// 漏更新的后果**不报错**：INSERT 少写一列 → 该列取 DEFAULT，复制出来的服务配置悄悄走样，
     /// 编译、clippy、其余测试全绿。这条测试把两处编辑绑在一起，漏了立刻红。
     #[test]

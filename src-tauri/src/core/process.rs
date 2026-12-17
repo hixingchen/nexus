@@ -2291,7 +2291,11 @@ pub(crate) mod test_support {
     pub(crate) fn write_detach_bat(tag: &str, hold_secs: u32) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("nexus_test_{}_{}.bat", tag, std::process::id()));
         let mut body = String::from("@echo off\r\n");
-        body.push_str("start \"NexusTestOrphan\" \"%COMSPEC%\" /c \"ping -n 20 127.0.0.1 >nul\"\r\n");
+        // `/b` = 不新开控制台窗口：Windows 11 的默认终端会把 `start` 起的控制台进程接到
+        // Windows Terminal 上，测试期间在用户桌面弹出一个 "NexusTestOrphan" 窗口；若
+        // COMSPEC 缺失还会留下一个启动失败的空窗口。测试只关心"另起了一个游离后代进程"，
+        // 不需要可见窗口；用 `cmd.exe` 字面量也不依赖 COMSPEC 环境变量。
+        body.push_str("start \"NexusTestOrphan\" /b cmd.exe /c \"ping -n 20 127.0.0.1 >nul\"\r\n");
         if hold_secs > 0 {
             body.push_str(&format!("ping -n {} 127.0.0.1 >nul\r\n", hold_secs));
         }

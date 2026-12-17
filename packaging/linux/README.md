@@ -56,8 +56,9 @@ cd nexus-<版本>-linux-<架构>
 sudo ./install.sh --system
 ```
 
-- 不写 `--run-as` 时，systemd unit 不设置 `User=`，runner 与所有服务**以 root 运行**。
-  这是最简单的用法，但权限较大。
+- 不写 `--run-as` 时：经 `sudo` 运行 `install.sh` 会默认降权到 `$SUDO_USER`（调用 `sudo` 的登录用户）
+  并写 `User=`；只有直接以 root 登录执行（或手动 `sudo nexusctl boot install` 不带 `--run-as`）时，
+  systemd unit 才不设置 `User=`、runner 与所有服务**以 root 运行**。
 - 更安全（推荐）：用一个已存在的非 root 用户降权：
   ```bash
   sudo ./install.sh --system --run-as admin
@@ -179,8 +180,9 @@ sudo nexusctl restart app
 
 ### 第 5 步：开机自启
 
-装机时已经执行过 `boot install`，systemd unit 已启用；不写 `--run-as` 时以 root 运行，
-写了则按 unit 里的 `User=` 降权。**不需要每个服务再安装一次**：
+装机时已经执行过 `boot install`，systemd unit 已启用；`install.sh --system` 不写 `--run-as` 时
+默认以 `$SUDO_USER` 运行，写了则按指定的用户运行（手动 `nexusctl boot install` 不写 `--run-as` 才是 root）。
+**不需要每个服务再安装一次**：
 只要服务带 `--boot`，下次开机会自动拉起。可以随时确认：
 
 ```bash
@@ -455,6 +457,7 @@ sudo nexusctl --run-as <用户> boot install  # 推荐：降权到非 root 用�
 
 - unit 文件：`/etc/systemd/system/nexus-boot-runner.service`
 - 指定 `--run-as` 时写 `User=<用户>`；不指定则不写 `User=`，systemd 默认 root。
+  （注意 `install.sh --system` 在经 `sudo` 调用且未给 `--run-as` 时会自动取 `$SUDO_USER` 作为 `--run-as`。）
 - 开机时由 `multi-user.target` 启动，不需要 linger。
 - 查看：`systemctl status nexus-boot-runner.service`
 - 日志：`journalctl -u nexus-boot-runner.service -e`，或 `nexusctl logs --runner -f`

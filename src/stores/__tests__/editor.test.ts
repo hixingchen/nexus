@@ -187,20 +187,61 @@ test('没有待结算内容时结算与计数都是 no-op（登记槽为空）',
   assert.equal(unsavedDraftCount(), before);
 });
 
-test('取过一次就不再重复结算（避免同一份内容被反复记为改动）', () => {
+test('端口保留后，take 返回 null 就不会重复结算（同一份内容只落库一次）', () => {
   resetStore();
   const tab = openTab('/p/f.ts', 'f');
   let calls = 0;
-  setPendingEditSource(tab.id, () => { calls += 1; return 'f-edited'; });
+  let pending: string | null = 'f-edited';
+  setPendingEditSource(tab.id, () => {
+    calls += 1;
+    const t = pending;
+    pending = null;
+    return t;
+  });
 
   flushPendingEdits();
   flushPendingEdits();
-  assert.equal(calls, 1, '同一份待结算内容只应被取一次');
+  // 端口保留（P0 修复）：第二次 flush 仍会问一次 take，但拿不到内容 → no-op，不会重复记改动
+  assert.equal(calls, 2, '端口不再被第一次 flush 吃掉');
+  assert.equal(useEditorStore.getState().fileContent, 'f-edited');
 
   // 再改回基线内容：未保存标记按基线比较自动清掉
   useEditorStore.getState().updateDraft('f');
   assert.deepEqual(useEditorStore.getState().dirtyIds, []);
   clearPendingEditSource();
+});
+
+/**
+ * P0（2026-12-15 全量审计）：大文档合帧编辑的端口在第一次 flush 之后不得作废。
+ *
+ * `setPendingEditSource` 全仓只在 CodeViewer 挂载 effect 里调用一次；旧实现 `take()` 取到
+ * 内容后没有把端口放回，之后的 200ms 合帧定时器对空槽 no-op —— 第二次起的编辑永远进不了
+ * store（Ctrl+S 用旧内容覆盖磁盘）。这里钉住「两次编辑 → 两次 flush → 两次都落库」。
+ */
+test('连续两次编辑、两次 flush 都要落库（端口在第一次成功后仍有效）', () => {
+  resetStore();
+  const tab = openTab('/p/big2.ts', 'BASE');
+  let pending: string | null = null;
+  setPendingEditSource(tab.id, () => {
+    const t = pending;
+    pending = null;
+    return t;
+  });
+
+  pending = 'EDIT-1';
+  flushPendingEdits();
+  assert.equal(useEditorStore.getState().fileContent, 'EDIT-1', '第一次编辑落库');
+
+  pending = 'EDIT-2';
+  flushPendingEdits();
+  assert.equal(useEditorStore.getState().fileContent, 'EDIT-2', '第二次编辑也必须落库（端口被吃掉时这里仍是 EDIT-1）');
+  assert.equal(unsavedDraftCount(), 1);
+
+  // 注销（编辑器销毁）之后不得再落库
+  clearPendingEditSource();
+  pending = 'EDIT-3';
+  flushPendingEdits();
+  assert.equal(useEditorStore.getState().fileContent, 'EDIT-2', '注销后的残留内容不得再进 store');
 });
 
 test('取到的内容是空串也照常落库（清空文件的编辑不能被当成"没有待结算内容"）', () => {

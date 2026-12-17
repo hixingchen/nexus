@@ -124,21 +124,34 @@ export function ContextMenu({ x, y, onClose, className, children }: ContextMenuP
    * 「导出这个模板」在界面上**没有别的入口**。鼠标右键触发时程序化 focus 通常不匹配
    * `:focus-visible`，所以鼠标用户看不到多余焦点环，键盘用户则拿到可见焦点。
    */
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
+    restoreFocusRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     menuItems(menuRef.current)[0]?.focus();
   }, []);
+
+  /** 键盘关闭（Esc / Tab）时把焦点还给触发者：菜单卸载后焦点会掉到 body，
+   *  键盘用户只能从页面顶部重新 Tab（对文件树/标签栏的右键菜单尤其明显）。 */
+  const closeAndRestore = () => {
+    const el = restoreFocusRef.current;
+    onClose();
+    if (el && el.isConnected) el.focus();
+  };
 
   /** 方向键 / Home / End 在条目间移动，Escape 关闭，Tab 关闭（标准菜单语义） */
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.stopPropagation(); // 别让 Esc 继续冒泡去关别的东西（模态框/面板）
-      onClose();
+      closeAndRestore();
       return;
     }
     if (e.key === 'Tab') {
       // 菜单内的 Tab 不用于在条目间走位（那是方向键的事）：直接关掉，
-      // 焦点交还给页面顺序里的下一个元素
-      onClose();
+      // 焦点交还给触发菜单的元素（菜单卸载后焦点会落到 body）
+      e.preventDefault();
+      closeAndRestore();
       return;
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;

@@ -181,13 +181,25 @@ pub fn tcp_ready(host: &str, port: u16) -> bool {
 /// 不排除历史内容的话，服务刚启动就会被判定"已就绪"（实测踩到）。
 /// `start_offset` 超过当前文件长度 = 文件被截断/轮转，按从头扫描处理。
 pub fn log_contains_since(path: &str, pattern: &str, start_offset: u64) -> bool {
-    let Ok(bytes) = std::fs::read(Path::new(path)) else { return false };
-    let start = if start_offset > bytes.len() as u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    // 审计：文档写"只看尾部 1MB"，旧实现却 std::fs::read 整文件再切片——100MB 日志在
+    // 60s 等待里会被整读 ~240 次。现在先拿长度，只 seek + 读尾部窗口。
+    let Ok(mut file) = std::fs::File::open(Path::new(path)) else { return false };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
+    let start = if start_offset > len {
         0
     } else {
-        (start_offset as usize).max(bytes.len().saturating_sub(1024 * 1024))
+        start_offset.max(len.saturating_sub(1024 * 1024))
     };
-    let text = crate::textenc::decode_to_string(&bytes[start..]);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    // take：窗口最多 1MB（起点被 start_offset 抬高时更小）
+    if file.take(1024 * 1024 + 64).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = crate::textenc::decode_to_string(&bytes);
     text.contains(pattern)
 }
 
@@ -263,6 +275,20 @@ mod tests {
         writeln!(f, "ready for connections now").expect("追加");
         f.flush().expect("flush");
         assert!(log_contains_since(&p, "ready for connections now", offset));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 审计回归：只扫尾部 1MB（旧实现整读整个文件）。1MB 之外的旧关键字不得命中。
+    #[test]
+    fn test_log_contains_since_only_reads_tail_window() {
+        let path = std::env::temp_dir().join(format!("nexus-health-tail-{}.log", std::process::id()));
+        let mut content = String::from("OLD_READY\n");
+        content.push_str(&"x".repeat(1024 * 1024 + 100));
+        content.push_str("\nNEW_READY\n");
+        std::fs::write(&path, content.as_bytes()).expect("写日志");
+        let p = path.to_string_lossy().to_string();
+        assert!(!log_contains_since(&p, "OLD_READY", 0), "1MB 之外的旧关键字不应命中");
+        assert!(log_contains_since(&p, "NEW_READY", 0), "尾部窗口内应命中");
         let _ = std::fs::remove_file(&path);
     }
 

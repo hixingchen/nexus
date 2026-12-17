@@ -31,15 +31,17 @@ import { parseEditorFontSize } from '../../utils/editorFont';
 import { isLogViewerOpen, useLogStore } from '../../stores/logStore';
 import { useRunningStore } from '../../stores/runningStore';
 import type { LogStream, ServiceLogBatchEvent } from '../../services/logService';
-import { reportError } from '../../utils/error';
+import { errorCode, reportError, toMessage } from '../../utils/error';
 
 /**
  * 后端是否明确说"项目不存在"——与"读不到"的其它原因（数据库忙、WAL 锁超时、IPC 失败）
  * 区分开。只用在恢复上次选中项目那一处（CQ-34）：只有**确认项目真的没了**才把"取消选中"
  * 落库，瞬时故障落库是不可逆的数据变更。
  */
-function isMissingProject(msg: string): boolean {
-  return msg.includes('项目不存在');
+function isMissingProject(e: unknown): boolean {
+  // 结构化错误：只有 project_not_found 才代表"项目确实没了"；
+  // 旧式字符串错误保留文案兜底（迁移期两端都认）。
+  return errorCode(e) === 'project_not_found' || toMessage(e).includes('项目不存在');
 }
 
 /**
@@ -268,10 +270,10 @@ export function MainLayout() {
           // 就把"用户上次选中的项目"永久取消选中，没有任何提示、连控制台都没有。
           // 现在：先留痕（不沉默失败），且**只有确认项目真的不存在时才落库**；
           // 其余错误保持 DB 里的值不动，用户重开一次应用就能恢复。
-          const msg = String(e);
+          const missing = isMissingProject(e);
           reportError('恢复上次选中的项目失败', e, {
             variant: 'warning',
-            silent: isMissingProject(msg),
+            silent: missing,
             title: '未能恢复上次选中的项目',
             description: '读取项目详情失败，本次未自动选中（配置里记的项目没有被改动）',
           });
@@ -283,7 +285,7 @@ export function MainLayout() {
           setSelectedProjectPath(null);
           // 后端在项目不存在时给的是"项目不存在"（commands/project.rs）；其余错误
           // 一律当作临时故障，不把结论写进数据库
-          if (isMissingProject(msg)) {
+          if (missing) {
             saveLayout({ [LAYOUT_KEYS.selectedProjectId]: '' });
           }
         }
@@ -585,7 +587,7 @@ export function MainLayout() {
           {mainContent}
         </div>
         {/* AI 助手面板：布局一列，不遮挡内容区；projectName 同步为 dsh 工作区标题 */}
-        <AiPanel cwd={selectedProjectPath} projectName={selectedProjectName} />
+      <AiPanel cwd={selectedProjectPath} projectName={selectedProjectName} projectId={selectedProjectId} />
       </div>
       <RestartConfirm />
       {/* 粘贴同名冲突弹框：**全局只挂一份**——放 FileTree 里会随"项目树 + 每个服务树"各挂一个，

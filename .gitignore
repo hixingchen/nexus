@@ -12,6 +12,9 @@ dist-ssr/
 # Rust
 src-tauri/target/
 src-tauri/.cargo/
+# boot-runner 构建产物（scripts/build-boot-runner.mjs 产出；非 Windows 目标无 .exe 后缀，
+# 只靠 *.exe 规则盖不住 → 显式忽略整个目录）
+/src-tauri/binaries/
 *.pdb
 *.dmg
 *.msi

@@ -10,6 +10,7 @@ import { sameRunningStatus } from '../utils/runningStatus';
 
 const POLL_INTERVAL_MS = 3000;
 let intervalId: ReturnType<typeof setInterval> | null = null;
+let visibilityHandler: (() => void) | null = null;
 
 /**
  * 是否已有一个 refresh 在飞。**只用于轮询的在途保护**（PERF-20）。
@@ -118,14 +119,27 @@ export const useRunningStore = create<RunningStore>((set, get) => ({
     intervalId = setInterval(() => {
       // 上一拍还没回来就跳过（PERF-20）：后端那三个阶段是重活，堆起来只会互相拖慢
       if (refreshInFlight) return;
+      // 审计：窗口隐藏（到托盘/最小化）时没有看的必要；WebView2 也会把定时器节流到 ≥1 分钟。
+      // 显式跳过，回前台由 visibilitychange 立刻补一拍（不依赖引擎的节流策略）。
+      if (typeof document !== 'undefined' && document.hidden) return;
       void get().refresh();
     }, POLL_INTERVAL_MS);
+    if (typeof document !== 'undefined' && visibilityHandler === null) {
+      visibilityHandler = () => {
+        if (!document.hidden) void get().refresh();
+      };
+      document.addEventListener('visibilitychange', visibilityHandler);
+    }
   },
 
   stopPolling: () => {
     if (intervalId !== null) {
       clearInterval(intervalId);
       intervalId = null;
+    }
+    if (visibilityHandler !== null && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      visibilityHandler = null;
     }
   },
 }));

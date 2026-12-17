@@ -4,24 +4,12 @@ import { searchFiles, type SearchResultItem } from '../../services/editor';
 import { locateFile, useEditorStore } from '../../stores/editor';
 import { useSearchModalStore } from '../../stores/searchModal';
 import { isSubmitEnter } from '../../utils/keyboard';
+import { splitSnippet } from '../../utils/searchSnippet';
 
 /** 命中片段中的高亮区间 */
 function renderSnippet(snippet: string, query: string) {
   if (!query) return snippet;
-  const lower = snippet.toLowerCase();
-  const qLower = query.toLowerCase();
-  const parts: { text: string; hit: boolean }[] = [];
-  let rest = snippet;
-  let idx = 0;
-  while (true) {
-    const pos = lower.indexOf(qLower, idx);
-    if (pos === -1) { parts.push({ text: rest, hit: false }); break; }
-    parts.push({ text: rest.slice(0, pos), hit: false });
-    parts.push({ text: rest.slice(pos, pos + qLower.length), hit: true });
-    rest = rest.slice(pos + qLower.length);
-    idx = pos + qLower.length;
-    if (parts.length > 40) { parts.push({ text: rest, hit: false }); break; } // 防御：极端重复命中
-  }
+  const parts = splitSnippet(snippet, query);
   return parts.map((p, i) => p.hit
     ? <span key={i} className="bg-nexus-accent/25 text-nexus-accent rounded-sm px-0.5">{p.text}</span>
     : <span key={i}>{p.text}</span>);

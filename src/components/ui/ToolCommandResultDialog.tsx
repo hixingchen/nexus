@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ToolCommandResult } from '../../services/service';
 import { newModalId, useUiStore } from '../../stores/uiStore';
-import { EMPTY_LOGS, useToolLogStore } from '../../stores/toolLogStore';
+import { EMPTY_LOGS, tailTextLines, useToolLogStore } from '../../stores/toolLogStore';
+
+/** 默认只渲染最后 N 行（审计：整段非虚拟化 <pre> 在 2MB 输出下仍会卡；更早内容可展开） */
+const TAIL_RENDER_LINES = 800;
 
 // 常见退出码 → 中文含义（Unix 约定），未识别返回 null
 function describeExitCode(code: number | null): string | null {
@@ -46,6 +49,8 @@ export function ToolCommandResultDialog({ open, commandName, runId, result, load
    */
   const [confirmClose, setConfirmClose] = useState(false);
   const [stopAndClosing, setStopAndClosing] = useState(false);
+  /** 是否展开全部输出（默认只渲染尾部 TAIL_RENDER_LINES 行） */
+  const [showAll, setShowAll] = useState(false);
   /** 遮罩按下/抬起都在遮罩上才算「点遮罩关闭」（防止框内拖选文本松手时误关） */
   const overlayRef = useRef<HTMLDivElement>(null);
   const mouseDownTarget = useRef<EventTarget | null>(null);
@@ -61,14 +66,21 @@ export function ToolCommandResultDialog({ open, commandName, runId, result, load
       setStopAndClosing(false);
     }
   }, [loading]);
+
+  // 换一次运行 / 重新打开：回到"只看尾部"
+  useEffect(() => {
+    setShowAll(false);
+  }, [runId, open]);
   // 注意：**不能**在关闭弹窗时 drop 日志——命令可能还在后台跑，输出要继续缓冲，
   // 否则「后台运行」后从指示器/通知再打开就是一片空白。日志由 toolCommandStore.remove 清理。
 
-  // 全文只在"流式行变化 / 结果到达"时拼一次：原实现每次重渲染都 join 最多 2000 行
-  const output = useMemo(() => {
-    if (!loading && result) return result.output ?? '';
-    return streamedLogs.join('\n');
-  }, [loading, result, streamedLogs]);
+  // 全文只在"流式行变化 / 结果到达"时拼一次：原实现每次重渲染都 join 最多 2000 行。
+  // 超长时默认只拼最后 TAIL_RENDER_LINES 行（更早的内容点「显示全部」再看）。
+  const stream = useMemo(() => {
+    const all = !loading && result ? (result.output ?? '').split('\n') : streamedLogs;
+    return showAll ? { text: all.join('\n'), hidden: 0 } : tailTextLines(all, TAIL_RENDER_LINES);
+  }, [loading, result, streamedLogs, showAll]);
+  const output = stream.text;
 
   // 自动滚动到底部（内容变化时）
   useEffect(() => {
@@ -170,6 +182,19 @@ export function ToolCommandResultDialog({ open, commandName, runId, result, load
               执行失败：{error}
             </div>
           ) : null}
+          {stream.hidden > 0 && (
+            <div className="mb-2 text-[11px] text-nexus-muted flex items-center gap-2 flex-shrink-0">
+              <span>
+                仅显示最后 {TAIL_RENDER_LINES} 行（共 {TAIL_RENDER_LINES + stream.hidden} 行，更早输出已折叠）
+              </span>
+              <button
+                className="px-2 py-0.5 rounded border border-nexus-border text-nexus-text hover:bg-nexus-hover/50"
+                onClick={() => setShowAll(true)}
+              >
+                显示全部
+              </button>
+            </div>
+          )}
           {loading ? (
             output ? (
               <pre

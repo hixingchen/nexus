@@ -400,6 +400,10 @@ const searchHitField = StateField.define({
 
 // ── 自定义文件内搜索面板（中文 UI，项目风格） ──
 
+/** 搜索输入防抖：大文档每键同步全文扫描 + 全量计数可阻塞主线程几十~几百 ms（审计：10MB≈695ms）。
+ *  对照 MarkdownPreview（150ms 防抖 + 1000 命中上限）与 LogViewer（200ms）的既有约定。 */
+const SEARCH_DEBOUNCE_MS = 150;
+
 function SearchPanelView({ view }: { view: EditorView }) {
   const [value, setValue] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -409,6 +413,11 @@ function SearchPanelView({ view }: { view: EditorView }) {
   const [current, setCurrent] = useState(0);
   const [invalid, setInvalid] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current);
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -476,7 +485,11 @@ function SearchPanelView({ view }: { view: EditorView }) {
 
   const handleInput = (v: string) => {
     setValue(v);
-    applySearch(v, caseSensitive, regexp, wholeWord);
+    if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current);
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      applySearch(v, caseSensitive, regexp, wholeWord);
+    }, SEARCH_DEBOUNCE_MS);
   };
   const toggleCase = () => { const v = !caseSensitive; setCaseSensitive(v); applySearch(value, v, regexp, wholeWord); };
   const toggleRegexp = () => { const v = !regexp; setRegexp(v); applySearch(value, caseSensitive, v, wholeWord); };

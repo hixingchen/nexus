@@ -144,6 +144,32 @@ export function EditorTabs() {
 
   const lastTabId = tabs[tabs.length - 1].id;
 
+  /**
+   * 标签键盘切换（审计）：此前标签是 div + onClick，键盘能 Tab 到关闭按钮却无法激活标签。
+   * roving tabindex + 左右箭头/Home/End 切换（激活跟随焦点），Enter/Space 激活当前。
+   */
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, tabId: string) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      switchToTab(tabId);
+      return;
+    }
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const list = tabsScrollRef.current?.querySelectorAll<HTMLElement>('[role="tab"]');
+    if (!list || list.length === 0) return;
+    const arr = Array.from(list);
+    const cur = arr.findIndex(el => el.dataset.tabId === tabId);
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? arr.length - 1
+      : e.key === 'ArrowRight' ? (cur + 1) % arr.length
+      : (cur - 1 + arr.length) % arr.length;
+    const el = arr[next];
+    el?.focus();
+    const id = el?.dataset.tabId;
+    if (id) switchToTab(id);
+  };
+
   return (
     <>
       <div className="flex bg-nexus-surface border-b border-nexus-border">
@@ -152,6 +178,8 @@ export function EditorTabs() {
           ref={tabsScrollRef}
           className="flex flex-1 overflow-x-auto"
           onScroll={onTabsScroll}
+          role="tablist"
+          aria-label="打开的文件标签"
         >
           {tabs.map(tab => {
           const isActive = activeTabId === tab.id;
@@ -163,6 +191,10 @@ export function EditorTabs() {
             <div
               key={tab.id}
               data-tab-id={tab.id}
+              role="tab"
+              aria-selected={isActive}
+              tabIndex={isActive ? 0 : -1}
+              onKeyDown={(e) => onTabKeyDown(e, tab.id)}
               className={`group relative flex items-center gap-1.5 pl-3 pr-2 h-[34px] cursor-pointer border-r border-nexus-border flex-shrink-0 transition-colors ${
                 isActive
                   ? 'bg-nexus-bg text-nexus-text'

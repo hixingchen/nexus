@@ -204,6 +204,10 @@ fn spawn_log_tailer(
             // 读缓冲在轮询循环外分配一次（PERF-23）：原先每轮新建 64KB 零缓冲，
             // 每 250ms 一次 = 每个跟随中的服务每秒白白清零 256KB
             let mut read_buf = vec![0u8; 64 * 1024];
+            // 审计（性能）：旧实现每 250ms 无条件 open 新句柄 + 两次 GetFileInformationByHandle
+            // + metadata（空闲时约 16 次 syscall/s/文件）。改为先看手上句柄的大小：没长就跳过
+            // 完整核对；每 8 轮（约 2s）仍强制核对一次，覆盖「同长度 rename 换文件」。
+            let mut poll_ticks: u32 = 0;
             loop {
                 if stopped() {
                     break;
@@ -211,6 +215,13 @@ fn spawn_log_tailer(
                 std::thread::sleep(Duration::from_millis(LOG_FOLLOW_POLL_MS));
                 if stopped() {
                     break;
+                }
+                poll_ticks = poll_ticks.wrapping_add(1);
+                let may_have_changed = poll_ticks.is_multiple_of(8)
+                    || file.metadata().map(|m| m.len() != offset).unwrap_or(true);
+                if !may_have_changed {
+                    // 文件没长、也没到强制核对轮次：不需要 open/身份查询
+                    continue;
                 }
                 // 1) 轮转 / 清空 / 落后
                 //
@@ -342,6 +353,10 @@ impl ProcessManager {
         let log_key: LogKey = Arc::from(key);
         let flush_sink = Arc::clone(&sink);
         let flush_key = key.to_string();
+        // tailer 创建失败时要把 flush 线程收掉（否则它永远等不到 done，泄漏一个空转线程）
+        let alive_for_fail = Arc::clone(&alive);
+        let signal_for_fail = Arc::clone(&signal);
+        let stop_for_fail = Arc::clone(&follow_stop);
         spawn_log_flush_thread(
             format!("nexus-followflush-{}", key),
             Arc::clone(&pending),
@@ -352,7 +367,7 @@ impl ProcessManager {
             },
         )
         .map_err(|e| format!("创建日志发射线程失败: {}", e))?;
-        spawn_log_tailer(
+        if let Err(e) = spawn_log_tailer(
             file,
             offset,
             PathBuf::from(path),
@@ -364,8 +379,13 @@ impl ProcessManager {
             Arc::clone(&follow_stop),
             service_stop,
             done_tx,
-        )
-        .map_err(|e| format!("创建日志跟随线程失败: {}", e))?;
+        ) {
+            // 线程创建失败（资源紧张）时：通知 flush 线程 done 并退出，不留孤儿线程
+            stop_for_fail.store(true, std::sync::atomic::Ordering::Relaxed);
+            alive_for_fail.store(0, std::sync::atomic::Ordering::Relaxed);
+            signal_for_fail.notify();
+            return Err(format!("创建日志跟随线程失败: {}", e));
+        }
 
         let mut procs = self.processes.lock().unwrap_or_else(|e| {
             log::error!("ProcessManager processes 锁已中毒，继续使用: {}", e);
