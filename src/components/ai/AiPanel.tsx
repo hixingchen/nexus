@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Webview, getAllWebviews } from '@tauri-apps/api/webview';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
@@ -91,6 +91,17 @@ let lastFocusCmdAt = 0;
  */
 let wvHidden = false;
 
+/**
+ * 当前处于「展示态」的 WebView label（多项目 WebView 池：同一时刻只有一个实例在槽位里）。
+ *
+ * 池里停到屏外的旧项目 WebView 仍保留窗口事件监听（resize / moved / focus）与重贴定时器；
+ * 它们必须据此短路——否则一次窗口缩放/聚焦就会把屏外的旧页面贴回槽位或抢走键盘焦点。
+ */
+let activePanelLabel: string | null = null;
+
+/** 多项目 WebView 池上限：最多同时保留几个已加载的旧项目页面（其余淘汰关闭） */
+const MAX_POOLED_WEBVIEWS = 3;
+
 interface Bounds { x: number; y: number; width: number; height: number }
 
 /**
@@ -135,12 +146,19 @@ async function closeQuietly(wv: Webview): Promise<void> {
  * - dispose 后全部短路：销毁后任何迟到的 relayout/retry 都不会再把已关 WebView
  *   贴回可见区（防「关闭后页面复活」）
  */
-interface BoundsSync { readonly disposed: boolean; apply(b: Bounds): void; dispose(): void }
+interface BoundsSync {
+  readonly disposed: boolean;
+  apply(b: Bounds): void;
+  dispose(): void;
+  /** 暂停/恢复：池里停到屏外的 WebView 必须暂停，恢复展示时再 apply 槽位矩形 */
+  setPaused(paused: boolean): void;
+}
 
 function createBoundsSync(wv: Webview): BoundsSync {
   let inflight = false;
   let pending: Bounds | null = null;
   let disposed = false;
+  let paused = false;
   const pump = async () => {
     if (inflight || pending === null) return;
     inflight = true;
@@ -158,13 +176,17 @@ function createBoundsSync(wv: Webview): BoundsSync {
   return {
     get disposed() { return disposed; },
     apply(b) {
-      if (disposed) return;
+      if (disposed || paused) return;
       pending = b;
       void pump();
     },
     dispose() {
       disposed = true;
       pending = null;
+    },
+    setPaused(p) {
+      paused = p;
+      if (p) pending = null; // 暂停：丢弃还没发出的排队矩形（恢复时调用方重新 apply）
     },
   };
 }
@@ -255,44 +277,136 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
    */
   const [createNonce, setCreateNonce] = useState(0);
 
-  const destroyWv = () => {
-    const sync = syncRef.current;
-    syncRef.current = null;
+  /**
+   * 多项目 WebView 池（key = url#refreshNonce）：切项目时把旧 WebView 移屏存进池里，
+   * 切回直接移回槽位（**不重建、不重载 → 不白屏**）。池满淘汰最旧；会话停止/崩溃、
+   * 刷新键变化、运行态清空时由 prunePool 销毁对应实例。
+   */
+  const webviewPoolRef = useRef<Map<string, { wv: Webview; sync: BoundsSync; unlistens: UnlistenFn[] }>>(new Map());
+  const webviewPoolOrderRef = useRef<string[]>([]);
+
+  /** 彻底销毁一个 WebView 实例：移屏 → dispose 同步器 → 拆窗口监听 → close。 */
+  const disposeWvInstance = useCallback((wv: Webview, sync: BoundsSync | null, unlistens: UnlistenFn[]) => {
     if (sync) sync.dispose(); // 先短路：迟到的 relayout/retry 一律不再写入
+    if (activePanelLabel === wv.label) activePanelLabel = null;
+    // 先移出可视区再 close：close 是异步的（且可能失败/卡顿），
+    // 移屏保证「关闭」在视觉上立即成立，残留只可能是屏外无感句柄
+    parkOffscreen(wv);
+    for (const un of unlistens) un();
+    void closeQuietly(wv);
+  }, []);
+
+  const destroyWv = useCallback(() => {
     wvHidden = false;
     const wv = wvRef.current;
+    const sync = syncRef.current;
+    const unlistens = unlistenWinRef.current;
+    syncRef.current = null;
     wvRef.current = null;
     createdForRef.current = '';
+    unlistenWinRef.current = [];
     // 注意：不清 desiredKeyRef —— 它代表"当下想要的内容键"，由生命周期 effect 每次运行时写入。
     // 清掉会让在途创建完成时无法判断"要不要补一次创建"（CQ-7）；卸载时在清理函数里显式置空。
-    if (wv) {
-      // 先移出可视区再 close：close 是异步的（且可能失败/卡顿），
-      // 移屏保证「关闭」在视觉上立即成立，残留只可能是屏外无感句柄
-      parkOffscreen(wv);
-      void closeQuietly(wv);
-    }
-    for (const un of unlistenWinRef.current) un();
-    unlistenWinRef.current = [];
+    if (wv) disposeWvInstance(wv, sync, unlistens);
     setWvReady(false);
     setWvError(null);
-  };
+  }, [disposeWvInstance]);
+
+  /**
+   * 把当前展示的 WebView 移屏存进池（保留实例与页面状态，切回时直接复用 → 不白屏）。
+   * 同步器置 paused，窗口事件/重贴定时器对它不再生效；池超过上限时关闭最旧实例。
+   */
+  const parkActiveToPool = useCallback(() => {
+    const wv = wvRef.current;
+    const sync = syncRef.current;
+    if (!wv || !sync) { destroyWv(); return; }
+    const key = createdForRef.current;
+    sync.setPaused(true);
+    parkOffscreen(wv);
+    if (activePanelLabel === wv.label) activePanelLabel = null;
+    const prev = webviewPoolRef.current.get(key);
+    if (prev) disposeWvInstance(prev.wv, prev.sync, prev.unlistens);
+    webviewPoolRef.current.set(key, { wv, sync, unlistens: unlistenWinRef.current });
+    const order = webviewPoolOrderRef.current.filter((k) => k !== key);
+    order.push(key);
+    while (order.length > MAX_POOLED_WEBVIEWS) {
+      const evict = order.shift()!;
+      const slot = webviewPoolRef.current.get(evict);
+      if (slot) {
+        webviewPoolRef.current.delete(evict);
+        disposeWvInstance(slot.wv, slot.sync, slot.unlistens);
+      }
+    }
+    webviewPoolOrderRef.current = order;
+    wvRef.current = null;
+    syncRef.current = null;
+    createdForRef.current = '';
+    unlistenWinRef.current = [];
+    setWvReady(false);
+  }, [destroyWv, disposeWvInstance]);
+
+  /** 从池里取回 key 对应的 WebView 并贴回槽位（命中 → true；调用方已确认 panelOpen && showFrame） */
+  const activateFromPool = useCallback((key: string): boolean => {
+    const slot = webviewPoolRef.current.get(key);
+    if (!slot) return false;
+    webviewPoolRef.current.delete(key);
+    webviewPoolOrderRef.current = webviewPoolOrderRef.current.filter((k) => k !== key);
+    wvRef.current = slot.wv;
+    syncRef.current = slot.sync;
+    createdForRef.current = key;
+    unlistenWinRef.current = slot.unlistens;
+    activePanelLabel = slot.wv.label;
+    slot.sync.setPaused(false);
+    wvHidden = false;
+    setWvError(null);
+    setWvReady(true);
+    // 池内页面早已加载完成：直接 apply（不走 showWv 的 2 帧 rAF，早一帧是一帧）
+    if (modalPause) {
+      parkOffscreen(slot.wv);
+    } else {
+      const el = slotRef.current;
+      const b = el ? boundsFromSlot(el) : null;
+      if (b) slot.sync.apply(b);
+    }
+    return true;
+  }, []);
+
+  /** 销毁不在 validKeys 里的池实例（会话已停/崩溃、刷新键已变、运行态已清空） */
+  const prunePool = useCallback((validKeys: Set<string>) => {
+    for (const [k, slot] of [...webviewPoolRef.current]) {
+      if (validKeys.has(k)) continue;
+      webviewPoolRef.current.delete(k);
+      webviewPoolOrderRef.current = webviewPoolOrderRef.current.filter((x) => x !== k);
+      disposeWvInstance(slot.wv, slot.sync, slot.unlistens);
+    }
+  }, [disposeWvInstance]);
+
+  /** 卸载：销毁当前活动实例 + 池里全部实例（否则屏外 WebView 会残留在窗口上） */
+  const destroyAllWvs = useCallback(() => {
+    destroyWv();
+    for (const slot of webviewPoolRef.current.values()) {
+      disposeWvInstance(slot.wv, slot.sync, slot.unlistens);
+    }
+    webviewPoolRef.current.clear();
+    webviewPoolOrderRef.current = [];
+  }, [destroyWv, disposeWvInstance]);
 
   /** 显隐模式的「隐藏」：只移屏保留实例（不 close 不销毁）——重开零重建零闪烁 */
-  const hideWv = () => {
+  const hideWv = useCallback(() => {
     wvHidden = true;
     const wv = wvRef.current;
     if (wv) parkOffscreen(wv);
-  };
+  }, []);
 
   /** 显隐模式的「显示」：移回槽位（两帧后重贴，等面板宽度过渡布局稳定） */
-  const showWv = () => {
+  const showWv = useCallback(() => {
     wvHidden = false;
     const sync = syncRef.current;
     const slot = slotRef.current;
     if (sync && slot && !sync.disposed) {
       requestAnimationFrame(() => requestAnimationFrame(() => void guardedRelayout(sync, slot)));
     }
-  };
+  }, []);
 
   // 挂载引导：恢复宽度 + 载入 per-project 记忆缓存（切换项目零闪烁的前提）；
   // 同时记录父页面交互时间（焦点保护判定用，见 lastParentFocusAt）
@@ -339,10 +453,10 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
       desiredKeyRef.current = '';
       // 拖拽途中卸载：恢复 body 的 cursor/user-select 并拆 window 监听
       resizeCleanupRef.current?.();
-      destroyWv();
+      destroyAllWvs();
     };
-    // 挂载/卸载各一次：bootstrap 与 destroyWv 都是幂等命令，不依赖任何 props/state
-  }, []);
+    // 挂载/卸载各一次：bootstrap 与 destroyAllWvs 都是幂等命令，不依赖任何 props/state
+  }, [destroyAllWvs]);
 
   // 项目切换/挂载 → 应用该项目记忆的 AI 状态（开→自动恢复会话；关→面板收起）。
   // 每个项目独立记忆，点击项目卡片按记忆展示，不互相打扰
@@ -401,19 +515,28 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
   // 仅当进程归属本项目时才展示其页面（sessionCwd 判别）
   const showFrame = runningHere && !!url;
 
-  // WebView 生命周期：本项目会话在跑 && 面板展开 → 创建/重建（url 或刷新键变化）；
-  // 收起（panelOpen=false）或会话不属于本项目（showFrame=false）→ 显隐优先：
-  // 面板收起时只移屏保留 WebView（hideWv），重开直接移回（showWv）——不重建、
-  // 不重新加载，零闪烁；仅当内容键变化（会话切换/刷新/停止，页面已过期）才真正
-  // 销毁。销毁不伤会话：dsh 进程与 cookie 保留，重建时秒载
+  // WebView 生命周期（多项目 WebView 池）：
+  // - 本项目会话在跑 && 面板展开：目标内容键的 WebView 已在池里 → 移回槽位（零重建、零白屏）；
+  //   没有 → 新建（唯一需要加载页面的路径）。
+  // - 切项目：旧项目的 WebView 移屏进池（不销毁）→ 切回时即时可见；池里已不再对应任何
+  //   在跑会话的实例（停止 / 崩溃 / 刷新键变化 / 运行态清空）→ 淘汰销毁。
+  // - 收起（panelOpen=false）或会话不属于本项目 → 显隐优先：同 key 只移屏保留（hideWv），
+  //   重开直接移回（showWv）——不重建、不重新加载；不同 key 则先入池。
   useEffect(() => {
     const key = url ? `${url}#${refreshNonce}` : '';
     desiredKeyRef.current = key;
+    // 池的有效性：仍属于「某个在跑会话 + 当前刷新键」的内容键才保留
+    const valid = new Set<string>();
+    for (const rt of Object.values(useAiStore.getState().runtimes)) {
+      if (rt.running && rt.url) valid.add(`${rt.url}#${refreshNonce}`);
+    }
+    prunePool(valid);
     if (!panelOpen || !showFrame || !url) {
-      if (wvRef.current && createdForRef.current !== key) {
-        destroyWv(); // 内容键变化（会话切换/刷新/停止）→ 页面过期，真实销毁
-      } else if (wvRef.current) {
+      if (wvRef.current && createdForRef.current === key) {
         hideWv(); // 仅显隐：保留实例移屏，重开零重建
+      } else if (wvRef.current) {
+        parkActiveToPool(); // 切走 / 停止：旧页面移屏留池（若会话已停，下面 prune 会回收）
+        prunePool(valid);
       }
       return;
     }
@@ -422,8 +545,10 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
         showWv(); // 已保留的 WebView：移回原位，无需重建
         return;
       }
-      destroyWv(); // url/刷新键变化 → 先销毁再重建
+      parkActiveToPool(); // 旧项目 WebView 入池：不销毁 → 切回即时可见（不白屏）
+      prunePool(valid);
     }
+    if (activateFromPool(key)) return; // 命中池：直接移回槽位，不重建不重载
     if (createLockRef.current) return; // 上一次创建仍在途，等它完成（完成后会自查；键变了则由它补建）
     // 弹窗打开期间**不创建**：子 WebView 创建即按槽位可见（随后才开始加载页面），
     // 若创建落在弹窗期间，页面加载完成的那一瞬会先露出来、再被移屏——用户实测的
@@ -454,6 +579,7 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
         syncRef.current = sync;
         createdForRef.current = key;
         unlistenWinRef.current = unlistens;
+        activePanelLabel = wv.label;
         // 创建在途时弹窗才打开（上面已挡住"先开弹窗再创建"）：创建完成后立即移屏，
         // 只保留 IPC 往返这一小段可见窗口
         if (modalPause) parkOffscreen(wv);
@@ -473,7 +599,7 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
     })();
     // 依赖即触发源：只有"该不该有 WebView / 该载哪个内容键 / 弹窗是否仍打开"变化才重跑
     // （弹窗关闭后必须重跑一次，补上被推迟的创建；纯移屏/宽度重贴由各自 effect 处理）
-  }, [panelOpen, showFrame, url, refreshNonce, createNonce, anyModalOpen]);
+  }, [panelOpen, showFrame, url, refreshNonce, createNonce, anyModalOpen, hideWv, showWv, parkActiveToPool, prunePool, activateFromPool]);
 
   // 全局弹窗打开：子 WebView 移出屏幕——原生子 WebView 不受 DOM 遮罩（z-index）
   // 约束，不移走则弹窗打开期间 dsh 页面仍可点击操作。纯移动不销毁：会话进程与
@@ -1081,7 +1207,8 @@ async function createEmbeddedWebview(
           relayoutQueued = false;
           // 收起/弹窗期间窗口恢复（睡眠唤醒、最小化恢复、切回）时，Windows/WebView2 可能
           // 把原生子 WebView 按旧矩形重新露出来；这里补一次移屏（幂等）。可见态才走正常重贴。
-          if (wvHidden || modalPause) { parkOffscreen(wv); return; }
+          // 只有当前「展示态」的实例才有资格重贴；池里停到屏外的旧项目页面一律保持移屏
+          if (wvHidden || modalPause || activePanelLabel !== wv.label) { parkOffscreen(wv); return; }
           void guardedRelayout(createdSync, slot);
         });
       });
@@ -1103,7 +1230,10 @@ async function createEmbeddedWebview(
         focusTimer = null;
         if (Date.now() - lastFocusCmdAt < 500) return; // 节流：防焦点流转链重复触发
         if (Date.now() - lastParentFocusAt < 2000) return; // 主界面刚被操作，不抢
-        if (wvHidden || modalPause || createdSync.disposed || !useAiStore.getState().panelOpen) return;
+        if (
+          wvHidden || modalPause || createdSync.disposed
+          || !useAiStore.getState().panelOpen || activePanelLabel !== wv.label
+        ) return;
         lastFocusCmdAt = Date.now();
         // 只留控制台：焦点流转触发的自动行为（已节流 + 防抢），失败时面板只是没抢到焦点，
         // 弹 toast 会在切换窗口时反复打扰

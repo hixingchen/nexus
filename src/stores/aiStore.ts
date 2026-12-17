@@ -314,24 +314,27 @@ export const useAiStore = create<AiState>((set, get) => ({
       };
     }
     const next = runtimeAt(runtimes, cwd);
-    // currentCwd 先切 + 载入目标项目的运行态镜像：展示层 runningHere 立即按新项目判定，
-    // 旧项目页面不会残留闪现；记忆同步判定（缓存），无异步窗口。
-    set({ currentCwd: cwd, currentName: nextName, runtimes, ...viewOf(next), panelOpen: false });
-    if (!cwd) {
-      set({ lastError: null });
-      return;
-    }
+    const willOpen = !!cwd && aiOnOf(cwd) && aiPanelWasOpen(cwd);
+    // **一次 set** 完成切换（currentCwd + 目标运行态镜像 + 面板显隐）：
+    // 不要先置 panelOpen=false 再置 true——两次渲染之间面板宽度会塌成 0 又撑开，
+    // 叠加 WebView 重建就是肉眼可见的闪一下。
+    set({
+      currentCwd: cwd,
+      currentName: nextName,
+      runtimes,
+      ...viewOf(next),
+      panelOpen: willOpen,
+      lastError: willOpen ? null : next.lastError,
+    });
+    if (!cwd) return;
     // 只查不启：与后端对齐该项目的真实会话状态（重载后 / 后台会话崩溃时恢复图标亮暗）
     void get().refreshRuntime(cwd);
-    if (aiOnOf(cwd) && aiPanelWasOpen(cwd)) {
-      set({ panelOpen: true, lastError: null });
+    if (willOpen) {
       // 多项目会话池：只确保「本项目」的会话在跑；别的项目继续跑，不会被打断
       void get().ensureRunning(cwd, nextName);
-    } else {
-      // 本项目没启用过 AI，或上次离开时面板是关着的 → 面板保持关（不覆盖显隐记忆：
-      // 记忆只由用户动作改写，切项目本身不该改偏好）
-      set({ panelOpen: false, lastError: null });
     }
+    // 否则：本项目没启用过 AI，或上次离开时面板是关着的 → 面板保持关
+    // （不覆盖显隐记忆：记忆只由用户动作改写，切项目本身不该改偏好）
   },
 
   togglePanel: () => {
