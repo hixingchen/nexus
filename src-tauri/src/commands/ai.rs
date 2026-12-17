@@ -1,9 +1,11 @@
 //! AI 助手命令层
 //!
-//! 会话模型：至多一个 dsh web 会话，归属一个工作目录（当前选中项目）。
-//! 打开面板/切换项目 → ai_start(cwd)；目录一致且进程存活时幂等复用。
-//! 竞态防护：每次 start/stop 递增 epoch，启动完成入库前复查代数，
-//! 期间被更新的请求取代则终止自己，杜绝幽灵进程。
+//! 会话模型：**每个项目（cwd）一个 dsh web 会话**，多项目可同时运行；切项目只换视图，
+//! 不打断别的项目正在跑的会话（`AppState.ai: HashMap<cwd, AiSession>`）。
+//! 打开面板 → ai_start(cwd)；该 cwd 的会话存活时幂等复用，已死则重启。
+//! 竞态防护：每个 cwd 一个启动代数（`AppState.ai_epochs`），启动完成入库前复查代数，
+//! 期间该 cwd 被 stop / 更新的 start 取代则终止自己，杜绝幽灵进程。
+//! 运行时级操作（升级 / 安装 / 卸载 / 切换运行时）走 `stop_all_sessions()` 停掉全部。
 //!
 //! 前端采用 pull 模型（invoke 返回值即状态），不推送事件。
 
@@ -38,7 +40,7 @@ pub struct AiMcpStatus {
     pub error: Option<String>,
 }
 
-/// 会话状态快照
+/// 会话状态快照（按项目 cwd 查询；cwd 省略时取任一在跑的会话，兼容旧调用）
 #[derive(Clone, Serialize)]
 pub struct AiStatus {
     pub running: bool,
@@ -52,10 +54,11 @@ pub struct AiStatus {
     pub mcp: AiMcpStatus,
 }
 
-/// 组装状态快照（不持锁调用 dsh 检测）
-fn snapshot(state: &AppState) -> AiStatus {
-    let (running, url, pid, cwd, mcp_enabled) = match state.ai.lock() {
-        Ok(mut h) => match h.as_mut() {
+/// 组装某个 cwd 的状态快照（不持锁调用 dsh 检测）
+fn snapshot_for(state: &AppState, cwd: Option<&str>) -> AiStatus {
+    let key = crate::core::ai::cwd_key(cwd);
+    let (running, url, pid, actual_cwd, mcp_enabled) = match state.ai.lock() {
+        Ok(mut h) => match h.get_mut(&key) {
             Some(s) => {
                 // alive() 现场探测子进程（try_wait）：只看槽里有没有会话，
                 // 会把已崩溃的 dsh 一直报成"运行中"（前端永远显示会话态）
@@ -78,13 +81,13 @@ fn snapshot(state: &AppState) -> AiStatus {
     } else {
         crate::core::ai::probe_dsh(state.process_mgr.job_arc().as_deref())
     };
-    let mcp = mcp_status(state, running && mcp_enabled);
-    AiStatus { running, url, pid, cwd, runtime, mcp }
+    let mcp = mcp_status_for(state, &key, running && mcp_enabled);
+    AiStatus { running, url, pid, cwd: actual_cwd, runtime, mcp }
 }
 
 /// MCP 工具服务状态：可用时不带历史错误，不可用时把原因交给界面。
-fn mcp_status(state: &AppState, enabled: bool) -> AiMcpStatus {
-    let error = state.mcp_error.lock().ok().and_then(|e| e.clone());
+fn mcp_status_for(state: &AppState, key: &str, enabled: bool) -> AiMcpStatus {
+    let error = state.mcp_error.lock().ok().and_then(|g| g.get(key).cloned());
     AiMcpStatus {
         enabled,
         error: if enabled { None } else { error },
@@ -104,23 +107,72 @@ fn running_runtime() -> crate::core::ai::DshProbe {
     }
 }
 
-/// 查询会话状态
+/// 任一在跑会话的 cwd（旧 `ai_status()` 无参调用的兼容口径）。
+fn any_running_cwd(state: &AppState) -> Option<String> {
+    let mut h = state.ai.lock().ok()?;
+    for s in h.values_mut() {
+        if s.alive() {
+            return s.cwd.clone();
+        }
+    }
+    None
+}
+
+/// 查询会话状态。`cwd` 省略：返回任一在跑会话的快照（兼容旧调用）；给出：该项目的会话。
 #[tauri::command]
-pub async fn ai_status(app: AppHandle) -> Result<AiStatus, String> {
+pub async fn ai_status(app: AppHandle, cwd: Option<String>) -> Result<AiStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        Ok(snapshot(&state))
+        let target = match cwd {
+            Some(c) => Some(c),
+            None => any_running_cwd(&state),
+        };
+        Ok::<AiStatus, String>(snapshot_for(&state, target.as_deref()))
     }).await.map_err(|e| format!("查询 AI 会话状态任务失败: {}", e))?
 }
 
-/// 启动（或按需重启）dsh web 会话。cwd：会话工作目录；name：项目显示名
-/// （注册 dsh workspace 标题用，使 GUI 工作区名与 Nexus 项目列表一致）
+/// 每个 cwd 的启动代数：+1 并返回新值。同一 cwd 的 start/stop 用它取消在途启动
+/// （不同 cwd 互不影响——多项目会话可以同时启动）。
+fn bump_epoch(state: &AppState, key: &str) -> Result<u64, String> {
+    let mut g = state
+        .ai_epochs
+        .lock()
+        .map_err(|e| format!("获取 AI 代数锁失败: {}", e))?;
+    let slot = g.entry(key.to_string()).or_insert(0);
+    *slot += 1;
+    Ok(*slot)
+}
+
+fn epoch_of(state: &AppState, key: &str) -> Result<u64, String> {
+    let g = state
+        .ai_epochs
+        .lock()
+        .map_err(|e| format!("获取 AI 代数锁失败: {}", e))?;
+    Ok(g.get(key).copied().unwrap_or(0))
+}
+
+/// 清理某个 cwd 的会话元数据（MCP 错误、注入槽位）——停止/重启时调用。
+fn clear_session_meta(state: &AppState, key: &str) {
+    if let Ok(mut g) = state.mcp_error.lock() {
+        g.remove(key);
+    }
+    if let Ok(mut g) = state.ai_injection.lock() {
+        g.remove(key);
+    }
+}
+
+/// 启动（或按需重启）**某个项目**的 dsh web 会话。cwd：会话工作目录（也是会话池的键）；
+/// name：项目显示名（注册 dsh workspace 标题用，使 GUI 工作区名与 Nexus 项目列表一致）。
+///
+/// 多项目多会话：每个 cwd 各有一个 dsh 进程与 MCP 服务。启动/停止只作用于该 cwd，
+/// 不打断其它项目正在进行的会话；同一 cwd 幂等复用（存活即返回），已死则重启。
 #[tauri::command]
 pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>) -> Result<AiStatus, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || -> Result<AiStatus, crate::error::AppError> {
         let state = app.state::<AppState>();
         let cwd_norm: Option<String> = cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let name_norm: Option<String> = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let key = crate::core::ai::cwd_key(cwd_norm.as_deref());
 
         // 目录不存在时提前失败：否则 dsh 在无效工作目录里启动，报错信息指向不明
         if let Some(dir) = cwd_norm.as_deref() {
@@ -139,22 +191,19 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             log::warn!("[ai] 同步 AI 规则到 dsh 失败: {}", e);
         }
 
-        // 代数必须在**慢操作之前**取：runtime.probe / workspace bump / spawn 都可能耗时
-        // 数秒，期间用户完全可能点停止。原实现把 fetch_add 放在这些操作之后，停止先递增
-        // 的 epoch 会被本次启动的更高 epoch 覆盖，于是“点了停止，会话又起来了”。
-        let gen = state.ai_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        // 代数必须在**慢操作之前**取（按 cwd）：runtime.probe / workspace bump / spawn 都可能
+        // 耗时数秒，期间用户完全可能点停止。按 cwd 的代数保证别的项目的 start/stop 不会
+        // 取消本次启动——多项目会话可以同时启动。
+        let gen = bump_epoch(&state, &key)?;
 
         // Job Object 句柄取一次，供本函数里所有 `core::ai` 调用共用（ARCH-19）
         let job = state.process_mgr.job_arc();
 
         // 运行时没准备好 / 装好了但跑不起来：**快速失败并说清是哪一种**。
-        //
-        // 原实现是 `if !dsh_available() { "未检测到 dsh，请先安装 npm i -g …" }`，两个洞：
-        // ① 判据只看退出码，"什么都不干但 exit 0"被认成可用，于是放行到 spawn 才失败；
-        // ② "没装"和"装了跑不动"给同一句文案，用户照着重装一遍仍然不行（事故里就是这样）。
+        // （原注释：判据只看退出码会把"什么都不干但 exit 0"认成可用；"没装"和"装了跑不起"
+        // 给同一句文案，用户照着重装仍然不行。）
         let Some(runtime) = crate::core::runtime::resolve() else {
             // 只给一句话的摘要："要下载什么、为什么、之后会怎样"由界面的错误卡负责展开
-            // （它在自己的位置上画按钮与说明，后端重复一遍只会让卡片里同一句话说三遍）
             return Err(format!("{}::还没准备过，点下面的按钮下载一次即可。", ERR_RUNTIME_MISSING).into());
         };
         if let Err(e) = runtime.probe(job.as_deref()) {
@@ -162,51 +211,43 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             return Err(format!("{}::{}", ERR_RUNTIME_BROKEN, e).into());
         }
 
-        // 幂等：运行中且目录一致且进程存活 → 复用；进程已死则重启（崩溃自愈）
-        let prev: Option<AiSession> = {
+        // 幂等（按 cwd）：该项目的会话活着 → 复用；已死 / 没有 → 取走旧槽，稍后停掉并重启。
+        // 别的项目的会话**不动**（多项目可同时运行；切项目不打断执行中的会话）。
+        let mut prev: Option<AiSession> = None;
+        let mut reuse = false;
+        {
             let mut h = state.ai.lock().map_err(|e| format!("获取 AI 会话锁失败: {}", e))?;
-            if let Some(s) = h.as_mut() {
-                if s.cwd == cwd_norm {
-                    if s.alive() {
-                        // 等待锁/探测期间可能已被 stop 或更新的 start 取代：不要返回一个
-                        // 马上就要被杀掉的会话状态。
-                        if state.ai_epoch.load(Ordering::SeqCst) != gen {
-                            return Err(crate::error::AppError::new("ai_cancelled", "已取消：会话被更新的请求取代"));
-                        }
-                        return Ok(AiStatus {
-                            running: true,
-                            url: Some(s.url.clone()),
-                            pid: Some(s.pid),
-                            cwd: s.cwd.clone(),
-                            runtime: running_runtime(),
-                            mcp: mcp_status(&state, s.mcp.is_some()),
-                        });
-                    }
-                    log::info!("[ai] 会话进程已退出 (pid={})，重启", s.pid);
-                }
+            let alive = match h.get_mut(&key) {
+                Some(s) => s.alive(),
+                None => false,
+            };
+            if alive {
+                reuse = true;
+            } else if let Some(old) = h.remove(&key) {
+                prev = Some(old);
             }
-            h.take()
-        };
+        }
+        if reuse {
+            // 等待锁/探测期间可能已被 stop 或更新的 start 取代：不要返回一个
+            // 马上就要被杀掉的会话状态。
+            if epoch_of(&state, &key)? != gen {
+                return Err(crate::error::AppError::new("ai_cancelled", "已取消：会话被更新的请求取代"));
+            }
+            return Ok(snapshot_for(&state, cwd_norm.as_deref()));
+        }
+        if let Some(old) = prev.as_ref() {
+            log::info!("[ai] 会话进程已退出或需要重启，停止旧会话 (pid={})", old.pid);
+        }
         // 旧会话已取走：它的「上一轮自检」不再属于当前会话，清掉（新会话 start_session 会重挂）
         if let Ok(mut injection) = state.ai_injection.lock() {
-            *injection = None;
+            injection.remove(&key);
         }
         // 本次是不是"同一个项目、上一个进程已死"的重启。
-        //
-        // **只有这一种情况允许跳过"会话文件已经够新鲜"的重写**：上一次 bump 的就是这个
-        // 项目的会话，它必然仍是 dsh 眼里最近活动的 workspace。
-        //
-        // 切换项目**绝不能**用这条跳过——那时判据会比成"我自己够不够新鲜"，而不是
-        // "我是不是所有项目里最新的"，于是 5 分钟内来回切项目时，赢的是**最近一次被 bump 过**
-        // 的那个项目，而不是你最后点的那个（用户报的就是这个：点项目 → 点 AI 图标 →
-        // 面板里的工作区是另一个项目）。「上一个会话都没有」（应用刚启动）同理：必须 bump。
-        let restarting_same_project = match &prev {
-            Some(s) => s.cwd == cwd_norm,
-            None => false,
-        };
+        // **只有这种情况**可以跳过"会话文件已经够新鲜"的重写（上一次 bump 的就是它）；
+        // 第一次启动 / 别的项目首次启动都必须 bump，否则 dsh 会按最近活动选错 workspace。
+        let restarting_same_project = prev.is_some();
 
         if let Some(mut old) = prev {
-            log::info!("[ai] 会话目录变化或进程已退出，停止旧会话 (pid={})", old.pid);
             old.stop();
             // old 在此作用域结束时 drop，其 McpHandle 一并取消服务、删除旧 patch
         }
@@ -215,25 +256,25 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
         // 启动失败**不阻塞**聊天：记录原因给界面，dsh 以无工具形态继续启动。
         let mcp_handle = match crate::mcp::start_session(&app, cwd_norm.as_deref()) {
             Ok(h) => {
-                if let Ok(mut slot) = state.mcp_error.lock() {
-                    *slot = None;
+                if let Ok(mut g) = state.mcp_error.lock() {
+                    g.remove(&key);
                 }
                 Some(h)
             }
             Err(e) => {
                 log::warn!("[mcp] 本次 AI 会话没有工具能力: {}", e);
-                if let Ok(mut slot) = state.mcp_error.lock() {
-                    *slot = Some(e);
+                if let Ok(mut g) = state.mcp_error.lock() {
+                    g.insert(key.clone(), e);
                 }
                 None
             }
         };
         let patch_path = mcp_handle.as_ref().map(|h| h.patch_path().to_path_buf());
 
-        // 旧进程已停（无文件竞争）→ 让 dsh GUI 启动时选中本项目：
-        // 注册 workspace（title=项目名）+ bump 本项目会话活动时间（recentWorkspace
-        // 按会话时间选最近 —— 对有/无历史会话的项目都强制选中当前项目）。
-        // 尽力而为：失败不阻塞启动
+        // 让 dsh GUI 启动时选中本项目：注册 workspace（title=项目名）+ bump 本项目会话活动
+        // 时间（recentWorkspace 按会话时间选最近）。尽力而为：失败不阻塞启动。
+        // 多项目并存时 workspace.json 是共享文件——写入仍在本函数内串行（core::ai 的锁），
+        // 但运行中的别的 dsh host 若写回自己的状态可能覆盖（已知风险，见分析）。
         if let Some(dir) = cwd_norm.as_deref() {
             crate::core::ai::ensure_workspace_active(dir, name_norm.as_deref(), restarting_same_project);
         }
@@ -255,25 +296,22 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
         // 服务与 dsh 同生命周期（见 AiSession::mcp 的说明）
         session.mcp = mcp_handle;
 
-        // 入库前复查代数：期间有 stop/新 start → 终止本次进程防幽灵
+        // 入库前复查代数（按 cwd）：期间该 cwd 有 stop/新 start → 终止本次进程防幽灵
         let mut pending = Some(session);
-        // 被本次入库顶掉的旧会话（NEW-19）：必须在**锁外** stop
+        // 被本次入库顶掉的同 cwd 旧会话（并发启动）：必须在**锁外** stop
         let mut displaced: Option<AiSession> = None;
         {
             let mut h = state.ai.lock().map_err(|e| format!("获取 AI 会话锁失败: {}", e))?;
-            if state.ai_epoch.load(Ordering::SeqCst) == gen {
-                // 槽里可能已有**并发启动的会话**：B 在本函数开头 h.take() 时槽还是空的
-                // （A 尚未入库），而 B 卡在 ensure_workspace_active / spawn（慢盘可达秒级）
-                // 期间 A 走完启动并落了槽。此时 B 的 gen 更大、复查通过，直接 `*h = …`
-                // 会把 A 静默顶掉——而 `AiSession` 没有 Drop、其 `Child` 也不随 drop 终止，
-                // A 的 dsh web 就此成为既不进表也无人停的幽灵（端口/内存长期被占，
-                // 只在应用退出时由 Job Object 兜底）。
-                displaced = h.take();
-                *h = pending.take();
+            if epoch_of(&state, &key)? == gen {
+                // 槽里可能已有**同 cwd 并发启动的会话**（更晚的 gen 正在启动，本 gen 已过期才算
+                // displaced；这里 insert 返回值按 map 语义把旧实例交出来，锁外 stop 防幽灵）。
+                if let Some(new_session) = pending.take() {
+                    displaced = h.insert(key.clone(), new_session);
+                }
             }
         }
         if let Some(mut old) = displaced {
-            log::warn!("[ai] 会话槽被覆盖，终止被取代的 dsh (pid={})", old.pid);
+            log::warn!("[ai] 同项目会话槽被覆盖，终止被取代的 dsh (pid={})", old.pid);
             old.stop();
         }
         if let Some(mut abandoned) = pending {
@@ -282,42 +320,70 @@ pub async fn ai_start(app: AppHandle, cwd: Option<String>, name: Option<String>)
             return Err(crate::error::AppError::new("ai_cancelled", "已取消：会话被更新的请求取代"));
         }
 
-        let status = snapshot(&state);
+        let status = snapshot_for(&state, cwd_norm.as_deref());
         log::info!("[ai] dsh web 就绪 (pid={})", status.pid.unwrap_or(0));
         Ok(status)
     }).await.map_err(|e| format!("启动 AI 会话任务失败: {}", e))?
 }
 
-/// 停止当前会话（若有）：递增代数（在途启动自杀）→ 取走 → 锁外终止进程树。
-/// ai_stop 与 ai_upgrade_dsh 共用（升级前必须停会话释放 Windows 文件锁）
-fn stop_current_session(app: &AppHandle) -> Result<(), String> {
+/// 停止**所有** AI 会话：升级 / 安装 / 卸载 / 切换运行时前必须调用（Windows 文件锁）；
+/// 也用于兼容旧的 `ai_stop()` 无参调用。
+fn stop_all_sessions(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    state.ai_epoch.fetch_add(1, Ordering::SeqCst);
-    let old = {
+    // 所有在途启动（含尚未落槽的）代数 +1 → 它们入库复查时发现被取代会自杀
+    if let Ok(mut g) = state.ai_epochs.lock() {
+        for v in g.values_mut() {
+            *v += 1;
+        }
+    }
+    let old: Vec<AiSession> = {
         let mut h = state.ai.lock().map_err(|e| format!("获取 AI 会话锁失败: {}", e))?;
-        h.take()
+        h.drain().map(|(_, s)| s).collect()
     };
-    if let Some(mut s) = old {
+    for mut s in old {
         log::info!("[ai] 停止会话 (pid={})", s.pid);
         s.stop();
         // s 在此结束生命周期：McpHandle::drop 取消工具服务并删除 patch 文件
     }
-    if let Ok(mut slot) = state.mcp_error.lock() {
-        *slot = None;
+    if let Ok(mut g) = state.mcp_error.lock() {
+        g.clear();
     }
-    // 会话结束：上一轮自检不再属于「当前会话」，清掉槽位（避免查看入口展示过期内容）
-    if let Ok(mut injection) = state.ai_injection.lock() {
-        *injection = None;
+    if let Ok(mut g) = state.ai_injection.lock() {
+        g.clear();
     }
+    // 通知前端：全部会话已停 → 清空各项目的运行态镜像（否则切回别的项目会先闪一串旧 URL）
+    let _ = app.emit("ai-sessions-reset", ());
     Ok(())
 }
 
-/// 停止会话
+/// 停止**某一个项目**的会话（ai_stop）：只动该 cwd，别的项目的会话继续跑。
+fn stop_session_for(app: &AppHandle, cwd: Option<&str>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let key = crate::core::ai::cwd_key(cwd);
+    bump_epoch(&state, &key)?; // 使该 cwd 的在途启动自杀
+    let old = {
+        let mut h = state.ai.lock().map_err(|e| format!("获取 AI 会话锁失败: {}", e))?;
+        h.remove(&key)
+    };
+    if let Some(mut s) = old {
+        log::info!("[ai] 停止会话 (pid={})", s.pid);
+        s.stop();
+    }
+    clear_session_meta(&state, &key);
+    Ok(())
+}
+
+/// 停止会话。`cwd` 给出 = 只停该项目的会话（别的项目继续跑）；省略 = 停全部（兼容旧调用）。
 #[tauri::command]
-pub async fn ai_stop(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || stop_current_session(&app))
-        .await
-        .map_err(|e| format!("停止 AI 会话任务失败: {}", e))?
+pub async fn ai_stop(app: AppHandle, cwd: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => stop_session_for(&app, Some(c)),
+            None => stop_all_sessions(&app),
+        }
+    })
+    .await
+    .map_err(|e| format!("停止 AI 会话任务失败: {}", e))?
 }
 
 /// 「本轮注入」查看入口：返回当前项目下一轮会注入给 AI 的全文 + 规则版本概要。
@@ -435,7 +501,7 @@ pub async fn ai_upgrade_dsh(app: AppHandle) -> Result<String, String> {
             None
         };
         // 先停会话再动 dsh 的文件（Windows 文件锁）
-        stop_current_session(&app)?;
+        stop_all_sessions(&app)?;
         crate::core::runtime::install_or_upgrade_dsh(&rt, job.as_deref(), registry.as_deref())
             .map_err(|f| format!("{}::{}", ERR_RUNTIME_BROKEN, f.to_message()))
     })
@@ -522,7 +588,7 @@ pub async fn ai_runtime_install(
                 e,
             )
         })?;
-        stop_current_session(&app)
+        stop_all_sessions(&app)
             .map_err(|e| crate::core::runtime::RuntimeFailure::internal(format!("先停会话失败: {}", e)))?;
         let job = state.process_mgr.job_arc();
 
@@ -553,7 +619,7 @@ pub async fn ai_runtime_uninstall(app: AppHandle) -> Result<(), String> {
             return Err("已经在安装 / 导入 / 导出 AI 运行时了，请等这次跑完再卸载".into());
         };
         // 正在跑的 dsh 就是私有 node.exe：不先停就是 EBUSY（删不掉）
-        stop_current_session(&app)?;
+        stop_all_sessions(&app)?;
         crate::core::runtime::uninstall()
     })
     .await
@@ -574,7 +640,7 @@ pub async fn ai_runtime_set_manual(
     tauri::async_runtime::spawn_blocking(move || {
         let job = app.state::<AppState>().process_mgr.job_arc();
         // 换解释器要先停会话：旧会话的 node.exe 还占着，而且留着它会让"换没换成功"看不出来
-        stop_current_session(&app)?;
+        stop_all_sessions(&app)?;
         crate::core::runtime::set_manual(&node_exe, &dsh_path, job.as_deref())?;
         Ok(runtime_status(job.as_deref()))
     })
@@ -587,7 +653,7 @@ pub async fn ai_runtime_set_manual(
 pub async fn ai_runtime_clear_manual(app: AppHandle) -> Result<AiRuntimeStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let job = app.state::<AppState>().process_mgr.job_arc();
-        stop_current_session(&app)?;
+        stop_all_sessions(&app)?;
         crate::core::runtime::clear_manual()?;
         Ok(runtime_status(job.as_deref()))
     })
@@ -753,7 +819,7 @@ pub async fn ai_runtime_import(
         let (file, real) = open_import_source(&state.paths, &roots, source)?;
 
         // 旧会话的 node.exe 还占着文件，不先停就换不掉
-        stop_current_session(&app)?;
+        stop_all_sessions(&app)?;
         let job = state.process_mgr.job_arc();
         let emit = transfer_progress_emitter(&app);
         let rt = crate::core::runtime::import_package(

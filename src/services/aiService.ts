@@ -185,7 +185,8 @@ export interface AiInjectionPreview {
 }
 
 export const aiService = {
-  status: () => invoke<AiStatus>('ai_status'),
+  /** 查询某个项目的会话状态（cwd 省略 = 任一在跑会话的快照，兼容旧调用） */
+  status: (cwd?: string | null) => invoke<AiStatus>('ai_status', { cwd: cwd ?? null }),
   /**
    * 启动（或按需重启）dsh web 会话。
    * cwd：工作目录；name：项目显示名（dsh workspace 标题用，保证 GUI
@@ -193,7 +194,8 @@ export const aiService = {
    */
   start: (cwd: string | null, name: string | null = null) =>
     invoke<AiStatus>('ai_start', { cwd, name }),
-  stop: () => invoke<void>('ai_stop'),
+  /** 停止某个项目的会话（只停该 cwd；多项目会话池里别的项目继续跑；cwd 省略 = 停全部） */
+  stop: (cwd?: string | null) => invoke<void>('ai_stop', { cwd: cwd ?? null }),
   /** 「本轮注入」查看：当前项目下一轮注入给 AI 的全文 + 规则版本概要 */
   getInjectionPreview: (projectId: string) =>
     invoke<AiInjectionPreview>('get_ai_injection_preview', { projectId }),

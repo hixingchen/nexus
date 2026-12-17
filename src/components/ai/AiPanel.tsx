@@ -351,33 +351,28 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
   }, [cwd, projectName]);
 
   // 进程状态轮询：`running/url` 只在 start/stop 时更新，dsh 在面板打开期间崩溃/被杀时
-  // store 仍显示“会话中”，崩溃自愈判据永远不触发。面板可见期间每 5 秒向后端对一次账，
+  // store 仍显示“会话中”，崩溃自愈判据永远不触发。面板可见期间每 5 秒向后端对一次账
+  // （只查当前 cwd 的会话——多项目会话池里别的项目的会话不受影响），
   // 发现进程没了就把 url 清空，让下面的自愈 effect 接手。
   useEffect(() => {
-    if (!panelOpen || (!runningHere && !url)) return;
-    let alive = true;
+    if (!panelOpen || (!runningHere && !url) || !cwd) return;
     const timer = setInterval(() => {
-      void aiService.status().then((s) => {
-        if (!alive) return;
-        const nextUrl = s.running ? s.url : null;
-        const st = useAiStore.getState();
-        if (
-          st.running === s.running && st.url === nextUrl && st.sessionCwd === s.cwd
-          && st.mcpEnabled === s.mcp.enabled && st.mcpError === s.mcp.error
-        ) return;
-        useAiStore.setState({
-          running: s.running,
-          url: nextUrl,
-          sessionCwd: s.cwd,
-          mcpEnabled: s.mcp.enabled,
-          mcpError: s.mcp.error,
-        });
-      }).catch(() => {
-        // 对账失败只是少一次刷新：下一次轮询会自愈，不打扰用户
-      });
+      void useAiStore.getState().refreshRuntime(cwd);
     }, 5000);
-    return () => { alive = false; clearInterval(timer); };
-  }, [panelOpen, runningHere, url]);
+    return () => clearInterval(timer);
+  }, [panelOpen, runningHere, url, cwd]);
+
+  // 运行时级操作（升级 / 安装 / 卸载 / 切换运行时）后端会停掉**全部**项目会话并广播
+  // `ai-sessions-reset`：清空前端各项目的运行态镜像，避免切回别的项目时先闪一串旧 URL。
+  // 此后按项目重新 ensureRunning / 对账即可（订阅失败也不致命：切换项目时 refreshRuntime 会纠正）。
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let alive = true;
+    void listen('ai-sessions-reset', () => { useAiStore.getState().clearRuntimes(); })
+      .then((fn) => { if (alive) unlisten = fn; else fn(); })
+      .catch(() => { /* 订阅失败：切换项目时的 refreshRuntime 仍会对账纠正 */ });
+    return () => { alive = false; unlisten?.(); };
+  }, []);
 
   // 崩溃自愈：面板开着、本项目应运行（无 error）但进程不在了 → 自动重启
   // （覆盖 dsh 崩溃/被杀后无项目切换动作的场景，避免卡在假 spinner）

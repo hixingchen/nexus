@@ -257,12 +257,21 @@ pub(crate) async fn build_injection_preview(
         String::new()
     });
     let scene = runtime_scene(app, &bound).await;
-    // 自检只看本项目会话的槽位；会话结束/换项目后残留的旧槽位不能张冠李戴
+    // 自检只看本项目会话的槽位（按 cwd 分槽；project_id 兜底匹配，防 path 与 ai_start 的
+    // cwd 写法不同）；别的项目的槽位不能张冠李戴。
+    let key = crate::core::ai::cwd_key(Some(&project.path));
     let self_check = state
         .ai_injection
         .lock()
         .ok()
-        .and_then(|guard| guard.clone())
+        .and_then(|guard| {
+            guard.get(&key).cloned().or_else(|| {
+                guard
+                    .values()
+                    .find(|s| s.project_id.as_deref() == Some(project.id.as_str()))
+                    .cloned()
+            })
+        })
         .filter(|slot| slot.project_id.as_deref() == Some(project.id.as_str()))
         .and_then(|slot| slot.self_check.lock().ok().and_then(|v| v.clone()))
         .unwrap_or_default();

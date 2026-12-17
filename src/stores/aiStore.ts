@@ -30,24 +30,14 @@ const AI_ON_KEY_PREFIX = 'ai_on_';
 // - aiPanelCache：本项目面板上次是开着还是关着（关面板只是隐藏，会话照跑，但
 //   "关着"也要跟着项目走——关掉面板再切走，切回来不该自己弹开）
 //
-// 物理上同一时刻仍只有一个 dsh 会话（后端 `AppState.ai` 单槽）：多个项目各自保留
-// "启用过"的记忆；切到哪个启用过的项目，ensureRunning 就让唯一的 dsh 切到它
-// （同目录复用，目录变则停旧起新）。
+// 多项目会话池：**每个项目一个 dsh 进程**（互不打断）——后端 `AppState.ai` 是
+// HashMap<cwd, AiSession>；切到启用过的项目时 ensureRunning 只确保「该 cwd 的会话」
+// 在跑（同目录复用，别的项目继续跑）。前端 `runtimes` 是各项目运行态的镜像。
+// 顶层 `running/url/starting/...` 只镜像**当前项目**那一份运行态（旧读者照常可用）；
+// 图标亮/页面展示仍判 `running && sessionCwd === currentCwd`。
 
 const aiOnCache = new Map<string, boolean>();
 const aiPanelCache = new Map<string, boolean>();
-
-/**
- * 启动/停止意图序号（仅本次运行）。
- *
- * 后端 epoch 解决“进程该不该活着”，但前端仍需要一个“哪个请求是最后意图”的判据：
- * `ensureRunning` 的 await 可能晚于用户点停止返回，旧代码会无条件把 running 写回 true，
- * 表现为“点了停止，图标又亮起来”。两个计数器分开是因为两种响应要做的收尾不同：
- * - 被新 start 取代：不要动会话（新 start 可能正在复用它）；
- * - 被 stop 取代：如果 start 还是把会话起来了，补一次 stop。
- */
-let aiStartSeq = 0;
-let aiStopSeq = 0;
 
 /** 项目记忆上限：长时间使用会创建/删除很多项目，缓存必须封顶 */
 const MAX_AI_PROJECT_MEMORY = 200;
@@ -85,16 +75,108 @@ function rememberPanelOpen(cwd: string | null, open: boolean) {
   aiPanelCache.set(cwd, open);
 }
 
+/**
+ * 一个项目的 AI 运行态（多项目会话池在前端的镜像，key = cwd）。
+ *
+ * 后端每个 cwd 各有一个 dsh 进程 + MCP 服务，可同时运行；切项目只换视图，
+ * 不停止别的会话。顶层 `running/url/sessionCwd/starting/lastError/mcpEnabled/mcpError`
+ * 是**当前项目**这份运行态的镜像；跨项目状态存在 `runtimes` 里。
+ */
+export interface AiProjectRuntime {
+  running: boolean;
+  url: string | null;
+  sessionCwd: string | null;
+  starting: boolean;
+  lastError: AiError | null;
+  mcpEnabled: boolean;
+  mcpError: string | null;
+}
+
+const EMPTY_RUNTIME: AiProjectRuntime = {
+  running: false,
+  url: null,
+  sessionCwd: null,
+  starting: false,
+  lastError: null,
+  mcpEnabled: false,
+  mcpError: null,
+};
+
+type RuntimeView = Pick<
+  AiState,
+  'running' | 'url' | 'sessionCwd' | 'starting' | 'lastError' | 'mcpEnabled' | 'mcpError'
+>;
+
+function runtimeAt(runtimes: Record<string, AiProjectRuntime>, cwd: string | null): AiProjectRuntime {
+  return (cwd ? runtimes[cwd] : undefined) ?? EMPTY_RUNTIME;
+}
+
+function viewOf(rt: AiProjectRuntime): RuntimeView {
+  return {
+    running: rt.running,
+    url: rt.url,
+    sessionCwd: rt.sessionCwd,
+    starting: rt.starting,
+    lastError: rt.lastError,
+    mcpEnabled: rt.mcpEnabled,
+    mcpError: rt.mcpError,
+  };
+}
+
+/**
+ * 更新某个项目的运行态；若它是当前项目，同时镜像到顶层字段。
+ *
+ * 所有异步回调（start 返回 / status 对账 / stop 收尾）都走这里——后台项目的回调
+ * **不会**覆盖当前正在看的项目的状态（多项目会话并存时最关键的隔离）。
+ */
+function patchRuntime(cwd: string, patch: Partial<AiProjectRuntime>): void {
+  useAiStore.setState((s) => {
+    const next = { ...runtimeAt(s.runtimes, cwd), ...patch };
+    const runtimes = { ...s.runtimes, [cwd]: next };
+    return s.currentCwd === cwd ? { runtimes, ...viewOf(next) } : { runtimes };
+  });
+}
+
+/**
+ * 每个 cwd 的启动/停止意图与在途目标（仅本次运行）。
+ *
+ * 后端按 cwd 的 epoch 解决“进程该不该活着”，前端仍需要“哪个请求是最后意图”的判据；
+ * **必须按 cwd 分开**——多项目会话并存时，A 的 start/stop 不能取消 B 的启动。
+ * - startSeq：被更新的 start 取代 → 旧请求不要覆盖新状态；
+ * - stopSeq：被 stop 取代 → 若 start 还是把会话起来了，补一次 stop；
+ * - targetName / pendingName：启动在途时同 cwd 又要求换成另一个显示名 → 完成后追启一次。
+ */
+interface CwdControl {
+  startSeq: number;
+  stopSeq: number;
+  targetName: string | null | undefined;
+  pendingName: string | null | undefined;
+}
+const aiControls = new Map<string, CwdControl>();
+
+function controlOf(cwd: string): CwdControl {
+  let c = aiControls.get(cwd);
+  if (!c) {
+    if (aiControls.size >= MAX_AI_PROJECT_MEMORY) {
+      const oldest = aiControls.keys().next().value;
+      if (oldest !== undefined) aiControls.delete(oldest);
+    }
+    c = { startSeq: 0, stopSeq: 0, targetName: undefined, pendingName: undefined };
+    aiControls.set(cwd, c);
+  }
+  return c;
+}
+
 interface AiState {
   /** 面板是否显示（当前项目的展示状态） */
   panelOpen: boolean;
   /** 面板宽度（逻辑像素；拖拽分隔条调节并持久化） */
   panelWidth: number;
-  /** dsh 会话进程是否在运行（物理真相，跨项目单例） */
+  /** 当前项目的 dsh 会话是否在运行（顶层字段只镜像当前项目；全部项目见 runtimes） */
   running: boolean;
-  /** 会话 URL（子 WebView 导航目标） */
+  /** 当前项目的会话 URL（子 WebView 导航目标） */
   url: string | null;
-  /** 会话进程归属的目录（判断图标亮暗：亮 = running 且 sessionCwd == 当前项目） */
+  /** 当前项目会话归属的目录（= currentCwd；图标亮 = running && sessionCwd === currentCwd） */
   sessionCwd: string | null;
   /** 当前展示的项目目录 */
   currentCwd: string | null;
@@ -121,8 +203,8 @@ interface AiState {
   mcpEnabled: boolean;
   /** 工具服务不可用的原因（正常运行时为 null） */
   mcpError: string | null;
-  /** 在途请求期间目标变化：记录最新目标，完成后自动追启 */
-  pendingTarget: { cwd: string; name: string | null } | null;
+  /** 多项目 AI 运行态（key = cwd）；顶层 running/url/... 是当前项目的那一份镜像 */
+  runtimes: Record<string, AiProjectRuntime>;
 
   /**
    * 直接写入错误（供面板在**非启动路径**上展示失败：准备/重装运行时、升级 dsh）。
@@ -132,8 +214,8 @@ interface AiState {
 
   /** 挂载引导：载入上次拖拽宽度 + 清理旧版本遗留的 AI 记忆行（记忆本身仅本次运行内） */
   bootstrap: () => Promise<void>;
-  /** 切换项目：应用目标项目记忆——本项目启用过 AI 且上次面板是开着的 → 自动恢复
-      （唯一的 dsh 随之切到本项目）；否则面板关（同步判定，无异步窗口） */
+  /** 切换项目：载入目标项目的运行态镜像 + 应用记忆——本项目启用过 AI 且上次面板
+      是开着的 → 自动恢复并确保该项目的会话在跑（别的项目继续跑）；否则面板关。同步判定，无异步窗口 */
   switchProject: (cwd: string | null, name: string | null) => void;
   /** 机器人头按钮：开→启用本项目 AI；关→隐藏面板（会话保留，图标仍亮；记下"关着"） */
   togglePanel: () => void;
@@ -143,18 +225,23 @@ interface AiState {
   stop: () => Promise<void>;
   /** 设置面板宽度（限幅 + 立即持久化） */
   setPanelWidth: (width: number) => void;
-  /** 确保会话运行在指定目录（后端幂等：同目录复用/目录变重启/崩溃自愈） */
+  /** 确保该 cwd 的会话在跑（多项目会话池：只影响该 cwd；后端幂等：同 cwd 复用 / 已死重启） */
   ensureRunning: (cwd: string | null, projectName?: string | null) => Promise<void>;
+  /** 向该 cwd 的后端状态对账（只查不启；切换项目 / 轮询时刷新运行态） */
+  refreshRuntime: (cwd: string) => Promise<void>;
+  /** 运行时级操作（升级 / 安装 / 卸载 / 切换运行时）会停掉全部会话 → 清空所有项目的运行态镜像 */
+  clearRuntimes: () => void;
   setInstalling: (v: boolean) => void;
 }
 
 /**
  * 本项目 AI 会话是否活跃（图标亮 / 页面展示的判据）。
  *
- * 必须是 `sessionCwd === currentCwd` 而不是单看 running：dsh 物理进程跨项目单例，
- * 进程在别的项目跑时 running 也是 true——用 running 会「在 A 项目点亮 B 项目的图标」。
- * 这条判据原先在 AiPanel 与 ProjectDetail 里各推一遍（第 3 处变量名还不同），
- * 改判据漏改任一处就是跨项目误亮的难复现缺陷，故收成选择器。
+ * 多项目会话池下顶层 `running/url/...` 只镜像当前项目的那一份运行态（见 `patchRuntime` /
+ * `switchProject`），但这里仍用 `sessionCwd === currentCwd` 把判据钉在 cwd 上：
+ * 切换项目那一拍顶层字段可能还是旧项目的（同步 set 之前），单看 running 会
+ * 「在 A 项目点亮 B 项目的图标」。这条判据原先在 AiPanel 与 ProjectDetail 里各推一遍
+ * （第 3 处变量名还不同），改判据漏改任一处就是跨项目误亮的难复现缺陷，故收成选择器。
  */
 export function selectAiRunningHere(s: AiState): boolean {
   return s.running && s.sessionCwd === s.currentCwd;
@@ -183,7 +270,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   lastError: null,
   mcpEnabled: false,
   mcpError: null,
-  pendingTarget: null,
+  runtimes: {},
 
   bootstrap: async () => {
     // 只恢复拖拽宽度。AI 启用记忆已改为「仅本次运行内」：旧版本遗留在布局库的
@@ -203,37 +290,42 @@ export const useAiStore = create<AiState>((set, get) => ({
     } catch {
       // 布局库读失败：宽度用默认；记忆本就为空（本次运行尚未启用过任何项目）
     }
-    // 与后端对一次账：本进程可能是"热重载/前端重载"后的新 store（内存状态为空），
-    // 而 dsh 子进程其实还活着。不查这一次，runningHere 就永远为 false，
-    // AiPanel 的"崩溃自愈"守卫（!runningHere && !url && !lastError）也永远不会走到
-    // ensureRunning —— 表现为面板空白、进程却在后台跑，用户只能重启应用。
-    try {
-      const s = await aiService.status();
-      set({
-        running: s.running,
-        url: s.url,
-        sessionCwd: s.cwd,
-        mcpEnabled: s.mcp.enabled,
-        mcpError: s.mcp.error,
-      });
-    } catch (e) {
-      // 查询失败不阻塞启动：只是少一次对账，后续 ensureRunning 仍会按需启动。
-      // 只留控制台：这是自动对账（随面板可见性反复触发），失败可由下一次对账修复
-      console.error('查询 AI 会话状态失败:', e);
-    }
+    // 注：不再在 bootstrap 里查「某个会话」（多项目会话池）。每个项目的运行态由
+    // switchProject 的 refreshRuntime 与面板轮询对齐——重载后切到哪个项目就查哪个 cwd。
   },
 
   switchProject: (cwd, name) => {
     const nextName = name?.trim() || null;
-    // currentCwd 先切：展示层 runningHere 立即按新项目判定，旧项目页面
-    // 不会残留闪现；记忆同步判定（缓存），无异步窗口
-    set({ currentCwd: cwd, currentName: nextName });
+    const prev = get();
+    // 把当前项目的运行态快照进 runtimes（正常已由 patchRuntime 镜像；这里兜底）
+    let runtimes = prev.runtimes;
+    if (prev.currentCwd) {
+      runtimes = {
+        ...runtimes,
+        [prev.currentCwd]: {
+          running: prev.running,
+          url: prev.url,
+          sessionCwd: prev.sessionCwd,
+          starting: prev.starting,
+          lastError: prev.lastError,
+          mcpEnabled: prev.mcpEnabled,
+          mcpError: prev.mcpError,
+        },
+      };
+    }
+    const next = runtimeAt(runtimes, cwd);
+    // currentCwd 先切 + 载入目标项目的运行态镜像：展示层 runningHere 立即按新项目判定，
+    // 旧项目页面不会残留闪现；记忆同步判定（缓存），无异步窗口。
+    set({ currentCwd: cwd, currentName: nextName, runtimes, ...viewOf(next), panelOpen: false });
     if (!cwd) {
-      set({ panelOpen: false, lastError: null });
+      set({ lastError: null });
       return;
     }
+    // 只查不启：与后端对齐该项目的真实会话状态（重载后 / 后台会话崩溃时恢复图标亮暗）
+    void get().refreshRuntime(cwd);
     if (aiOnOf(cwd) && aiPanelWasOpen(cwd)) {
       set({ panelOpen: true, lastError: null });
+      // 多项目会话池：只确保「本项目」的会话在跑；别的项目继续跑，不会被打断
       void get().ensureRunning(cwd, nextName);
     } else {
       // 本项目没启用过 AI，或上次离开时面板是关着的 → 面板保持关（不覆盖显隐记忆：
@@ -275,29 +367,30 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   stop: async () => {
     const { currentCwd } = get();
-    const myStop = ++aiStopSeq;
-    const startSeqAtStop = aiStartSeq;
+    if (!currentCwd) return;
+    const c = controlOf(currentCwd);
+    const myStop = ++c.stopSeq;
+    const startSeqAtStop = c.startSeq;
     // 不设 starting 守卫：启动在途时停止 = 取消启动（后端 epoch 自杀，Err「已取消」当正常路径）
     // 先 await 后端停止、成功才落状态：乐观清空会让 UI 显示"会话已停止"而 dsh 进程其实还在跑
     try {
-      await aiService.stop();
+      // 只停当前项目的会话：多项目会话池里别的项目继续跑（不打断）
+      await aiService.stop(currentCwd);
     } catch (e) {
       // 会话没停成，界面必须如实说（否则用户以为已停止，进程仍在后台跑）
       reportError('停止 AI 会话失败', e);
       return;
     }
-    if (myStop !== aiStopSeq) return; // 期间又点了一次停止/新的 stop 负责收尾
-    if (aiStartSeq !== startSeqAtStop) return; // 期间已发起新的启动：不要清掉它的状态
+    if (myStop !== c.stopSeq) return; // 期间又点了一次停止/新的 stop 负责收尾
+    if (c.startSeq !== startSeqAtStop) return; // 期间已发起新的启动：不要清掉它的状态
     // 记忆标记也只在成功后写：失败时保持"本项目启用过 AI"，避免下次切回来不再自动启动
     rememberAiOn(currentCwd, false);
-    set({
-      panelOpen: false, running: false, url: null, sessionCwd: null, lastError: null,
+    c.pendingName = undefined;
+    patchRuntime(currentCwd, {
+      running: false, url: null, sessionCwd: null, starting: false, lastError: null,
       mcpEnabled: false, mcpError: null,
-      // 在途启动若被 stop 取代，它的 finally 可能已经不再写 state；这里兜底收掉 spinner
-      starting: false,
-      // 明确停止后，不再保留“启动期间记下的待切换目标”，否则下一次启动会误收敛
-      pendingTarget: null,
     });
+    if (get().currentCwd === currentCwd) set({ panelOpen: false });
   },
 
   setPanelWidth: (width) => {
@@ -310,30 +403,32 @@ export const useAiStore = create<AiState>((set, get) => ({
   ensureRunning: async (cwd, projectName = null) => {
     if (cwd == null) return;
     if (get().installing) return; // 安装 dsh 期间不启会话：npm 替换全局包时启动可能读半装文件
-    if (get().starting) {
-      // 在途请求：记录最新目标，完成后由下方收敛逻辑自动追启
-      const p = get().pendingTarget;
-      const name = projectName?.trim() || null;
-      if (!p || p.cwd !== cwd || p.name !== name) set({ pendingTarget: { cwd, name } });
+    const c = controlOf(cwd);
+    const wantName = projectName?.trim() || null;
+    if (runtimeAt(get().runtimes, cwd).starting) {
+      // 同一项目已有启动在途：只有「显示名变了」才记下，完成后由下方收敛逻辑追启一次。
+      // 其它项目在途的启动不会挡住本项目——控制按 cwd 分开，多项目可并行启动。
+      if (wantName !== c.targetName) c.pendingName = wantName;
       return;
     }
-    const stopSeqAtStart = aiStopSeq;
-    const myStart = ++aiStartSeq;
-    set({ starting: true, lastError: null });
-    const wantName = projectName?.trim() || null;
+    const stopSeqAtStart = c.stopSeq;
+    const myStart = ++c.startSeq;
+    c.targetName = wantName;
+    c.pendingName = undefined;
+    patchRuntime(cwd, { starting: true, lastError: null });
     try {
       const s = await aiService.start(cwd, projectName);
-      if (aiStopSeq !== stopSeqAtStart) {
+      if (c.stopSeq !== stopSeqAtStart) {
         // 启动在途时用户点了停止：只有“没有更新的启动接手”时才补杀，避免误杀新请求
-        if (aiStartSeq === myStart) {
-          if (s.running) void aiService.stop().catch((e) => reportError('停止 AI 会话失败', e));
+        if (c.startSeq === myStart) {
+          if (s.running) void aiService.stop(cwd).catch((e) => reportError('停止 AI 会话失败', e));
           // stop 失败时它不会清 spinner；这里兜底
-          set({ starting: false });
+          patchRuntime(cwd, { starting: false });
         }
         return;
       }
-      if (aiStartSeq !== myStart) return; // 已有更新的启动/切换接手，不覆盖它的状态
-      set({
+      if (c.startSeq !== myStart) return; // 已有更新的启动接手，不覆盖它的状态
+      patchRuntime(cwd, {
         running: s.running,
         url: s.url,
         sessionCwd: s.cwd,
@@ -341,33 +436,62 @@ export const useAiStore = create<AiState>((set, get) => ({
         lastError: null,
         mcpEnabled: s.mcp.enabled,
         mcpError: s.mcp.error,
-        // 这里**不能**顺手清 pendingTarget：请求期间新记下的目标就存在这个字段里，
-        // 清掉会让下面的收敛分支永远读到 null，表现为"切项目后面板停在启动中"
-        // （sessionCwd 还是老项目 → runningHere=false，且没有自愈路径）
       });
     } catch (e) {
-      if (aiStartSeq !== myStart) return; // 已被更新的启动接手
-      if (aiStopSeq !== stopSeqAtStart) { set({ starting: false }); return; } // 已被 stop 取代
+      if (c.startSeq !== myStart) return; // 已被更新的启动接手
+      if (c.stopSeq !== stopSeqAtStart) { patchRuntime(cwd, { starting: false }); return; } // 已被 stop 取代
       const err = toAiError(e);
       // ai_cancelled = 启动被 stop / 更新请求打断（后端 epoch 自杀）：当正常路径，不展示错误。
       // 主判据是结构化 code；旧式字符串文案 `已取消...` 保留兜底（迁移期两端都认）。
       const cancelled = err.code === 'ai_cancelled' || err.summary.startsWith('已取消');
-      if (!cancelled) set({ lastError: err });
-      set({ starting: false, running: false, url: null, sessionCwd: null });
+      if (!cancelled) patchRuntime(cwd, { lastError: err });
+      patchRuntime(cwd, { starting: false, running: false, url: null, sessionCwd: null });
     }
-    if (aiStartSeq !== myStart || aiStopSeq !== stopSeqAtStart) return;
-    // 收敛：请求期间目标又变了 → 补一次最新目标的启动。cwd 与项目名都要比：
-    // 同一个项目目录换显示名同样需要重启会话（workspace 标题不同）
-    const pending = get().pendingTarget;
-    if (pending != null && (pending.cwd !== cwd || pending.name !== wantName)) {
-      set({ pendingTarget: null });
-      void get().ensureRunning(pending.cwd, pending.name);
+    if (c.startSeq !== myStart || c.stopSeq !== stopSeqAtStart) return;
+    // 收敛：请求期间同 cwd 的目标显示名变了 → 补一次最新名字的启动
+    const pending = c.pendingName;
+    if (pending !== undefined && pending !== wantName) {
+      c.pendingName = undefined;
+      void get().ensureRunning(cwd, pending);
+    }
+  },
+
+  refreshRuntime: async (cwd) => {
+    try {
+      const s = await aiService.status(cwd);
+      const cur = runtimeAt(get().runtimes, cwd);
+      if (cur.starting) return; // 启动在途中：以 start 返回为准，轮询别覆盖
+      const next = {
+        running: s.running,
+        url: s.running ? s.url : null,
+        sessionCwd: s.cwd,
+        mcpEnabled: s.mcp.enabled,
+        mcpError: s.mcp.error,
+      };
+      if (
+        cur.running === next.running
+        && cur.url === next.url
+        && cur.sessionCwd === next.sessionCwd
+        && cur.mcpEnabled === next.mcpEnabled
+        && cur.mcpError === next.mcpError
+      ) return;
+      patchRuntime(cwd, next);
+    } catch {
+      // 对账失败只是少一次刷新：下一次轮询 / 切换会自愈，不打扰用户
     }
   },
 
   setInstalling: (v) => set({ installing: v }),
 
-  setError: (e) => set({ lastError: e, starting: false }),
+  setError: (e) => {
+    const { currentCwd } = get();
+    if (currentCwd) patchRuntime(currentCwd, { lastError: e, starting: false });
+    else set({ lastError: e, starting: false });
+  },
+
+  clearRuntimes: () => {
+    set({ runtimes: {}, ...viewOf(EMPTY_RUNTIME) });
+  },
 }));
 
 /**

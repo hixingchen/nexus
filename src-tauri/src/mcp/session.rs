@@ -68,6 +68,8 @@ pub(crate) fn start_session(
     let server_project = project.clone();
     let server_token = token.clone();
     let server_cancel = cancel.clone();
+    // cwd 是借用的 &str，不能带进 'static 的后台任务：注入槽位的键先算成 String
+    let injection_key = crate::core::ai::cwd_key(cwd);
     // 句柄不参与生命周期（关停由 cancel 控制）；绑定到 `_` 前缀变量，避免
     // clippy 把"丢弃 future"误判成漏掉 await。
     let _server_task = tauri::async_runtime::spawn(async move {
@@ -92,17 +94,22 @@ pub(crate) fn start_session(
                 Default::default(),
                 config,
             );
-        // 自检结果槽位随服务存活：会话结束（或换目录重建）即丢弃。
-        // 同一个 Arc 也挂进 AppState.ai_injection（「本轮注入」查看入口用）——共享而非副本，
-        // `/ai/edited` 写入后查看端立刻看到；新会话开始会覆盖掉旧会话的槽位。
+        // 自检结果槽位随服务存活：会话结束（或重建）即丢弃。
+        // 同一个 Arc 也挂进 AppState.ai_injection（按 cwd 分槽，「本轮注入」查看入口用）——
+        // 共享而非副本，`/ai/edited` 写入后查看端立刻看到；同 cwd 新会话覆盖旧槽位，
+        // 别的项目的槽位互不影响（多项目会话并存）。
         let self_check_slot = SelfCheckSlot::default();
         {
             let state = server_app.state::<crate::AppState>();
+            let key = injection_key;
             if let Ok(mut injection) = state.ai_injection.lock() {
-                *injection = Some(crate::mcp::AiInjectionSlot {
-                    project_id: server_project.as_ref().map(|p| p.id.clone()),
-                    self_check: self_check_slot.clone(),
-                });
+                injection.insert(
+                    key,
+                    crate::mcp::AiInjectionSlot {
+                        project_id: server_project.as_ref().map(|p| p.id.clone()),
+                        self_check: self_check_slot.clone(),
+                    },
+                );
             };
         }
         let ai_state = (server_app.clone(), server_project.clone(), self_check_slot);

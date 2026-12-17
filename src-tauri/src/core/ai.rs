@@ -36,6 +36,12 @@ fn norm_path(p: &str) -> String {
     p.trim_end_matches(['/', '\\']).replace('\\', "/").to_lowercase()
 }
 
+/// 多项目会话池的键：同一目录的不同写法（斜杠 / 大小写 / 尾斜杠）归到同一个键。
+/// `AppState.ai` / `ai_epochs` / `mcp_error` / `ai_injection` 都以它为键。
+pub(crate) fn cwd_key(cwd: Option<&str>) -> String {
+    cwd.map(|c| norm_path(c.trim())).unwrap_or_default()
+}
+
 /// ISO-8601 UTC 毫秒时间（与 dsh workspace.json 的 createdAt/updatedAt 格式一致）
 fn iso_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -2098,5 +2104,15 @@ mod tests {
             text
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 会话池的键：同一目录的不同写法必须归到同一个键（否则会开两份会话）。
+    #[test]
+    fn cwd_key_normalizes_slashes_case_and_trailing_sep() {
+        assert_eq!(cwd_key(Some("D:/work/Proj/")), "d:/work/proj");
+        assert_eq!(cwd_key(Some("d:\\work\\proj")), "d:/work/proj");
+        assert_eq!(cwd_key(Some("  D:/Work/Proj///  ")), "d:/work/proj");
+        assert_eq!(cwd_key(None), "");
+        assert_eq!(cwd_key(Some("")), "");
     }
 }

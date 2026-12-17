@@ -51,19 +51,20 @@ pub struct AppState {
     /// 搜索代数：每次发起内容搜索递增，正在跑的旧搜索据此尽早退出
     /// （Arc 是为了能把它克隆进 spawn_blocking 的闭包）
     pub search_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// 内嵌 dsh web（AI 助手 iframe 会话）；None = 未运行
-    pub ai: std::sync::Mutex<Option<AiSession>>,
-    /// 会话代数：每次 start/stop 递增，启动中的进程据此识别「被取代」并自杀
-    pub ai_epoch: std::sync::atomic::AtomicU64,
-    /// 本次 AI 会话的 MCP 工具服务不可用原因（None = 可用或尚未启动）。
+    /// 多项目 AI 会话池：key = `core::ai::cwd_key(cwd)`（每个项目目录各一个 dsh 进程 + MCP 服务）。
+    /// 同一时刻可运行多个项目的会话；切项目不停止别的会话。
+    pub ai: std::sync::Mutex<std::collections::HashMap<String, AiSession>>,
+    /// 每个 cwd 的启动代数：同一 cwd 的 start/stop 用它取消在途启动（不同 cwd 互不影响）
+    pub ai_epochs: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// 每个 cwd 的 MCP 工具服务不可用原因（不存在 = 可用或尚未启动）。
     ///
     /// 工具服务起不来**不能阻塞 dsh 启动**（仍可正常聊天），但也不能静默：
     /// 前端按这个原因显示「AI 操作能力不可用」。
-    pub mcp_error: std::sync::Mutex<Option<String>>,
-    /// 当前 AI 会话的「本轮注入」状态：会话绑定项目 + 自检结果槽位（与 `/ai/knowledge`
+    pub mcp_error: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// 每个 cwd 的「本轮注入」状态：会话绑定项目 + 自检结果槽位（与 `/ai/knowledge`
     /// 共享同一个 Arc）。只供查看入口读取；会话开始/停止时由 `mcp::start_session` /
-    /// `commands::ai::stop_current_session` 维护。
-    pub ai_injection: std::sync::Mutex<Option<crate::mcp::AiInjectionSlot>>,
+    /// `commands::ai` 维护。
+    pub ai_injection: std::sync::Mutex<std::collections::HashMap<String, crate::mcp::AiInjectionSlot>>,
     /// 通过快捷方式/文件夹拖入打开、等待前端消费的目录。
     ///
     /// 路径只由后端采集（OS 拖放事件 / argv），前端只能消费，不能传任意路径。
@@ -85,9 +86,9 @@ pub(crate) fn cleanup_resources(state: &AppState) {
     state.process_mgr.stop_all();
     log::info!("[nexus] 清理: 服务进程已停止 ({:.0}ms)", start.elapsed().as_millis());
 
-    // 2. 停止 AI 会话（dsh web；Job Object 兜底应用崩溃场景）
+    // 2. 停止全部 AI 会话（每个项目一个 dsh web；Job Object 兜底应用崩溃场景）
     if let Ok(mut h) = state.ai.lock() {
-        if let Some(mut s) = h.take() {
+        for (_, mut s) in h.drain() {
             log::info!("[nexus] 清理: 停止 dsh web (pid={})", s.pid);
             s.stop();
         }
@@ -420,10 +421,10 @@ pub fn run() {
             paths: crate::core::paths::PathAllowlist::new(),
             tool_cmds: crate::core::tool_cmd_table::ToolCmdTable::new(),
             project_start: crate::core::start_control::ProjectStartControl::default(),
-            ai: std::sync::Mutex::new(None),
-            ai_epoch: std::sync::atomic::AtomicU64::new(0),
-            mcp_error: std::sync::Mutex::new(None),
-            ai_injection: std::sync::Mutex::new(None),
+            ai: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ai_epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            mcp_error: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ai_injection: std::sync::Mutex::new(std::collections::HashMap::new()),
             search_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // 冷启动（快捷方式/桌面拖入）：文件夹作为 argv 传入，前端 ready 后消费
             pending_open_paths: std::sync::Mutex::new(crate::commands::app::dirs_from_args(
