@@ -131,6 +131,36 @@ pub async fn ai_status(app: AppHandle, cwd: Option<String>) -> Result<AiStatus, 
     }).await.map_err(|e| format!("查询 AI 会话状态任务失败: {}", e))?
 }
 
+/// 「切换 AI 会话」入口用：列出当前所有在跑会话的 cwd。
+///
+/// 为什么不能只靠前端 `runtimes`：前端重载（HMR / WebView2 渲染进程重启）后内存状态清空，
+/// 而后端 dsh 会话仍在跑——不查一次本接口，切换列表会漏掉没访问过的后台项目。
+#[derive(Clone, Serialize)]
+pub struct AiRunningSession {
+    pub cwd: Option<String>,
+}
+
+#[tauri::command]
+pub async fn ai_sessions(app: AppHandle) -> Result<Vec<AiRunningSession>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut h = state
+            .ai
+            .lock()
+            .map_err(|e| format!("获取 AI 会话锁失败: {}", e))?;
+        let mut out = Vec::new();
+        for s in h.values_mut() {
+            // 只报活着的：已退出但没被清理的槽位不该出现在「开着」的列表里
+            if s.alive() {
+                out.push(AiRunningSession { cwd: s.cwd.clone() });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("查询 AI 会话列表任务失败: {}", e))?
+}
+
 /// 每个 cwd 的启动代数：+1 并返回新值。同一 cwd 的 start/stop 用它取消在途启动
 /// （不同 cwd 互不影响——多项目会话可以同时启动）。
 fn bump_epoch(state: &AppState, key: &str) -> Result<u64, String> {

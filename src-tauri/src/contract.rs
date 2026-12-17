@@ -9,7 +9,7 @@
 //! `rename_all`）不会有任何编译或类型错误，前端只会在运行时拿到 `undefined`——
 //! 这类故障在界面上表现为"某个字段莫名其妙是空的"，很难定位。这里把字段名钉住。
 
-use crate::commands::ai::{AiMcpStatus, AiRuntimeStatus, AiStatus, DshVersionInfo};
+use crate::commands::ai::{AiMcpStatus, AiRunningSession, AiRuntimeStatus, AiStatus, DshVersionInfo};
 use crate::commands::ai_rules::{AiRulesHistoryDetail, AiRulesHistoryItem, AiRulesView};
 use crate::core::ai::DshProbe;
 use crate::core::knowledge::{ExportedKnowledge, KnowledgeImportResult, ProjectKnowledge};
@@ -115,6 +115,9 @@ fn test_response_dtos_are_snake_case() {
     );
     // MCP 工具服务状态：界面据此显示「AI 操作能力不可用」及原因
     assert_eq!(keys_of(&status.mcp), sorted(&["enabled", "error"]));
+    // 「切换 AI 会话」列表：后端只回 cwd（项目名/状态由前端拼）
+    let running = AiRunningSession { cwd: Some("D:/work/x".into()) };
+    assert_eq!(keys_of(&running), sorted(&["cwd"]));
 
     // AI 规则（设置 > AI 规则）：内容 + 同步状态都要原样到前端；
     // history 列表的预览字段被截断展示，但字段名同样钉住。
@@ -1139,7 +1142,8 @@ fn scan_ipc_structs() -> IpcStructs {
 /// 提到模块级是为了让**请求侧**那条守卫也能看见它（ARCH-21）：同一批结构体（`Service`/
 /// `Project`/…）两个方向都 derive，请求侧清单里不必重列一遍。
 const COVERED_RESPONSE: &[&str] = &[
-        "AiStatus", "AiMcpStatus", "DshVersionInfo", "AppPaths",
+        // AiRunningSession = 「切换 AI 会话」列表项（ai_sessions 返回值，只带 cwd）
+        "AiStatus", "AiMcpStatus", "AiRunningSession", "DshVersionInfo", "AppPaths",
         // 文件夹拖入/快捷方式参数 → 创建或定位项目（`take_pending_projects` 返回值）
         "OpenedProject", "OpenProjectsResult",
         "ServiceDraftPayload", "NexusDataChanged", "ConfirmRequest",

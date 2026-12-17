@@ -58,6 +58,8 @@ aiService.status = async (cwd) => {
   };
 };
 
+aiService.sessions = async () => [...sessions.keys()].map((cwd) => ({ cwd }));
+
 function reset(): void {
   sessions.clear();
   startCalls.length = 0;
@@ -76,6 +78,8 @@ function reset(): void {
     mcpEnabled: false,
     mcpError: null,
     runtimes: {},
+    enabled: {},
+    liveCwds: [],
   });
 }
 
@@ -220,4 +224,60 @@ test('隐藏面板（×）不改启用记忆：切走再切回保持关，但后
   assert.equal(st().running, true, '但 A 的会话没停（后台继续跑）');
   assert.equal(sessions.has(A), true);
   assert.deepEqual(stopCalls, [], '全程没有停止任何会话');
+});
+
+test('「切换 AI 会话」：已停但启用过的项目，点了会切过去并重新拉起', async () => {
+  reset();
+  const A = 'C:/switch/proj-a';
+  const B = 'C:/switch/proj-b';
+  const st = () => useAiStore.getState();
+  st().switchProject(A, '项目A');
+  await settle();
+  st().togglePanel();
+  await settle(); // A 启用并运行
+  st().switchProject(B, '项目B');
+  await settle();
+  st().togglePanel();
+  await settle(); // B 启用并运行
+  assert.equal(st().enabled[B], true, '启用 B 记入 enabled');
+  assert.deepEqual([...st().liveCwds].sort(), [A, B].sort(), 'liveCwds 来自 ai_sessions');
+
+  // 模拟 dsh 升级：后端停掉全部会话并广播 ai-sessions-reset（clearRuntimes + 刷新 liveCwds）
+  sessions.clear();
+  st().clearRuntimes();
+  await st().refreshLiveSessions();
+  assert.equal(st().running, false);
+  assert.equal(st().enabled[B], true, '升级后启用记忆还在 → 列表里 B 应显示「已停止」');
+  assert.deepEqual(st().liveCwds, []);
+
+  // 在切换器里点 B（= markAiOpen + 选中项目）：切过去并自动打开面板、重新拉起
+  st().markAiOpen(B);
+  st().switchProject(B, '项目B');
+  assert.equal(st().panelOpen, true, '点「已停止」的会话应直接打开面板');
+  await settle();
+  assert.equal(st().running, true);
+  assert.equal(sessions.has(B), true, '已停止的会话被重新拉起');
+});
+
+test('refreshLiveSessions：页面重载后能从后端发现没访问过的在跑会话', async () => {
+  reset();
+  const A = 'C:/live/proj-a';
+  const B = 'C:/live/proj-b';
+  const st = () => useAiStore.getState();
+  // 后端已有 A、B 两个会话（前端 runtimes / enabled 都是空的，模拟页面重载后）
+  sessions.set(A, 'http://localhost:39900/live-a');
+  sessions.set(B, 'http://localhost:39900/live-b');
+  await st().refreshLiveSessions();
+  assert.deepEqual([...st().liveCwds].sort(), [A, B].sort());
+  assert.equal(st().runtimes[A], undefined, '只有 liveCwds，没有逐项目运行态');
+});
+
+test('markAiOpen：只改启用/显隐记忆，不改当前项目', async () => {
+  reset();
+  const A = 'C:/mark/proj-a';
+  const st = () => useAiStore.getState();
+  st().markAiOpen(A);
+  assert.equal(st().enabled[A], true);
+  assert.equal(st().currentCwd, null);
+  // 随后 switchProject 才会真正切过去并打开面板（见上一条用例）
 });

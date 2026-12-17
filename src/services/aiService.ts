@@ -73,6 +73,11 @@ interface AiStatus {
   mcp: { enabled: boolean; error: string | null };
 }
 
+/** 在跑的 AI 会话摘要（`ai_sessions`；「切换 AI 会话」列表用） */
+export interface AiRunningSession {
+  cwd: string | null;
+}
+
 /** 这一对路径是哪来的（与后端 `RuntimeSource` 的 serde 表示一致） */
 export type RuntimeSource = 'manual' | 'private';
 
@@ -194,9 +199,11 @@ export const aiService = {
    */
   start: (cwd: string | null, name: string | null = null) =>
     invoke<AiStatus>('ai_start', { cwd, name }),
-  /** 停止某个项目的会话（只停该 cwd；多项目会话池里别的项目继续跑；cwd 省略 = 停全部） */
-  stop: (cwd?: string | null) => invoke<void>('ai_stop', { cwd: cwd ?? null }),
-  /** 「本轮注入」查看：当前项目下一轮注入给 AI 的全文 + 规则版本概要 */
+    /** 停止某个项目的会话（只停该 cwd；多项目会话池里别的项目继续跑；cwd 省略 = 停全部） */
+    stop: (cwd?: string | null) => invoke<void>('ai_stop', { cwd: cwd ?? null }),
+    /** 列出当前在跑会话的 cwd（切换列表用；前端重载后仍能发现后台会话） */
+    sessions: () => invoke<AiRunningSession[]>('ai_sessions'),
+    /** 「本轮注入」查看：当前项目下一轮注入给 AI 的全文 + 规则版本概要 */
   getInjectionPreview: (projectId: string) =>
     invoke<AiInjectionPreview>('get_ai_injection_preview', { projectId }),
   /** 查询 dsh 当前版本与 npm 最新版（联网） */

@@ -56,11 +56,18 @@ function aiOnOf(cwd: string): boolean {
   return aiOnCache.get(cwd) ?? false;
 }
 
-/** 同步记缓存（仅内存，不持久化） */
+/** 同步记缓存（仅内存，不持久化）；同时镜像到 store.enabled 供「切换 AI 会话」列表响应 */
 function rememberAiOn(cwd: string | null, on: boolean) {
   if (!cwd) return;
   if (!aiOnCache.has(cwd)) capMap(aiOnCache, MAX_AI_PROJECT_MEMORY);
   aiOnCache.set(cwd, on);
+  if ((useAiStore.getState().enabled[cwd] === true) === on) return;
+  useAiStore.setState((s) => {
+    const enabled = { ...s.enabled };
+    if (on) enabled[cwd] = true;
+    else delete enabled[cwd];
+    return { enabled };
+  });
 }
 
 /** 同步读某项目上次的面板显隐（本次运行内没开过 → false） */
@@ -205,6 +212,13 @@ interface AiState {
   mcpError: string | null;
   /** 多项目 AI 运行态（key = cwd）；顶层 running/url/... 是当前项目的那一份镜像 */
   runtimes: Record<string, AiProjectRuntime>;
+  /**
+   * 启用过 AI 的项目（cwd → true；仅本次运行内记忆，镜像模块级 `aiOnCache`）。
+   * 供「切换 AI 会话」列表响应式读取——`aiOnCache` 是普通 Map，单独读它不会触发重渲染。
+   */
+  enabled: Record<string, boolean>;
+  /** 后端在跑会话的 cwd 列表（`ai_sessions` 查询结果；页面重载后仍能发现没访问过的后台会话） */
+  liveCwds: string[];
 
   /**
    * 直接写入错误（供面板在**非启动路径**上展示失败：准备/重装运行时、升级 dsh）。
@@ -231,6 +245,10 @@ interface AiState {
   refreshRuntime: (cwd: string) => Promise<void>;
   /** 运行时级操作（升级 / 安装 / 卸载 / 切换运行时）会停掉全部会话 → 清空所有项目的运行态镜像 */
   clearRuntimes: () => void;
+  /** 与后端对齐「在跑会话」列表（挂载 / 切换 / 打开切换器时调；失败保留上次结果） */
+  refreshLiveSessions: () => Promise<void>;
+  /** 「切换 AI 会话」入口：把目标项目标记为已启用 + 面板待打开（随后的 switchProject 据此自动开面板并确保会话在跑） */
+  markAiOpen: (cwd: string) => void;
   setInstalling: (v: boolean) => void;
 }
 
@@ -271,6 +289,8 @@ export const useAiStore = create<AiState>((set, get) => ({
   mcpEnabled: false,
   mcpError: null,
   runtimes: {},
+  enabled: {},
+  liveCwds: [],
 
   bootstrap: async () => {
     // 只恢复拖拽宽度。AI 启用记忆已改为「仅本次运行内」：旧版本遗留在布局库的
@@ -291,7 +311,9 @@ export const useAiStore = create<AiState>((set, get) => ({
       // 布局库读失败：宽度用默认；记忆本就为空（本次运行尚未启用过任何项目）
     }
     // 注：不再在 bootstrap 里查「某个会话」（多项目会话池）。每个项目的运行态由
-    // switchProject 的 refreshRuntime 与面板轮询对齐——重载后切到哪个项目就查哪个 cwd。
+    // switchProject 的 refreshRuntime 与面板轮询对齐——重载后切到哪个项目就查哪个 cwd；
+    // 但「切换 AI 会话」列表需要知道**所有**在跑会话（页面重载后本进程没访问过的项目也要能列出）。
+    void get().refreshLiveSessions();
   },
 
   switchProject: (cwd, name) => {
@@ -326,6 +348,8 @@ export const useAiStore = create<AiState>((set, get) => ({
       panelOpen: willOpen,
       lastError: willOpen ? null : next.lastError,
     });
+    // 切换可能伴随会话启停（如用切换器恢复一个已停止的项目）：顺手对齐「在跑会话」列表
+    void get().refreshLiveSessions();
     if (!cwd) return;
     // 只查不启：与后端对齐该项目的真实会话状态（重载后 / 后台会话崩溃时恢复图标亮暗）
     void get().refreshRuntime(cwd);
@@ -394,6 +418,7 @@ export const useAiStore = create<AiState>((set, get) => ({
       mcpEnabled: false, mcpError: null,
     });
     if (get().currentCwd === currentCwd) set({ panelOpen: false });
+    void get().refreshLiveSessions(); // 列表里去掉刚停掉的这个项目
   },
 
   setPanelWidth: (width) => {
@@ -440,6 +465,8 @@ export const useAiStore = create<AiState>((set, get) => ({
         mcpEnabled: s.mcp.enabled,
         mcpError: s.mcp.error,
       });
+      // 新会话起来了 → 对齐「在跑会话」列表（不依赖 runtime 的全局发现：重载/切换器都读它）
+      void get().refreshLiveSessions();
     } catch (e) {
       if (c.startSeq !== myStart) return; // 已被更新的启动接手
       if (c.stopSeq !== stopSeqAtStart) { patchRuntime(cwd, { starting: false }); return; } // 已被 stop 取代
@@ -493,7 +520,26 @@ export const useAiStore = create<AiState>((set, get) => ({
   },
 
   clearRuntimes: () => {
-    set({ runtimes: {}, ...viewOf(EMPTY_RUNTIME) });
+    set({ runtimes: {}, liveCwds: [], ...viewOf(EMPTY_RUNTIME) });
+  },
+
+  refreshLiveSessions: async () => {
+    try {
+      const list = await aiService.sessions();
+      set({
+        liveCwds: list
+          .map((s) => s.cwd)
+          .filter((c): c is string => typeof c === 'string' && c.length > 0),
+      });
+    } catch (e) {
+      // 对账失败保留上次列表（切换器仍能按 runtimes/enabled 展示）；留一条控制台线索
+      console.warn('查询 AI 在跑会话列表失败:', e);
+    }
+  },
+
+  markAiOpen: (cwd) => {
+    rememberAiOn(cwd, true);
+    rememberPanelOpen(cwd, true);
   },
 }));
 

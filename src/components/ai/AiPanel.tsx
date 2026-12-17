@@ -18,6 +18,7 @@ import {
 import { reportError } from '../../utils/error';
 import { showNotification } from '../ui/Toast';
 import { RobotIcon } from './RobotIcon';
+import { AiSessionSwitcher } from './AiSessionSwitcher';
 import { UpdateControl } from './UpdateControl';
 import { DshUpdateBanner } from './DshUpdateBanner';
 import { AiErrorCard } from './AiErrorCard';
@@ -32,6 +33,8 @@ interface AiPanelProps {
   projectName: string | null;
   /** 当前项目 id（「本轮注入」查看入口用；null = 未选项目） */
   projectId: string | null;
+  /** 「切换 AI 会话」里选项目：与点击左侧项目列表同一条选中路径（MainLayout 的 selectedProject* state） */
+  onSelectProject: (p: { id: string; name: string; path: string }) => void;
 }
 
 /** 左缘细分隔条宽度（DOM） */
@@ -204,7 +207,7 @@ function createBoundsSync(wv: Webview): BoundsSync {
  * - 宽度单一事实来源：静止期 = store.panelWidth（持久化）；拖拽期 = 手动宽度 ref。
  *   React 渲染统一从 ref 取「当前事实」，任何中间渲染都不会用手动宽度打架
  */
-export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
+export function AiPanel({ cwd, projectName, projectId, onSelectProject }: AiPanelProps) {
   const panelOpen = useAiStore((s) => s.panelOpen);
   const panelWidth = useAiStore((s) => s.panelWidth);
   const url = useAiStore((s) => s.url);
@@ -482,7 +485,11 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     let alive = true;
-    void listen('ai-sessions-reset', () => { useAiStore.getState().clearRuntimes(); })
+    void listen('ai-sessions-reset', () => {
+      const st = useAiStore.getState();
+      st.clearRuntimes();
+      void st.refreshLiveSessions();
+    })
       .then((fn) => { if (alive) unlisten = fn; else fn(); })
       .catch(() => { /* 订阅失败：切换项目时的 refreshRuntime 仍会对账纠正 */ });
     return () => { alive = false; unlisten?.(); };
@@ -941,6 +948,8 @@ export function AiPanel({ cwd, projectName, projectId }: AiPanelProps) {
               </span>
             )}
           </span>
+          {/* 开着 AI 的项目不止一个时出现：查看哪些项目的 AI 开着，点一行切过去（安装中不给切） */}
+          {!installing && <AiSessionSwitcher currentCwd={cwd} onSelectProject={onSelectProject} />}
           <button
             className="w-6 h-6 flex items-center justify-center rounded text-nexus-muted hover:text-nexus-text hover:bg-nexus-hover/60"
             title="查看本轮注入给 AI 的内容（现场摘要 / 上轮自检 / 知识目录 / 规则版本）"

@@ -511,6 +511,7 @@ pub fn run() {
             commands::layout::reset_layout,
             commands::editor::set_project_root,
             commands::ai::ai_status,
+            commands::ai::ai_sessions,
             commands::ai::ai_start,
             commands::ai::ai_stop,
             commands::ai::get_ai_injection_preview,

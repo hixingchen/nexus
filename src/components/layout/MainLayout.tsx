@@ -587,7 +587,16 @@ export function MainLayout() {
           {mainContent}
         </div>
         {/* AI 助手面板：布局一列，不遮挡内容区；projectName 同步为 dsh 工作区标题 */}
-      <AiPanel cwd={selectedProjectPath} projectName={selectedProjectName} projectId={selectedProjectId} />
+      <AiPanel
+        cwd={selectedProjectPath}
+        projectName={selectedProjectName}
+        projectId={selectedProjectId}
+        onSelectProject={(p) => {
+          setSelectedProjectId(p.id);
+          setSelectedProjectName(p.name);
+          setSelectedProjectPath(p.path);
+        }}
+      />
       </div>
       <RestartConfirm />
       {/* 粘贴同名冲突弹框：**全局只挂一份**——放 FileTree 里会随"项目树 + 每个服务树"各挂一个，
