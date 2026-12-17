@@ -25,9 +25,14 @@ const AI_ON_KEY_PREFIX = 'ai_on_';
 // 用户没点过机器人头，面板就不该自己弹出来。
 //
 // 两条记忆分开存（会话归属 ≠ 面板显隐）：
-// - aiOnCache：本项目是否占用 AI 会话（全局唯一占用制，决定切回是否重启/接管会话）
+// - aiOnCache：本项目是否启用过 AI（**每个项目独立记忆**，启用 B 不再清掉 A；
+//   决定切回该项目时是否自动恢复）
 // - aiPanelCache：本项目面板上次是开着还是关着（关面板只是隐藏，会话照跑，但
 //   "关着"也要跟着项目走——关掉面板再切走，切回来不该自己弹开）
+//
+// 物理上同一时刻仍只有一个 dsh 会话（后端 `AppState.ai` 单槽）：多个项目各自保留
+// "启用过"的记忆；切到哪个启用过的项目，ensureRunning 就让唯一的 dsh 切到它
+// （同目录复用，目录变则停旧起新）。
 
 const aiOnCache = new Map<string, boolean>();
 const aiPanelCache = new Map<string, boolean>();
@@ -80,20 +85,6 @@ function rememberPanelOpen(cwd: string | null, open: boolean) {
   aiPanelCache.set(cwd, open);
 }
 
-/**
- * AI 会话全局唯一「占用制」：启用项目 X 时，把所有其它项目的开启记忆清零。
- * 语义：一个项目用 AI 图标打开 = 占用会话，其它项目随之关闭（进程被停，
- * 记忆也被清）——切回它们时面板关闭、图标熄灭，需再点图标才启用。
- * 只清「会话占用」记忆，不动各项目的面板显隐偏好（那是用户自己的开关心意）。
- * 记忆仅本次运行内有效（缓存驱动），启动时缓存为空 = 全部未启用
- */
-function occupyAiOn(cwd: string) {
-  for (const [key, on] of aiOnCache) {
-    if (on && key !== cwd) rememberAiOn(key, false);
-  }
-  rememberAiOn(cwd, true);
-}
-
 interface AiState {
   /** 面板是否显示（当前项目的展示状态） */
   panelOpen: boolean;
@@ -141,8 +132,8 @@ interface AiState {
 
   /** 挂载引导：载入上次拖拽宽度 + 清理旧版本遗留的 AI 记忆行（记忆本身仅本次运行内） */
   bootstrap: () => Promise<void>;
-  /** 切换项目：应用目标项目记忆——本项目占用会话且上次面板是开着的 → 自动恢复；
-      否则面板关（同步判定，无异步窗口） */
+  /** 切换项目：应用目标项目记忆——本项目启用过 AI 且上次面板是开着的 → 自动恢复
+      （唯一的 dsh 随之切到本项目）；否则面板关（同步判定，无异步窗口） */
   switchProject: (cwd: string | null, name: string | null) => void;
   /** 机器人头按钮：开→启用本项目 AI；关→隐藏面板（会话保留，图标仍亮；记下"关着"） */
   togglePanel: () => void;
@@ -245,7 +236,7 @@ export const useAiStore = create<AiState>((set, get) => ({
       set({ panelOpen: true, lastError: null });
       void get().ensureRunning(cwd, nextName);
     } else {
-      // 未占用会话，或上次离开时面板是关着的 → 面板保持关（不覆盖显隐记忆：
+      // 本项目没启用过 AI，或上次离开时面板是关着的 → 面板保持关（不覆盖显隐记忆：
       // 记忆只由用户动作改写，切项目本身不该改偏好）
       set({ panelOpen: false, lastError: null });
     }
@@ -254,12 +245,12 @@ export const useAiStore = create<AiState>((set, get) => ({
   togglePanel: () => {
     const { panelOpen, currentCwd, currentName } = get();
     if (panelOpen) {
-      // 关闭 = 隐藏：会话与进程保留（图标仍亮），占用记忆保持；只记下"本项目面板关着"
+      // 关闭 = 隐藏：会话与进程保留（图标仍亮），启用记忆保持；只记下"本项目面板关着"
       rememberPanelOpen(currentCwd, false);
       set({ panelOpen: false });
     } else {
       if (!currentCwd) return; // 未选项目不启用
-      occupyAiOn(currentCwd); // 占用：清其它项目记忆 + 写本项目
+      rememberAiOn(currentCwd, true); // 每项目独立：只记本项目（不再清其它项目）
       rememberPanelOpen(currentCwd, true);
       set({ panelOpen: true, lastError: null });
       void get().ensureRunning(currentCwd, currentName);
@@ -271,7 +262,7 @@ export const useAiStore = create<AiState>((set, get) => ({
     const { currentCwd, currentName } = get();
     if (open) {
       if (!currentCwd) return;
-      occupyAiOn(currentCwd); // 占用：清其它项目记忆 + 写本项目
+      rememberAiOn(currentCwd, true); // 每项目独立：只记本项目（不再清其它项目）
       rememberPanelOpen(currentCwd, true);
       set({ panelOpen: true, lastError: null });
       void get().ensureRunning(currentCwd, currentName);
