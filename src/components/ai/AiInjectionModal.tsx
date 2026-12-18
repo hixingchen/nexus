@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Modal } from '../ui/Modal';
+import { MarkdownContent } from '../ui/MarkdownContent';
 import { aiService, type AiInjectionPreview } from '../../services/aiService';
 import { reportError, toMessage } from '../../utils/error';
 
@@ -23,9 +24,12 @@ export function AiInjectionModal({ open, projectId, onClose }: Props) {
   const [data, setData] = useState<AiInjectionPreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 默认用 Markdown 预览（标题/列表/表格好读）；排查「AI 实际收到的原文」时切到原文 */
+  const [view, setView] = useState<'preview' | 'source'>('preview');
 
   useEffect(() => {
     if (!open) return;
+    setView('preview');
     if (!projectId) {
       setData(null);
       setError(null);
@@ -68,21 +72,42 @@ export function AiInjectionModal({ open, projectId, onClose }: Props) {
           <div className="flex-1 flex items-center justify-center text-nexus-muted">正在读取…</div>
         ) : data ? (
           <>
-            <div className="flex-shrink-0 text-nexus-muted leading-relaxed">
-              <span className="text-nexus-text">{data.project_name}</span> · 共{' '}
-              <span className="text-nexus-text tabular-nums">{data.total_chars}</span> 字符
-              <span className="text-nexus-muted/70">
-                （现场 {partCount(data.scene)} · 上轮自检 {partCount(data.self_check)} · 知识目录 {partCount(data.knowledge)}）
-              </span>
-              <div className="text-[10px] text-nexus-muted/60 mt-0.5">
-                与 /ai/knowledge 同源：dsh 每轮组装提示时拉取的就是这份全文（现场摘要与知识目录按当前状态重建；
-                自检为当前项目会话的上一轮结果，没有则省略）。
+            <div className="flex-shrink-0 flex items-start justify-between gap-3">
+              <div className="min-w-0 text-nexus-muted leading-relaxed">
+                <span className="text-nexus-text">{data.project_name}</span> · 共{' '}
+                <span className="text-nexus-text tabular-nums">{data.total_chars}</span> 字符
+                <span className="text-nexus-muted/70">
+                  （现场 {partCount(data.scene)} · 上轮自检 {partCount(data.self_check)} · 知识目录 {partCount(data.knowledge)}）
+                </span>
+                <div className="text-[10px] text-nexus-muted/60 mt-0.5">
+                  与 /ai/knowledge 同源：dsh 每轮组装提示时拉取的就是这份全文（现场摘要与知识目录按当前状态重建；
+                  自检为当前项目会话的上一轮结果，没有则省略）。
+                </div>
+              </div>
+              <div className="inline-flex overflow-hidden rounded-md border border-nexus-border flex-shrink-0">
+                {(['preview', 'source'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={view === m}
+                    className={`px-2 py-0.5 text-[10.5px] transition-colors ${
+                      view === m
+                        ? 'bg-nexus-accent/15 text-nexus-accent'
+                        : 'text-nexus-muted hover:bg-nexus-hover/40 hover:text-nexus-text'
+                    }`}
+                    onClick={() => setView(m)}
+                  >{m === 'preview' ? '预览' : '原文'}</button>
+                ))}
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-auto rounded-md border border-nexus-border bg-nexus-editor px-3 py-2">
+            <div className={`flex-1 min-h-0 overflow-auto rounded-md border border-nexus-border bg-nexus-editor ${
+              view === 'preview' ? 'px-4 py-3' : 'px-3 py-2'
+            }`}>
               {data.text.trim() === '' ? (
                 <p className="text-nexus-muted">当前没有可注入的内容（无运行服务、无自检、无知识条目）。</p>
+              ) : view === 'preview' ? (
+                <MarkdownContent markdown={data.text} />
               ) : (
                 <pre className="text-[11px] leading-relaxed text-nexus-text whitespace-pre-wrap break-all font-mono">{data.text}</pre>
               )}
