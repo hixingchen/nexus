@@ -20,4 +20,5 @@ pub mod service;
 pub mod service_workflow;
 pub mod template_io;
 pub mod tools;
+pub mod tree_watcher;
 pub mod watcher;

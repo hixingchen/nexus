@@ -472,6 +472,9 @@ fn test_response_dtos_are_snake_case() {
         changes: vec![],
     };
     assert_eq!(keys_of(&event), sorted(&["project_id", "project_name", "changes"]));
+    // 文件树监听事件（set_tree_watch_dirs → tree-dir-changed）
+    let tree_event = crate::core::tree_watcher::TreeDirsChanged { dirs: vec![], resync: false };
+    assert_eq!(keys_of(&tree_event), sorted(&["dirs", "resync"]));
 
     // 文本搜索
     let item = SearchResultItem {
@@ -1173,7 +1176,7 @@ const COVERED_RESPONSE: &[&str] = &[
         // 端口冲突（启动前预检 + 失败卡片）：PID/进程名/路径都要原样到前端
         "PortConflict", "PortOccupant",
         "SearchResultItem", "SearchResponse",
-        "FileChangeEvent", "FileChange", "JarEntryInfo",
+        "FileChangeEvent", "FileChange", "TreeDirsChanged", "JarEntryInfo",
         "LogLine", "FailedService", "ServiceLogBatchPayload",
         // 崩溃自动重启通知（`service-auto-restart` 事件）
         "AutoRestartNotice",

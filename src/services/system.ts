@@ -185,6 +185,14 @@ export function listDirectory(path: string) {
 }
 
 /**
+ * 用 `paths` 替换「文件树监听目录」集合：只监听这些目录的**直接子项**（非递归）。
+ * 只在文件树展开期间由 `services/treeWatch.ts` 调用；失败时由它静默上报，不打断树。
+ */
+export function setTreeWatchDirs(paths: string[]) {
+  return invoke<number>('set_tree_watch_dirs', { paths });
+}
+
+/**
  * 把系统剪贴板里的文件粘贴到目标目录。**两阶段**：
  *
  * - `conflictPolicy` 为空 = 探测（后端**一个字节都不落盘**）：有同名冲突就回

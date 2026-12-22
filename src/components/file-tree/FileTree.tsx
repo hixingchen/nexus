@@ -21,6 +21,7 @@ import { remapPath, tabsUnderPath } from '../../utils/editorTabs';
 import { NameEntryModal } from './NameEntryModal';
 import { copyText } from '../../utils/clipboard';
 import { pickRevealTarget, REVEAL_PRIORITY, type RevealTarget } from '../../utils/fileTree';
+import { subscribeTreeDir } from '../../services/treeWatch';
 import type { FileEntry } from '../../types/file';
 
 /**
@@ -100,6 +101,24 @@ const RENAME_ICON = (
 );
 /** 目录展开时初始渲染条数，超出后显示"加载更多" */
 const INITIAL_RENDER_LIMIT = 200;
+
+/**
+ * 目录列表是否与上一次相同（只比树行真正用来渲染的字段）。
+ *
+ * 实时刷新会在文件保存时被触发；`list_directory` 返回的 `size` 变了但名字/类型没变。
+ * 如果照样 setState，整棵已展开子树（Entry 是 memo 的）都会白重渲染。这里忽略 size：
+ * 列表没变就返回旧数组引用 → React bail out，不刷新任何行。
+ */
+function sameDirEntries(a: FileEntry[], b: FileEntry[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y || x.path !== y.path || x.name !== y.name || x.is_dir !== y.is_dir) return false;
+  }
+  return true;
+}
 
 /* ---- 根目录列表缓存 ---- */
 
@@ -277,6 +296,8 @@ const Entry = memo(function Entry({
   const [pasting, setPasting] = useState(false);
   /** 展开请求序号：加载中折叠后丢弃过期响应，避免目录被意外重新展开 */
   const toggleSeqRef = useRef(0);
+  /** 实时刷新序号（与 toggleSeqRef 分开：文件监听触发的刷新不能把用户正在进行的展开响应作废） */
+  const liveSeqRef = useRef(0);
   const entryRef = useRef<HTMLDivElement | null>(null);
   // 只订阅"我这个节点是否被选中"这一个布尔（PERF-18）：订阅整个 selectedPath 会让
   // 每次选中都重渲染整棵已展开子树（见 stores/fileTreeStore.ts 的说明）
@@ -428,6 +449,28 @@ const Entry = memo(function Entry({
     onSelect(e.path);
     // 触发信号用 revealSeq（reveal 由 revealPath 推导，不入依赖）
   }, [revealSeq]);
+
+  /**
+   * 实时刷新：只在本目录**展开状态下**订阅它的直接子项变化（收起 / 卸载由 effect cleanup
+   * 退订，后端随即 unwatch）。重新列目录失败时安静返回——目录可能刚被删/改名，父目录的
+   * 刷新会把这一行移除；用户会看到变化，不该弹「刷新目录失败」。
+   */
+  const refreshFolder = useCallback(async () => {
+    if (!e.is_dir || isJarPath) return;
+    const seq = ++liveSeqRef.current;
+    try {
+      const list = await listDirectory(e.path);
+      if (seq !== liveSeqRef.current) return;
+      setKids(prev => (sameDirEntries(prev, list) ? prev : list));
+    } catch {
+      // 见上：目录被删 / 改名时由父目录刷新收敛
+    }
+  }, [e.path, e.is_dir, isJarPath]);
+
+  useEffect(() => {
+    if (!open || !e.is_dir || isJarPath) return;
+    return subscribeTreeDir(e.path, () => { void refreshFolder(); });
+  }, [open, e.is_dir, e.path, isJarPath, refreshFolder]);
 
   // 在资源管理器中打开（openInExplorer 内部已带失败提示）
   const handleOpenInExplorer = () => {
@@ -876,7 +919,7 @@ export function FileTree({ rootPath, embedded, kind = 'service', refreshSeq }: {
     try {
       const list = await listDirectory(rootPath);
       if (seq === rootSeqRef.current) {
-        setEntries(list);
+        setEntries(prev => (sameDirEntries(prev, list) ? prev : list));
         cacheRootEntries(rootPath, list);
         setLoaded(true);
         setErr(null);
@@ -954,6 +997,12 @@ export function FileTree({ rootPath, embedded, kind = 'service', refreshSeq }: {
     refreshSeqRef.current = refreshSeq;
     void loadRoot();
   }, [refreshSeq, loadRoot]);
+
+  // 实时刷新：树根挂载期间订阅它的直接子项变化；卸载（收起 / 切换项目）即退订
+  useEffect(() => {
+    if (!rootPath) return;
+    return subscribeTreeDir(rootPath, () => { void loadRoot(); });
+  }, [rootPath, loadRoot]);
 
   /** 空白区域右键菜单（仅根目录存在时）：粘贴系统剪贴板文件到项目根 */
   const [rootMenu, setRootMenu] = useState<{ x: number; y: number } | null>(null);

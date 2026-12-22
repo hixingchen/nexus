@@ -24,6 +24,7 @@ pub mod runtime;
 pub mod tool_suggestions;
 pub mod textenc;
 pub mod tool_cmd_table;
+pub mod tree_watcher;
 pub mod winenv;
 #[cfg(windows)]
 pub mod job_object;

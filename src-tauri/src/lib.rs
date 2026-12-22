@@ -29,12 +29,15 @@ use tauri::Manager;
 use crate::core::ai::AiSession;
 use crate::core::file_watcher::FileWatcher;
 use crate::core::process::ProcessManager;
+use crate::core::tree_watcher::TreeWatcher;
 use crate::database::Database;
 
 pub struct AppState {
     pub db: Database,
     pub process_mgr: ProcessManager,
     pub file_watcher: FileWatcher,
+    /// 文件树实时刷新：只监听当前展开的目录（见 core::tree_watcher）。
+    pub tree_watcher: TreeWatcher,
     /// 文件访问白名单：状态（项目根 / 已确认目录 / 解析缓存）与规则同住一处。
     ///
     /// 为什么收成一个字段：这三项此前是三个独立字段，而所有注册命令都能拿到 `AppState`——
@@ -96,6 +99,8 @@ pub(crate) fn cleanup_resources(state: &AppState) {
 
     // 3. 停止文件监听
     state.file_watcher.stop_all();
+    // 3.1 停止文件树的目录监听（只含当前展开目录，非递归）
+    state.tree_watcher.stop_all();
 
     log::info!("[nexus] 清理完成 (总耗时 {:.0}ms)", start.elapsed().as_millis());
 }
@@ -418,6 +423,7 @@ pub fn run() {
             db,
             process_mgr,
             file_watcher: FileWatcher::new(),
+            tree_watcher: TreeWatcher::new(),
             paths: crate::core::paths::PathAllowlist::new(),
             tool_cmds: crate::core::tool_cmd_table::ToolCmdTable::new(),
             project_start: crate::core::start_control::ProjectStartControl::default(),
@@ -497,6 +503,7 @@ pub fn run() {
             commands::service_workflow::restart_service_workflow,
             commands::watcher::start_watching,
             commands::watcher::stop_watching,
+            commands::tree_watcher::set_tree_watch_dirs,
             commands::tools::list_open_tools,
             commands::tools::detect_and_add_open_tools,
             commands::tools::save_open_tool,
